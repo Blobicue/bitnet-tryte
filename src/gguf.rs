@@ -1,0 +1,821 @@
+//! Zero-dependency GGUF v2/v3 binary parser, writer, and `llama.cpp`-exact tensor decoders:
+//! - `F32` (0), `F16` (1), `Q8_0` (8), `BF16` (30)
+//! - **`TQ1_0` (34)**: exact `block_tq1_0` (`48 qs + 4 qh + f16 d = 54 B / 256 weights = 1.6875 bpw`)
+//! - **`TQ2_0` (35)**: exact `block_tq2_0` (`64 qs + f16 d = 66 B / 256 weights = 2.0625 bpw`)
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::path::Path;
+
+pub const GGUF_MAGIC: &[u8; 4] = b"GGUF";
+pub const GGUF_VERSION: u32 = 3;
+pub const QK_K: usize = 256;
+
+/// GGML tensor quantization type IDs matching `ggml.h`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum GgmlType {
+    F32 = 0,
+    F16 = 1,
+    Q8_0 = 8,
+    BF16 = 30,
+    TQ1_0 = 34,
+    TQ2_0 = 35,
+    Unknown(u32),
+}
+
+impl GgmlType {
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            0 => Self::F32,
+            1 => Self::F16,
+            8 => Self::Q8_0,
+            30 => Self::BF16,
+            34 => Self::TQ1_0,
+            35 => Self::TQ2_0,
+            other => Self::Unknown(other),
+        }
+    }
+
+    pub fn to_u32(self) -> u32 {
+        match self {
+            Self::F32 => 0,
+            Self::F16 => 1,
+            Self::Q8_0 => 8,
+            Self::BF16 => 30,
+            Self::TQ1_0 => 34,
+            Self::TQ2_0 => 35,
+            Self::Unknown(v) => v,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::F32 => "F32",
+            Self::F16 => "F16",
+            Self::Q8_0 => "Q8_0",
+            Self::BF16 => "BF16",
+            Self::TQ1_0 => "TQ1_0",
+            Self::TQ2_0 => "TQ2_0",
+            Self::Unknown(_) => "UNKNOWN",
+        }
+    }
+
+    /// Block element count and byte size per block.
+    pub fn block_layout(self) -> Option<(usize, usize)> {
+        match self {
+            Self::F32 => Some((1, 4)),
+            Self::F16 => Some((1, 2)),
+            Self::BF16 => Some((1, 2)),
+            Self::Q8_0 => Some((32, 34)),
+            Self::TQ1_0 => Some((256, 54)),
+            Self::TQ2_0 => Some((256, 66)),
+            Self::Unknown(_) => None,
+        }
+    }
+
+    pub fn byte_size(self, n_elements: usize) -> Option<usize> {
+        let (blck, sz) = self.block_layout()?;
+        if n_elements % blck != 0 {
+            return None;
+        }
+        Some((n_elements / blck) * sz)
+    }
+}
+
+/// IEEE-754 half-precision (`f16`) -> `f32` conversion (zero dependencies).
+#[inline]
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits >> 15) as u32) << 31;
+    let exp = ((bits >> 10) & 0x1F) as u32;
+    let mant = (bits & 0x3FF) as u32;
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        // Subnormal
+        let mut m = mant;
+        let mut e = 127 - 14;
+        while (m & 0x400) == 0 {
+            m <<= 1;
+            e -= 1;
+        }
+        m &= 0x3FF;
+        return f32::from_bits(sign | (e << 23) | (m << 13));
+    } else if exp == 31 {
+        return f32::from_bits(sign | 0x7F80_0000 | (mant << 13));
+    }
+    let e = exp + (127 - 15);
+    f32::from_bits(sign | (e << 23) | (mant << 13))
+}
+
+/// `f32` -> IEEE-754 `f16` (round-to-nearest-even).
+#[inline]
+pub fn f32_to_f16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+    if exp == 255 {
+        return sign | 0x7C00 | if mant != 0 { 0x0200 } else { 0 };
+    }
+    let new_exp = exp - 127 + 15;
+    if new_exp >= 31 {
+        return sign | 0x7C00;
+    }
+    if new_exp <= 0 {
+        if new_exp < -10 {
+            return sign;
+        }
+        let m = (mant | 0x0080_0000) >> (14 - new_exp);
+        return sign | (m as u16);
+    }
+    let rounded = (mant + 0x0000_1000) >> 13;
+    if rounded >= 0x400 {
+        return sign | (((new_exp as u16) + 1) << 10);
+    }
+    sign | ((new_exp as u16) << 10) | (rounded as u16)
+}
+
+#[inline]
+pub fn bf16_to_f32(bits: u16) -> f32 {
+    f32::from_bits((bits as u32) << 16)
+}
+
+const POW3: [u8; 5] = [1, 3, 9, 27, 81];
+
+/// Encode a slice of `256`-multiple FP32 weights into `llama.cpp`-exact `GGML_TYPE_TQ1_0` bytes
+/// (`54 bytes / 256 weights = 1.6875 bits/weight`).
+pub fn quantize_row_tq1_0(src: &[f32]) -> Vec<u8> {
+    assert_eq!(src.len() % QK_K, 0, "TQ1_0 requires length multiple of 256");
+    let nb = src.len() / QK_K;
+    let mut out = Vec::with_capacity(nb * 54);
+    for b in 0..nb {
+        let blk = &src[b * QK_K..(b + 1) * QK_K];
+        let mut amax = 0.0f32;
+        for &v in blk {
+            amax = amax.max(v.abs());
+        }
+        let id = if amax > 0.0 { 1.0 / amax } else { 0.0 };
+        let d_f16 = f32_to_f16(amax);
+        let mut qs = [0u8; 48];
+        let mut qh = [0u8; 4];
+
+        // First 32 bytes: 5*32 = 160 elements
+        for m in 0..32 {
+            let mut q: u16 = 0;
+            for n in 0..5 {
+                let xi = ((blk[m + n * 32] * id).round().clamp(-1.0, 1.0) as i32 + 1) as u16;
+                q = q * 3 + xi;
+            }
+            qs[m] = ((q * 256 + 242) / 243) as u8;
+        }
+        // Next 16 bytes: 5*16 = 80 elements (offset 160)
+        for m in 0..16 {
+            let mut q: u16 = 0;
+            for n in 0..5 {
+                let xi = ((blk[160 + m + n * 16] * id).round().clamp(-1.0, 1.0) as i32 + 1) as u16;
+                q = q * 3 + xi;
+            }
+            qs[32 + m] = ((q * 256 + 242) / 243) as u8;
+        }
+        // Tail 4 bytes: 4*4 = 16 elements (offset 240)
+        for m in 0..4 {
+            let mut q: u16 = 0;
+            for n in 0..4 {
+                let xi = ((blk[240 + m + n * 4] * id).round().clamp(-1.0, 1.0) as i32 + 1) as u16;
+                q = q * 3 + xi;
+            }
+            qh[m] = ((q * 256 + 80) / 81) as u8;
+        }
+        out.extend_from_slice(&qs);
+        out.extend_from_slice(&qh);
+        out.extend_from_slice(&d_f16.to_le_bytes());
+    }
+    out
+}
+
+/// Encode explicit trits `{-1, 0, +1}` + per-tensor scale `d` into `llama.cpp`-exact `TQ1_0` bytes.
+pub fn pack_trits_tq1_0(trits: &[i8], d: f32) -> Vec<u8> {
+    assert_eq!(trits.len() % QK_K, 0, "TQ1_0 requires length multiple of 256");
+    let nb = trits.len() / QK_K;
+    let d_f16 = f32_to_f16(d);
+    let mut out = Vec::with_capacity(nb * 54);
+    for b in 0..nb {
+        let blk = &trits[b * QK_K..(b + 1) * QK_K];
+        let mut qs = [0u8; 48];
+        let mut qh = [0u8; 4];
+        for m in 0..32 {
+            let mut q: u16 = 0;
+            for n in 0..5 {
+                let xi = (blk[m + n * 32] as i32 + 1) as u16;
+                q = q * 3 + xi;
+            }
+            qs[m] = ((q * 256 + 242) / 243) as u8;
+        }
+        for m in 0..16 {
+            let mut q: u16 = 0;
+            for n in 0..5 {
+                let xi = (blk[160 + m + n * 16] as i32 + 1) as u16;
+                q = q * 3 + xi;
+            }
+            qs[32 + m] = ((q * 256 + 242) / 243) as u8;
+        }
+        for m in 0..4 {
+            let mut q: u16 = 0;
+            for n in 0..4 {
+                let xi = (blk[240 + m + n * 4] as i32 + 1) as u16;
+                q = q * 3 + xi;
+            }
+            qh[m] = ((q * 256 + 80) / 81) as u8;
+        }
+        out.extend_from_slice(&qs);
+        out.extend_from_slice(&qh);
+        out.extend_from_slice(&d_f16.to_le_bytes());
+    }
+    out
+}
+
+/// Decode `llama.cpp`-exact `TQ1_0` bytes into `(trits, per_block_scales_f32)`.
+pub fn unpack_tq1_0(bytes: &[u8], n_elements: usize) -> (Vec<i8>, Vec<f32>) {
+    assert_eq!(n_elements % QK_K, 0);
+    let nb = n_elements / QK_K;
+    assert_eq!(bytes.len(), nb * 54);
+    let mut trits = vec![0i8; n_elements];
+    let mut scales = Vec::with_capacity(nb);
+    for b in 0..nb {
+        let raw = &bytes[b * 54..(b + 1) * 54];
+        let qs = &raw[0..48];
+        let qh = &raw[48..52];
+        let d = f16_to_f32(u16::from_le_bytes([raw[52], raw[53]]));
+        scales.push(d);
+        let dst = &mut trits[b * QK_K..(b + 1) * QK_K];
+        let mut idx = 0usize;
+        for n in 0..5 {
+            for m in 0..32 {
+                let q = qs[m].wrapping_mul(POW3[n]);
+                let xi = (((q as u16) * 3) >> 8) as i8 - 1;
+                dst[idx] = xi;
+                idx += 1;
+            }
+        }
+        for n in 0..5 {
+            for m in 0..16 {
+                let q = qs[32 + m].wrapping_mul(POW3[n]);
+                let xi = (((q as u16) * 3) >> 8) as i8 - 1;
+                dst[idx] = xi;
+                idx += 1;
+            }
+        }
+        for n in 0..4 {
+            for m in 0..4 {
+                let q = qh[m].wrapping_mul(POW3[n]);
+                let xi = (((q as u16) * 3) >> 8) as i8 - 1;
+                dst[idx] = xi;
+                idx += 1;
+            }
+        }
+    }
+    (trits, scales)
+}
+
+/// Dequantize `TQ1_0` bytes directly to `Vec<f32>`.
+pub fn dequantize_tq1_0(bytes: &[u8], n_elements: usize) -> Vec<f32> {
+    let (trits, scales) = unpack_tq1_0(bytes, n_elements);
+    let mut out = Vec::with_capacity(n_elements);
+    for (bi, &d) in scales.iter().enumerate() {
+        for &t in &trits[bi * QK_K..(bi + 1) * QK_K] {
+            out.push((t as f32) * d);
+        }
+    }
+    out
+}
+
+/// Pack explicit trits `{-1, 0, +1}` + scale `d` into `llama.cpp`-exact `TQ2_0` bytes
+/// (`66 bytes / 256 weights = 2.0625 bits/weight`).
+pub fn pack_trits_tq2_0(trits: &[i8], d: f32) -> Vec<u8> {
+    assert_eq!(trits.len() % QK_K, 0);
+    let nb = trits.len() / QK_K;
+    let d_f16 = f32_to_f16(d);
+    let mut out = Vec::with_capacity(nb * 66);
+    for b in 0..nb {
+        let blk = &trits[b * QK_K..(b + 1) * QK_K];
+        let mut qs = [0u8; 64];
+        for half in 0..2 {
+            let base = half * 128;
+            for m in 0..32 {
+                let mut q = 0u8;
+                for l in 0..4 {
+                    let xi = (blk[base + m + l * 32] + 1) as u8;
+                    q |= (xi & 3) << (2 * l);
+                }
+                qs[half * 32 + m] = q;
+            }
+        }
+        out.extend_from_slice(&qs);
+        out.extend_from_slice(&d_f16.to_le_bytes());
+    }
+    out
+}
+
+/// Decode `llama.cpp`-exact `TQ2_0` bytes into `(trits, per_block_scales_f32)`.
+pub fn unpack_tq2_0(bytes: &[u8], n_elements: usize) -> (Vec<i8>, Vec<f32>) {
+    assert_eq!(n_elements % QK_K, 0);
+    let nb = n_elements / QK_K;
+    assert_eq!(bytes.len(), nb * 66);
+    let mut trits = vec![0i8; n_elements];
+    let mut scales = Vec::with_capacity(nb);
+    for b in 0..nb {
+        let raw = &bytes[b * 66..(b + 1) * 66];
+        let qs = &raw[0..64];
+        let d = f16_to_f32(u16::from_le_bytes([raw[64], raw[65]]));
+        scales.push(d);
+        let dst = &mut trits[b * QK_K..(b + 1) * QK_K];
+        let mut idx = 0usize;
+        for half in 0..2 {
+            for l in 0..4 {
+                for m in 0..32 {
+                    let q = ((qs[half * 32 + m] >> (l * 2)) & 3) as i8;
+                    dst[idx] = q - 1;
+                    idx += 1;
+                }
+            }
+        }
+    }
+    (trits, scales)
+}
+
+pub fn dequantize_tq2_0(bytes: &[u8], n_elements: usize) -> Vec<f32> {
+    let (trits, scales) = unpack_tq2_0(bytes, n_elements);
+    let mut out = Vec::with_capacity(n_elements);
+    for (bi, &d) in scales.iter().enumerate() {
+        for &t in &trits[bi * QK_K..(bi + 1) * QK_K] {
+            out.push((t as f32) * d);
+        }
+    }
+    out
+}
+
+pub fn dequantize_q8_0(bytes: &[u8], n_elements: usize) -> Vec<f32> {
+    assert_eq!(n_elements % 32, 0);
+    let nb = n_elements / 32;
+    assert_eq!(bytes.len(), nb * 34);
+    let mut out = Vec::with_capacity(n_elements);
+    for b in 0..nb {
+        let raw = &bytes[b * 34..(b + 1) * 34];
+        let d = f16_to_f32(u16::from_le_bytes([raw[0], raw[1]]));
+        for &q in &raw[2..34] {
+            out.push((q as i8) as f32 * d);
+        }
+    }
+    out
+}
+
+// ============================================================================
+// GGUF v2/v3 Metadata Values, Tensor Descriptors & Container Parser/Writer
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub enum GgufValue {
+    U8(u8),
+    I8(i8),
+    U16(u16),
+    I16(i16),
+    U32(u32),
+    I32(i32),
+    F32(f32),
+    Bool(bool),
+    Str(String),
+    U64(u64),
+    I64(i64),
+    F64(f64),
+    Array(u32, Vec<GgufValue>),
+}
+
+impl GgufValue {
+    pub fn type_id(&self) -> u32 {
+        match self {
+            Self::U8(_) => 0,
+            Self::I8(_) => 1,
+            Self::U16(_) => 2,
+            Self::I16(_) => 3,
+            Self::U32(_) => 4,
+            Self::I32(_) => 5,
+            Self::F32(_) => 6,
+            Self::Bool(_) => 7,
+            Self::Str(_) => 8,
+            Self::Array(_, _) => 9,
+            Self::U64(_) => 10,
+            Self::I64(_) => 11,
+            Self::F64(_) => 12,
+        }
+    }
+
+    pub fn as_u32(&self) -> Option<u32> {
+        match *self {
+            Self::U32(v) => Some(v),
+            Self::I32(v) if v >= 0 => Some(v as u32),
+            Self::U64(v) => u32::try_from(v).ok(),
+            Self::I64(v) if v >= 0 => u32::try_from(v).ok(),
+            _ => None,
+        }
+    }
+
+    pub fn as_f32(&self) -> Option<f32> {
+        match *self {
+            Self::F32(v) => Some(v),
+            Self::F64(v) => Some(v as f32),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn as_str_array(&self) -> Option<Vec<String>> {
+        match self {
+            Self::Array(8, items) => items.iter().map(|v| v.as_str().map(|s| s.to_string())).collect(),
+            _ => None,
+        }
+    }
+
+    pub fn as_f32_array(&self) -> Option<Vec<f32>> {
+        match self {
+            Self::Array(6, items) => items.iter().map(|v| v.as_f32()).collect(),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GgufTensorInfo {
+    pub name: String,
+    /// GGML dimensions (`dims[0]` = innermost/cols, `dims[1]` = rows for 2D weight `[out, in]`!).
+    pub dims: Vec<u64>,
+    pub dtype: GgmlType,
+    pub offset: u64,
+}
+
+impl GgufTensorInfo {
+    pub fn n_elements(&self) -> usize {
+        self.dims.iter().fold(1usize, |acc, &d| acc * (d as usize))
+    }
+
+    pub fn byte_size(&self) -> Option<usize> {
+        self.dtype.byte_size(self.n_elements())
+    }
+}
+
+/// Complete parsed GGUF file in memory.
+#[derive(Debug, Clone)]
+pub struct GgufFile {
+    pub version: u32,
+    pub alignment: usize,
+    pub metadata: BTreeMap<String, GgufValue>,
+    pub tensors: Vec<GgufTensorInfo>,
+    pub data_offset: usize,
+    pub raw_data: Vec<u8>,
+}
+
+struct Cursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn read_bytes(&mut self, n: usize) -> io::Result<&'a [u8]> {
+        if self.pos + n > self.buf.len() {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated GGUF stream"));
+        }
+        let s = &self.buf[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(s)
+    }
+    fn u8(&mut self) -> io::Result<u8> { Ok(self.read_bytes(1)?[0]) }
+    fn i8(&mut self) -> io::Result<i8> { Ok(self.u8()? as i8) }
+    fn u16(&mut self) -> io::Result<u16> { Ok(u16::from_le_bytes(self.read_bytes(2)?.try_into().unwrap())) }
+    fn i16(&mut self) -> io::Result<i16> { Ok(i16::from_le_bytes(self.read_bytes(2)?.try_into().unwrap())) }
+    fn u32(&mut self) -> io::Result<u32> { Ok(u32::from_le_bytes(self.read_bytes(4)?.try_into().unwrap())) }
+    fn i32(&mut self) -> io::Result<i32> { Ok(i32::from_le_bytes(self.read_bytes(4)?.try_into().unwrap())) }
+    fn u64(&mut self) -> io::Result<u64> { Ok(u64::from_le_bytes(self.read_bytes(8)?.try_into().unwrap())) }
+    fn i64(&mut self) -> io::Result<i64> { Ok(i64::from_le_bytes(self.read_bytes(8)?.try_into().unwrap())) }
+    fn f32(&mut self) -> io::Result<f32> { Ok(f32::from_le_bytes(self.read_bytes(4)?.try_into().unwrap())) }
+    fn f64(&mut self) -> io::Result<f64> { Ok(f64::from_le_bytes(self.read_bytes(8)?.try_into().unwrap())) }
+    fn str(&mut self) -> io::Result<String> {
+        let len = self.u64()? as usize;
+        let b = self.read_bytes(len)?;
+        Ok(String::from_utf8_lossy(b).into_owned())
+    }
+    fn value(&mut self, ty: u32) -> io::Result<GgufValue> {
+        match ty {
+            0 => Ok(GgufValue::U8(self.u8()?)),
+            1 => Ok(GgufValue::I8(self.i8()?)),
+            2 => Ok(GgufValue::U16(self.u16()?)),
+            3 => Ok(GgufValue::I16(self.i16()?)),
+            4 => Ok(GgufValue::U32(self.u32()?)),
+            5 => Ok(GgufValue::I32(self.i32()?)),
+            6 => Ok(GgufValue::F32(self.f32()?)),
+            7 => Ok(GgufValue::Bool(self.u8()? != 0)),
+            8 => Ok(GgufValue::Str(self.str()?)),
+            9 => {
+                let elem_ty = self.u32()?;
+                let len = self.u64()? as usize;
+                let mut items = Vec::with_capacity(len.min(65536));
+                for _ in 0..len {
+                    items.push(self.value(elem_ty)?);
+                }
+                Ok(GgufValue::Array(elem_ty, items))
+            }
+            10 => Ok(GgufValue::U64(self.u64()?)),
+            11 => Ok(GgufValue::I64(self.i64()?)),
+            12 => Ok(GgufValue::F64(self.f64()?)),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unknown GGUF metadata type {other}"),
+            )),
+        }
+    }
+}
+
+impl GgufFile {
+    /// Load and parse a `.gguf` file (v2 or v3) from disk.
+    pub fn load(path: &Path) -> io::Result<Self> {
+        let mut f = File::open(path)?;
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf)?;
+        Self::parse(&buf)
+    }
+
+    /// Parse a GGUF v2/v3 byte buffer.
+    pub fn parse(buf: &[u8]) -> io::Result<Self> {
+        let mut c = Cursor { buf, pos: 0 };
+        if c.read_bytes(4)? != GGUF_MAGIC {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid GGUF magic"));
+        }
+        let version = c.u32()?;
+        if version != 2 && version != 3 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported GGUF version {version} (expected 2 or 3)"),
+            ));
+        }
+        let n_tensors = c.u64()? as usize;
+        let n_kv = c.u64()? as usize;
+
+        let mut metadata = BTreeMap::new();
+        for _ in 0..n_kv {
+            let key = c.str()?;
+            let ty = c.u32()?;
+            let val = c.value(ty)?;
+            metadata.insert(key, val);
+        }
+
+        let alignment = metadata
+            .get("general.alignment")
+            .and_then(|v| v.as_u32())
+            .map(|v| v as usize)
+            .unwrap_or(32)
+            .max(1);
+
+        let mut tensors = Vec::with_capacity(n_tensors);
+        for _ in 0..n_tensors {
+            let name = c.str()?;
+            let n_dims = c.u32()? as usize;
+            let mut dims = Vec::with_capacity(n_dims);
+            for _ in 0..n_dims {
+                dims.push(c.u64()?);
+            }
+            let dtype = GgmlType::from_u32(c.u32()?);
+            let offset = c.u64()?;
+            tensors.push(GgufTensorInfo { name, dims, dtype, offset });
+        }
+
+        let rem = c.pos % alignment;
+        let data_offset = if rem == 0 { c.pos } else { c.pos + (alignment - rem) };
+        if data_offset > buf.len() {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated GGUF tensor section"));
+        }
+        let raw_data = buf[data_offset..].to_vec();
+        Ok(Self { version, alignment, metadata, tensors, data_offset, raw_data })
+    }
+
+    pub fn tensor_info(&self, name: &str) -> Option<&GgufTensorInfo> {
+        self.tensors.iter().find(|t| t.name == name)
+    }
+
+    pub fn tensor_bytes(&self, info: &GgufTensorInfo) -> io::Result<&[u8]> {
+        let sz = info.byte_size().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported dtype {:?} for tensor {}", info.dtype, info.name),
+            )
+        })?;
+        let start = info.offset as usize;
+        let end = start + sz;
+        if end > self.raw_data.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("tensor {} out of bounds", info.name),
+            ));
+        }
+        Ok(&self.raw_data[start..end])
+    }
+
+    /// Decode any supported tensor (`F32`, `F16`, `BF16`, `Q8_0`, `TQ1_0`, `TQ2_0`) into `Vec<f32>`.
+    pub fn read_tensor_f32(&self, name: &str) -> io::Result<Vec<f32>> {
+        let info = self.tensor_info(name).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("missing GGUF tensor: {name}"))
+        })?;
+        let raw = self.tensor_bytes(info)?;
+        let n = info.n_elements();
+        match info.dtype {
+            GgmlType::F32 => Ok(raw
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                .collect()),
+            GgmlType::F16 => Ok(raw
+                .chunks_exact(2)
+                .map(|b| f16_to_f32(u16::from_le_bytes([b[0], b[1]])))
+                .collect()),
+            GgmlType::BF16 => Ok(raw
+                .chunks_exact(2)
+                .map(|b| bf16_to_f32(u16::from_le_bytes([b[0], b[1]])))
+                .collect()),
+            GgmlType::Q8_0 => Ok(dequantize_q8_0(raw, n)),
+            GgmlType::TQ1_0 => Ok(dequantize_tq1_0(raw, n)),
+            GgmlType::TQ2_0 => Ok(dequantize_tq2_0(raw, n)),
+            GgmlType::Unknown(id) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("unsupported GGUF tensor dtype {id} for {name}"),
+            )),
+        }
+    }
+}
+
+/// Zero-dependency GGUF v3 binary builder for exporting BitNet `TQ1_0`/`TQ2_0`/`F32`/`F16` checkpoints.
+pub struct GgufWriter {
+    pub alignment: usize,
+    pub metadata: Vec<(String, GgufValue)>,
+    pub tensors: Vec<(String, Vec<u64>, GgmlType, Vec<u8>)>,
+}
+
+impl GgufWriter {
+    pub fn new() -> Self {
+        Self { alignment: 32, metadata: Vec::new(), tensors: Vec::new() }
+    }
+
+    pub fn add_kv(&mut self, key: impl Into<String>, val: GgufValue) {
+        self.metadata.push((key.into(), val));
+    }
+
+    pub fn add_tensor(&mut self, name: impl Into<String>, dims: Vec<u64>, dtype: GgmlType, data: Vec<u8>) {
+        self.tensors.push((name.into(), dims, dtype, data));
+    }
+
+    fn write_str(out: &mut Vec<u8>, s: &str) {
+        out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        out.extend_from_slice(s.as_bytes());
+    }
+
+    fn write_val(out: &mut Vec<u8>, val: &GgufValue) {
+        match val {
+            GgufValue::U8(v) => out.push(*v),
+            GgufValue::I8(v) => out.push(*v as u8),
+            GgufValue::U16(v) => out.extend_from_slice(&v.to_le_bytes()),
+            GgufValue::I16(v) => out.extend_from_slice(&v.to_le_bytes()),
+            GgufValue::U32(v) => out.extend_from_slice(&v.to_le_bytes()),
+            GgufValue::I32(v) => out.extend_from_slice(&v.to_le_bytes()),
+            GgufValue::F32(v) => out.extend_from_slice(&v.to_le_bytes()),
+            GgufValue::Bool(v) => out.push(if *v { 1 } else { 0 }),
+            GgufValue::Str(s) => Self::write_str(out, s),
+            GgufValue::U64(v) => out.extend_from_slice(&v.to_le_bytes()),
+            GgufValue::I64(v) => out.extend_from_slice(&v.to_le_bytes()),
+            GgufValue::F64(v) => out.extend_from_slice(&v.to_le_bytes()),
+            GgufValue::Array(elem_ty, items) => {
+                out.extend_from_slice(&elem_ty.to_le_bytes());
+                out.extend_from_slice(&(items.len() as u64).to_le_bytes());
+                for item in items {
+                    Self::write_val(out, item);
+                }
+            }
+        }
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(GGUF_MAGIC);
+        out.extend_from_slice(&GGUF_VERSION.to_le_bytes());
+        out.extend_from_slice(&(self.tensors.len() as u64).to_le_bytes());
+        out.extend_from_slice(&(self.metadata.len() as u64).to_le_bytes());
+
+        for (k, v) in &self.metadata {
+            Self::write_str(&mut out, k);
+            out.extend_from_slice(&v.type_id().to_le_bytes());
+            Self::write_val(&mut out, v);
+        }
+
+        let align = self.alignment.max(1);
+        let mut offset = 0usize;
+        let mut offsets = Vec::with_capacity(self.tensors.len());
+        for (_, _, _, data) in &self.tensors {
+            let rem = offset % align;
+            if rem != 0 {
+                offset += align - rem;
+            }
+            offsets.push(offset);
+            offset += data.len();
+        }
+
+        for ((name, dims, dtype, _), &off) in self.tensors.iter().zip(offsets.iter()) {
+            Self::write_str(&mut out, name);
+            out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                out.extend_from_slice(&d.to_le_bytes());
+            }
+            out.extend_from_slice(&dtype.to_u32().to_le_bytes());
+            out.extend_from_slice(&(off as u64).to_le_bytes());
+        }
+
+        let rem = out.len() % align;
+        if rem != 0 {
+            out.resize(out.len() + (align - rem), 0);
+        }
+        let data_start = out.len();
+        for ((_, _, _, data), &off) in self.tensors.iter().zip(offsets.iter()) {
+            let target = data_start + off;
+            if out.len() < target {
+                out.resize(target, 0);
+            }
+            out.extend_from_slice(data);
+        }
+        out
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<usize> {
+        let bytes = self.to_bytes();
+        let mut f = File::create(path)?;
+        f.write_all(&bytes)?;
+        Ok(bytes.len())
+    }
+}
+
+impl Default for GgufWriter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tq1_0_and_tq2_0_exact_roundtrip() {
+        let mut trits = Vec::with_capacity(512);
+        for i in 0..512 {
+            trits.push(((i * 7 + 3) % 3) as i8 - 1);
+        }
+        let p1 = pack_trits_tq1_0(&trits, 0.25);
+        assert_eq!(p1.len(), 108); // 2 * 54 bytes = 1.6875 bpw
+        let (u1, s1) = unpack_tq1_0(&p1, 512);
+        assert_eq!(u1, trits);
+        assert!((s1[0] - 0.25).abs() < 1e-3);
+
+        let p2 = pack_trits_tq2_0(&trits, 0.5);
+        assert_eq!(p2.len(), 132); // 2 * 66 bytes = 2.0625 bpw
+        let (u2, s2) = unpack_tq2_0(&p2, 512);
+        assert_eq!(u2, trits);
+        assert!((s2[0] - 0.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn gguf_v3_write_and_parse_roundtrip() {
+        let mut w = GgufWriter::new();
+        w.add_kv("general.architecture", GgufValue::Str("bitnet".into()));
+        w.add_kv("bitnet.block_count", GgufValue::U32(2));
+        w.add_kv("tokenizer.ggml.tokens", GgufValue::Array(8, vec![
+            GgufValue::Str("<bos>".into()),
+            GgufValue::Str("hello".into()),
+        ]));
+        let trits: Vec<i8> = (0..256).map(|i| (i % 3) as i8 - 1).collect();
+        let tq1 = pack_trits_tq1_0(&trits, 0.125);
+        w.add_tensor("blk.0.attn_q.weight", vec![256, 1], GgmlType::TQ1_0, tq1);
+
+        let bytes = w.to_bytes();
+        let parsed = GgufFile::parse(&bytes).unwrap();
+        assert_eq!(parsed.version, 3);
+        assert_eq!(parsed.metadata.get("general.architecture").unwrap().as_str(), Some("bitnet"));
+        assert_eq!(parsed.metadata.get("bitnet.block_count").unwrap().as_u32(), Some(2));
+        let dq = parsed.read_tensor_f32("blk.0.attn_q.weight").unwrap();
+        assert_eq!(dq.len(), 256);
+        for (i, &v) in dq.iter().enumerate() {
+            let expected = (trits[i] as f32) * 0.125;
+            assert!((v - expected).abs() < 1e-4);
+        }
+    }
+}

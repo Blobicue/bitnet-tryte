@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test-and-bench:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run unit & integration tests
+        run: cargo test --verbose
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Cross-verify Tryte-VM Set CR & Set CM parity
+        run: ./target/release/bitnet-tryte verify-trytevm
+
+      - name: Smoke-test GGUF TQ1_0 export, inspect, and T-MAC inference
+        run: |
+          ./target/release/bitnet-tryte gguf-export demo.gguf
+          ./target/release/bitnet-tryte gguf-inspect demo.gguf
+          ./target/release/bitnet-tryte run-gguf demo.gguf --prompt "Tryte BitNet 1.58" --steps 8
+
+      - name: Smoke-test T-MAC SIMD benchmark
+        run: ./target/release/bitnet-tryte bench --iters 10

@@ -1,0 +1,13 @@
+//! `bitnet-tryte`: Zero-dependency pure-Rust 1.58-bit BitNet balanced-ternary compiler,
+//! GGUF (`TQ1_0`/`TQ2_0`/`F16`/`F32`/`Q8_0`) loader + BPE tokenizer, dual-architecture
+//! T-MAC SIMD register-LUT kernels (`ARM64 NEON vqtbl1q_s8` & `x86_64 AVX2 vpshufb`),
+//! packed `5`-trits/byte + Tryte-VM `6`-trits/tryte codec, and Causal Transformer runtime.
+
+pub mod gguf;
+pub mod gguf_model;
+pub mod kernel;
+pub mod quantize;
+pub mod ternary;
+pub mod tmac;
+pub mod tokenizer;
+pub mod transformer;

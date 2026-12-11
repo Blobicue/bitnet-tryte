@@ -1,0 +1,4 @@
+/target
+*.tryt
+*.gguf
+*.exe
