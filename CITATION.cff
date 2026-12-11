@@ -1,0 +1,27 @@
+cff-version: 1.2.0
+message: "If you use bitnet-tryte in research or software, please cite it as below."
+type: software
+title: "bitnet-tryte: Zero-Dependency Pure-Rust 1.58-Bit BitNet GGUF & T-MAC SIMD Inference Engine"
+version: 0.1.0
+date-released: 2026-12-11
+license: MIT
+repository-code: "https://github.com/Blobicue/bitnet-tryte"
+url: "https://github.com/Blobicue/bitnet-tryte"
+abstract: >-
+  Zero-dependency pure-Rust 1.58-bit balanced-ternary BitNet inference engine
+  implementing llama.cpp-exact GGUF v2/v3 TQ1_0/TQ2_0 loaders, a built-in BPE
+  tokenizer, dual-architecture ARM64 NEON vqtbl1q_s8 and x86_64 AVX2 vpshufb
+  T-MAC register-LUT SIMD kernels (104.4 GMAC/s, 3.90x faster than INT8), and
+  bit-for-bit Tryte-VM hardware parity.
+authors:
+  - family-names: "Cruise"
+    given-names: "Owen"
+    orcid: "https://orcid.org/0009-0004-2597-8942"
+keywords:
+  - bitnet
+  - balanced-ternary
+  - gguf
+  - rust
+  - simd
+  - t-mac
+  - llm-inference

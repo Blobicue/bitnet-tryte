@@ -1,0 +1,19 @@
+{
+  "title": "bitnet-tryte: Zero-Dependency Pure-Rust 1.58-Bit BitNet GGUF & T-MAC SIMD Inference Engine",
+  "upload_type": "software",
+  "license": "MIT",
+  "creators": [
+    {
+      "name": "Cruise, Owen",
+      "orcid": "0009-0004-2597-8942"
+    }
+  ],
+  "keywords": [
+    "BitNet 1.58-bit",
+    "balanced ternary",
+    "GGUF TQ1_0",
+    "Rust",
+    "T-MAC SIMD",
+    "LLM inference"
+  ]
+}
