@@ -11,8 +11,9 @@
 use bitnet_tryte::gguf::GgufFile;
 use bitnet_tryte::gguf_model::{
     export_demo_bitnet_gguf, sample_token, ForwardScratch, GgufBitnetModel, GgufKvCache,
-    SamplerConfig,
+    LoadOptions, SamplerConfig,
 };
+use bitnet_tryte::server::{run_server, ServerConfig};
 use bitnet_tryte::kernel::{
     gemm_ws_batched, gemv_f32_dense, gemv_i8_dense, gemv_packed_byte5, gemv_zero_skip,
 };
@@ -36,8 +37,9 @@ fn print_help() {
     println!("Repo / DOI  : https://github.com/Blobicue/bitnet-tryte (DOI: 10.5281/zenodo.25087354)");
     println!();
     println!("USAGE:");
-    println!("  bitnet-tryte chat <model.gguf> [--system TEXT] [--temp F] [--top-k K] [--top-p P] [--max-tokens N] [--threads T]");
-    println!("  bitnet-tryte run-gguf <model.gguf> [--prompt TEXT] [--chat] [--steps N] [--temp F] [--top-k K] [--top-p P] [--repeat-penalty R] [--seed S] [--threads T]");
+    println!("  bitnet-tryte serve <model.gguf> [--host 127.0.0.1] [--port 8080] [--q8-head] [--threads T] [--system TEXT]");
+    println!("  bitnet-tryte chat <model.gguf> [--q8-head] [--system TEXT] [--temp F] [--top-k K] [--top-p P] [--max-tokens N] [--threads T]");
+    println!("  bitnet-tryte run-gguf <model.gguf> [--prompt TEXT] [--chat] [--q8-head] [--steps N] [--temp F] [--top-k K] [--top-p P] [--repeat-penalty R] [--seed S] [--threads T]");
     println!("  bitnet-tryte gguf-inspect <model.gguf>");
     println!("  bitnet-tryte gguf-export <out.gguf>");
     println!("  bitnet-tryte bench [--rows N] [--cols M] [--iters K] [--threads T]");
@@ -152,6 +154,7 @@ fn cmd_run_gguf(args: &[String]) {
     let mut prompt = "The capital of France is".to_string();
     let mut system = "You are a helpful, concise AI assistant.".to_string();
     let mut chat_mode = false;
+    let mut q8_head = false;
     let mut steps = 64usize;
     let mut sampler = SamplerConfig::default();
     let mut threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
@@ -161,6 +164,7 @@ fn cmd_run_gguf(args: &[String]) {
             "--prompt" if i + 1 < args.len() => { prompt = args[i + 1].clone(); i += 2; }
             "--system" if i + 1 < args.len() => { system = args[i + 1].clone(); i += 2; }
             "--chat" => { chat_mode = true; i += 1; }
+            "--q8-head" => { q8_head = true; i += 1; }
             "--steps" | "--max-tokens" if i + 1 < args.len() => { steps = args[i + 1].parse().unwrap(); i += 2; }
             "--temp" if i + 1 < args.len() => { sampler.temperature = args[i + 1].parse().unwrap(); i += 2; }
             "--top-k" if i + 1 < args.len() => { sampler.top_k = args[i + 1].parse().unwrap(); i += 2; }
@@ -173,13 +177,18 @@ fn cmd_run_gguf(args: &[String]) {
     }
 
     let t_load = Instant::now();
-    let model = GgufBitnetModel::load(path).expect("failed to load GGUF model");
+    let model = GgufBitnetModel::load_with_options(path, LoadOptions { q8_head })
+        .expect("failed to load GGUF model");
     let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
     let pool = TmacPool::new(threads);
     let mut sc = ForwardScratch::new(&model.cfg);
 
     println!("=== bitnet-tryte v{} GGUF T-MAC Inference ===", env!("CARGO_PKG_VERSION"));
-    println!("  Backend  : {} ({threads} persistent threads)", TmacMatrix::simd_backend_name());
+    println!(
+        "  Backend  : {} ({threads} persistent threads) | Head: {}",
+        TmacMatrix::simd_backend_name(),
+        model.head_mode_name(),
+    );
     println!(
         "  Model    : arch={}, layers={}, d={}, heads={}/{}, d_ff={}, vocab={}",
         model.cfg.arch,
@@ -191,9 +200,10 @@ fn cmd_run_gguf(args: &[String]) {
         model.cfg.vocab_size
     );
     println!(
-        "  Memory   : loaded in {:.1} ms | T-MAC weights: {:.1} MB | F16 embd: {:.1} MB",
+        "  Memory   : loaded in {:.1} ms | T-MAC weights: {:.1} MB | {} embd: {:.1} MB",
         load_ms,
         model.tmac_weight_bytes() as f64 / (1024.0 * 1024.0),
+        model.head_mode_name(),
         model.embedding_bytes() as f64 / (1024.0 * 1024.0),
     );
 
@@ -268,10 +278,12 @@ fn cmd_chat(args: &[String]) {
     let mut max_tokens = 256usize;
     let mut sampler = SamplerConfig { temperature: 0.6, top_k: 40, top_p: 0.9, repeat_penalty: 1.1, seed: 42 };
     let mut threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let mut q8_head = false;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--system" if i + 1 < args.len() => { system = args[i + 1].clone(); i += 2; }
+            "--q8-head" => { q8_head = true; i += 1; }
             "--max-tokens" | "--steps" if i + 1 < args.len() => { max_tokens = args[i + 1].parse().unwrap(); i += 2; }
             "--temp" if i + 1 < args.len() => { sampler.temperature = args[i + 1].parse().unwrap(); i += 2; }
             "--top-k" if i + 1 < args.len() => { sampler.top_k = args[i + 1].parse().unwrap(); i += 2; }
@@ -284,7 +296,8 @@ fn cmd_chat(args: &[String]) {
     }
 
     let t_load = Instant::now();
-    let model = GgufBitnetModel::load(path).expect("failed to load GGUF model");
+    let model = GgufBitnetModel::load_with_options(path, LoadOptions { q8_head })
+        .expect("failed to load GGUF model");
     let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
     let pool = TmacPool::new(threads);
     let mut sc = ForwardScratch::new(&model.cfg);
@@ -296,7 +309,7 @@ fn cmd_chat(args: &[String]) {
 
     println!("=== bitnet-tryte v{} Interactive Chat ===", env!("CARGO_PKG_VERSION"));
     println!(
-        "  Model   : {} ({} layers, d={}, vocab={}) loaded in {:.1} ms ({:.1} MB T-MAC + {:.1} MB F16 embd)",
+        "  Model   : {} ({} layers, d={}, vocab={}) loaded in {:.1} ms ({:.1} MB T-MAC + {:.1} MB {} embd)",
         model.cfg.arch,
         model.cfg.n_layers,
         model.cfg.d_model,
@@ -304,6 +317,7 @@ fn cmd_chat(args: &[String]) {
         load_ms,
         model.tmac_weight_bytes() as f64 / (1024.0 * 1024.0),
         model.embedding_bytes() as f64 / (1024.0 * 1024.0),
+        model.head_mode_name(),
     );
     println!("  Backend : {} ({threads} threads) | temp={:.2}, top_k={}, top_p={:.2}", TmacMatrix::simd_backend_name(), sampler.temperature, sampler.top_k, sampler.top_p);
     println!("  Commands: /reset (clear KV cache), /stats (session tok/s), /quit (exit)\n");
@@ -338,19 +352,14 @@ fn cmd_chat(args: &[String]) {
             continue;
         }
 
-        // Rebuild KV cleanly from formatted multi-turn prompt so chat headers stay exact
-        cache.clear();
+        // Incremental prefix-matched KV reuse: preserves prior turns automatically!
         let formatted = model.tokenizer.format_chat_prompt(&system, &history, user_msg);
         let prompt_ids = model.tokenizer.encode(&formatted, true);
         let mut recent = prompt_ids.clone();
         let t_pre = Instant::now();
-        let mut pos = 0usize;
-        for (idx, &tid) in prompt_ids.iter().enumerate() {
-            let is_last = idx + 1 == prompt_ids.len();
-            model.forward_token_pooled(tid, pos, &mut cache, &mut sc, &pool, is_last);
-            pos += 1;
-        }
+        let (reused, new_pre) = model.prefill_incremental(&prompt_ids, &mut cache, &mut sc, &pool);
         let pre_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+        let mut pos = prompt_ids.len();
         let mut next_tok = sample_token(&sc.logits, &recent, &sampler, &mut rng);
 
         print!("BitNet> ");
@@ -380,9 +389,39 @@ fn cmd_chat(args: &[String]) {
         total_gen_tokens += gen_count;
         total_gen_s += dec_s;
         let tps = if gen_count > 1 { (gen_count - 1) as f64 / dec_s.max(1e-9) } else { gen_count as f64 / dec_s.max(1e-9) };
-        println!("\n  [prefill {} tok in {:.0} ms | decode {} tok @ {:.2} tok/s]\n", prompt_ids.len(), pre_ms, gen_count, tps);
+        println!("\n  [kv reused {reused} tok | new prefill {new_pre} tok in {pre_ms:.0} ms | decode {gen_count} tok @ {tps:.2} tok/s]\n");
         history.push((user_msg.to_string(), reply.trim().to_string()));
     }
+}
+
+fn cmd_serve(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: bitnet-tryte serve <model.gguf> [--host 127.0.0.1] [--port 8080] [--q8-head] [--threads T] [--system TEXT]");
+        std::process::exit(2);
+    }
+    let path = Path::new(&args[0]);
+    let mut host = "127.0.0.1".to_string();
+    let mut port: u16 = 8080;
+    let mut q8_head = false;
+    let mut threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let mut default_system = "You are a helpful, concise AI assistant.".to_string();
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--host" if i + 1 < args.len() => { host = args[i + 1].clone(); i += 2; }
+            "--port" if i + 1 < args.len() => { port = args[i + 1].parse().expect("invalid port"); i += 2; }
+            "--q8-head" => { q8_head = true; i += 1; }
+            "--threads" if i + 1 < args.len() => { threads = args[i + 1].parse().unwrap(); i += 2; }
+            "--system" if i + 1 < args.len() => { default_system = args[i + 1].clone(); i += 2; }
+            _ => i += 1,
+        }
+    }
+    let t_load = Instant::now();
+    let model = GgufBitnetModel::load_with_options(path, LoadOptions { q8_head })
+        .expect("failed to load GGUF model");
+    let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+    run_server(model, ServerConfig { host, port, threads, default_system, load_ms })
+        .expect("HTTP server failed");
 }
 
 fn cmd_quantize(args: &[String]) {
@@ -690,6 +729,7 @@ fn main() {
         "gguf-inspect" => cmd_gguf_inspect(&args[1..]),
         "run-gguf" => cmd_run_gguf(&args[1..]),
         "chat" => cmd_chat(&args[1..]),
+        "serve" => cmd_serve(&args[1..]),
         "quantize" => cmd_quantize(&args[1..]),
         "inspect" => cmd_inspect(&args[1..]),
         "bench" => cmd_bench(&args[1..]),

@@ -5,8 +5,10 @@
 
 pub mod gguf;
 pub mod gguf_model;
+pub mod json;
 pub mod kernel;
 pub mod quantize;
+pub mod server;
 pub mod ternary;
 pub mod tmac;
 pub mod tokenizer;

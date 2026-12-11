@@ -1,0 +1,419 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>bitnet-tryte — 1.58-Bit Ternary LLM</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --panel: #111622;
+    --panel-2: #171e2e;
+    --border: #232d42;
+    --text: #e6ecf7;
+    --muted: #8b9bb8;
+    --accent: #38bdf8;
+    --accent-2: #34d399;
+    --amber: #fbbf24;
+    --danger: #f87171;
+    --user-bg: #182740;
+    --bot-bg: #121826;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, Inter, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%; background: var(--bg); color: var(--text);
+    font-family: var(--sans); -webkit-font-smoothing: antialiased;
+  }
+  .app { display: flex; flex-direction: column; height: 100vh; max-width: 1120px; margin: 0 auto; }
+
+  /* Header & Live Telemetry Bar */
+  header {
+    padding: 12px 18px; border-bottom: 1px solid var(--border);
+    background: linear-gradient(180deg, #101521 0%, #0b0e14 100%);
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .top-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .logo {
+    width: 30px; height: 30px; border-radius: 8px;
+    background: linear-gradient(135deg, #0ea5e9, #10b981);
+    display: grid; place-items: center; font-family: var(--mono); font-weight: 800; font-size: 13px; color: #041019;
+    box-shadow: 0 0 18px rgba(56, 189, 248, 0.25);
+  }
+  .brand h1 { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: -0.01em; }
+  .brand .sub { font-size: 12px; color: var(--muted); font-family: var(--mono); }
+  .actions { display: flex; align-items: center; gap: 8px; }
+  button.btn {
+    background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 6px 12px; font-size: 12.5px; font-weight: 600; cursor: pointer;
+    transition: border-color 0.15s, background 0.15s;
+  }
+  button.btn:hover { border-color: var(--accent); background: #1d273b; }
+  button.btn.primary { background: var(--accent); color: #05131f; border-color: var(--accent); }
+  button.btn.primary:hover { background: #7dd3fc; }
+  button.btn.danger { background: rgba(248, 113, 113, 0.14); color: var(--danger); border-color: rgba(248, 113, 113, 0.45); }
+  button.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+  .telemetry {
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+    font-family: var(--mono); font-size: 11.5px;
+  }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 9px; border-radius: 999px;
+    background: var(--panel); border: 1px solid var(--border); color: var(--muted);
+  }
+  .pill b { color: var(--text); font-weight: 600; }
+  .pill.good { border-color: rgba(52, 211, 153, 0.35); background: rgba(52, 211, 153, 0.08); }
+  .pill.good b { color: var(--accent-2); }
+  .pill.cyan { border-color: rgba(56, 189, 248, 0.35); background: rgba(56, 189, 248, 0.08); }
+  .pill.cyan b { color: var(--accent); }
+  .pill.amber { border-color: rgba(251, 191, 36, 0.35); background: rgba(251, 191, 36, 0.08); }
+  .pill.amber b { color: var(--amber); }
+
+  /* Collapsible Settings Drawer */
+  .settings {
+    display: none; padding: 12px 18px; border-bottom: 1px solid var(--border);
+    background: var(--panel); gap: 14px; flex-wrap: wrap; align-items: flex-end;
+  }
+  .settings.open { display: flex; }
+  .field { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--muted); }
+  .field.grow { flex: 1 1 280px; }
+  .field label { display: flex; justify-content: space-between; font-family: var(--mono); font-size: 11.5px; }
+  .field label span { color: var(--accent); }
+  .field input[type="text"] {
+    background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 7px; padding: 7px 10px; font-size: 13px; width: 100%;
+  }
+  .field input[type="range"] { width: 135px; accent-color: var(--accent); }
+
+  /* Chat Stream */
+  main {
+    flex: 1; overflow-y: auto; padding: 18px; display: flex; flex-direction: column; gap: 14px;
+  }
+  .empty {
+    margin: auto; text-align: center; max-width: 560px; padding: 24px;
+    border: 1px dashed var(--border); border-radius: 14px; background: rgba(17, 22, 34, 0.5);
+  }
+  .empty h2 { margin: 0 0 8px; font-size: 17px; }
+  .empty p { margin: 0 0 14px; font-size: 13.5px; color: var(--muted); line-height: 1.5; }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
+  .chip {
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--text);
+    padding: 6px 11px; border-radius: 999px; font-size: 12px; cursor: pointer;
+  }
+  .chip:hover { border-color: var(--accent); color: var(--accent); }
+
+  .msg {
+    display: flex; flex-direction: column; gap: 6px; padding: 13px 16px;
+    border-radius: 12px; border: 1px solid var(--border); max-width: 88%;
+    line-height: 1.58; font-size: 14.5px;
+  }
+  .msg.user { align-self: flex-end; background: var(--user-bg); border-color: #26406b; }
+  .msg.assistant { align-self: flex-start; background: var(--bot-bg); width: min(88%, 820px); }
+  .msg-head {
+    display: flex; justify-content: space-between; align-items: center; gap: 10px;
+    font-size: 11px; font-family: var(--mono); color: var(--muted);
+  }
+  .msg-body { white-space: pre-wrap; word-break: break-word; }
+  .msg-body pre {
+    background: #080b10; border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px 12px; overflow-x: auto; font-family: var(--mono); font-size: 12.5px; margin: 8px 0;
+  }
+  .msg-body code {
+    font-family: var(--mono); font-size: 12.5px; background: rgba(56, 189, 248, 0.1);
+    padding: 1px 5px; border-radius: 4px; color: #bae6fd;
+  }
+  .msg-body pre code { background: transparent; padding: 0; color: #dbeafe; }
+  .msg-meta {
+    margin-top: 4px; padding-top: 6px; border-top: 1px solid rgba(35, 45, 66, 0.7);
+    font-family: var(--mono); font-size: 11px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 10px;
+  }
+  .msg-meta .hit { color: var(--accent-2); }
+  .cursor {
+    display: inline-block; width: 7px; height: 14px; background: var(--accent);
+    vertical-align: text-bottom; margin-left: 2px; animation: blink 0.9s infinite;
+  }
+  @keyframes blink { 0%, 50% { opacity: 1; } 51%, 100% { opacity: 0; } }
+
+  /* Composer */
+  footer {
+    padding: 12px 18px 16px; border-top: 1px solid var(--border); background: var(--panel);
+  }
+  .composer { display: flex; gap: 10px; align-items: flex-end; }
+  textarea {
+    flex: 1; resize: none; min-height: 44px; max-height: 160px;
+    background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 10px; padding: 11px 13px; font-family: var(--sans); font-size: 14px; line-height: 1.4;
+    outline: none;
+  }
+  textarea:focus { border-color: var(--accent); }
+  .hint {
+    margin-top: 6px; display: flex; justify-content: space-between; font-size: 11px;
+    color: var(--muted); font-family: var(--mono);
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="top-row">
+      <div class="brand">
+        <div class="logo">{-1}</div>
+        <div>
+          <h1>bitnet-tryte <span id="hdr-ver" style="color:var(--accent);font-weight:600;font-family:var(--mono);font-size:13px;">v0.3.0</span></h1>
+          <div class="sub" id="hdr-model">Connecting to local 1.58-bit ternary server...</div>
+        </div>
+      </div>
+      <div class="actions">
+        <button class="btn" id="btn-settings" type="button">Settings</button>
+        <button class="btn" id="btn-reset" type="button">New Chat / Reset KV</button>
+      </div>
+    </div>
+    <div class="telemetry">
+      <span class="pill cyan">SIMD <b id="tel-simd">...</b></span>
+      <span class="pill">Head <b id="tel-head">...</b></span>
+      <span class="pill">RAM <b id="tel-ram">...</b></span>
+      <span class="pill good">Decode <b id="tel-dec">-- tok/s</b></span>
+      <span class="pill">Prefill <b id="tel-pre">-- tok/s</b></span>
+      <span class="pill amber">KV Hit <b id="tel-kv">0 / 0 tok</b></span>
+    </div>
+  </header>
+
+  <section class="settings" id="settings-drawer">
+    <div class="field grow">
+      <label for="in-system">System Prompt</label>
+      <input id="in-system" type="text" value="You are a helpful, concise AI assistant." />
+    </div>
+    <div class="field">
+      <label for="in-temp">Temperature <span id="val-temp">0.60</span></label>
+      <input id="in-temp" type="range" min="0" max="1.5" step="0.05" value="0.60" />
+    </div>
+    <div class="field">
+      <label for="in-topp">Top-P <span id="val-topp">0.90</span></label>
+      <input id="in-topp" type="range" min="0.1" max="1.0" step="0.05" value="0.90" />
+    </div>
+    <div class="field">
+      <label for="in-max">Max Tokens <span id="val-max">256</span></label>
+      <input id="in-max" type="range" min="32" max="1024" step="32" value="256" />
+    </div>
+  </section>
+
+  <main id="chat">
+    <div class="empty" id="empty-state">
+      <h2>1.58-Bit Balanced-Ternary LLM — Running 100% Locally</h2>
+      <p>Zero external dependencies, T-MAC SIMD register-LUT inference, and automatic prefix-matched KV-cache reuse across turns.</p>
+      <div class="chips">
+        <button class="chip" type="button" data-q="Explain balanced ternary computing in two concise sentences.">Explain balanced ternary computing</button>
+        <button class="chip" type="button" data-q="What is the capital of France?">What is the capital of France?</button>
+        <button class="chip" type="button" data-q="Write a 5-line Rust function to sum a slice of i32.">Write a 5-line Rust sum function</button>
+      </div>
+    </div>
+  </main>
+
+  <footer>
+    <div class="composer">
+      <textarea id="input" rows="1" placeholder="Ask BitNet-b1.58 anything... (Enter to send, Shift+Enter for newline)"></textarea>
+      <button class="btn primary" id="btn-send" type="button">Send</button>
+      <button class="btn danger" id="btn-stop" type="button" style="display:none;">Stop</button>
+    </div>
+    <div class="hint">
+      <span>OpenAI API: <code>POST /v1/chat/completions</code> &middot; <code>POST /v1/completions</code></span>
+      <span>Zero crates &middot; Localhost only</span>
+    </div>
+  </footer>
+</div>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const chatEl = $('chat');
+  const emptyEl = $('empty-state');
+  const inputEl = $('input');
+  const sendBtn = $('btn-send');
+  const stopBtn = $('btn-stop');
+  const resetBtn = $('btn-reset');
+  const settingsBtn = $('btn-settings');
+  const drawer = $('settings-drawer');
+
+  let history = [];
+  let modelId = 'bitnet-b1.58';
+  let controller = null;
+
+  function escapeHtml(s) {
+    return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+
+  function renderMarkdown(raw) {
+    const parts = raw.split(/```/);
+    let html = '';
+    for (let i = 0; i < parts.length; i++) {
+      if (i % 2 === 1) {
+        const block = parts[i].replace(/^[a-zA-Z0-9_+-]+\n/, '');
+        html += '<pre><code>' + escapeHtml(block) + '</code></pre>';
+      } else {
+        let seg = escapeHtml(parts[i]);
+        seg = seg.replace(/`([^`\n]+)`/g, '<code>$1</code>');
+        seg = seg.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+        html += seg;
+      }
+    }
+    return html;
+  }
+
+  async function loadModelInfo() {
+    try {
+      const r = await fetch('/v1/models');
+      const j = await r.json();
+      const m = j.data && j.data[0];
+      if (!m) return;
+      modelId = m.id;
+      const b = m.bitnet_tryte || {};
+      $('hdr-ver').textContent = 'v' + (b.version || '0.3.0');
+      $('hdr-model').textContent = `${m.id} · ${b.layers || '?'}L · d=${b.d_model || '?'} · vocab=${b.vocab_size || '?'} · ${b.threads || '?'} threads`;
+      $('tel-simd').textContent = b.simd_backend || 'SIMD';
+      $('tel-head').textContent = b.head_mode || 'F16';
+      $('tel-ram').textContent = `${b.total_mb || '?'} MB`;
+      $('tel-kv').textContent = `0 / ${b.kv_len || 0} tok`;
+    } catch (e) {
+      $('hdr-model').textContent = 'Error connecting to /v1/models';
+    }
+  }
+
+  function appendMessage(role, text) {
+    if (emptyEl) emptyEl.style.display = 'none';
+    const card = document.createElement('div');
+    card.className = 'msg ' + role;
+    const head = document.createElement('div');
+    head.className = 'msg-head';
+    head.innerHTML = `<span>${role === 'user' ? 'YOU' : 'BITNET-TRYTE'}</span><span>${new Date().toLocaleTimeString()}</span>`;
+    const body = document.createElement('div');
+    body.className = 'msg-body';
+    body.innerHTML = renderMarkdown(text);
+    card.appendChild(head);
+    card.appendChild(body);
+    chatEl.appendChild(card);
+    chatEl.scrollTop = chatEl.scrollHeight;
+    return { card, body };
+  }
+
+  async function sendPrompt(overrideText) {
+    const text = (overrideText !== undefined ? overrideText : inputEl.value).trim();
+    if (!text || controller) return;
+    inputEl.value = '';
+    inputEl.style.height = 'auto';
+
+    appendMessage('user', text);
+    const bot = appendMessage('assistant', '');
+    bot.body.innerHTML = '<span class="cursor"></span>';
+
+    const messages = [{ role: 'system', content: $('in-system').value }];
+    for (const [u, a] of history) {
+      messages.push({ role: 'user', content: u });
+      messages.push({ role: 'assistant', content: a });
+    }
+    messages.push({ role: 'user', content: text });
+
+    controller = new AbortController();
+    sendBtn.style.display = 'none';
+    stopBtn.style.display = 'inline-block';
+
+    let reply = '';
+    let timings = null;
+    try {
+      const resp = await fetch('/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          model: modelId,
+          messages,
+          stream: true,
+          temperature: parseFloat($('in-temp').value),
+          top_p: parseFloat($('in-topp').value),
+          max_tokens: parseInt($('in-max').value, 10)
+        })
+      });
+      const reader = resp.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf('\n\n')) !== -1) {
+          const frame = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 2);
+          if (!frame.startsWith('data:')) continue;
+          const payload = frame.slice(5).trim();
+          if (payload === '[DONE]') continue;
+          try {
+            const obj = JSON.parse(payload);
+            const delta = obj.choices && obj.choices[0] && obj.choices[0].delta;
+            if (delta && delta.content) {
+              reply += delta.content;
+              bot.body.innerHTML = renderMarkdown(reply) + '<span class="cursor"></span>';
+              chatEl.scrollTop = chatEl.scrollHeight;
+            }
+            if (obj.timings) timings = obj.timings;
+          } catch (_) {}
+        }
+      }
+    } catch (err) {
+      if (err.name !== 'AbortError') {
+        reply += `\n[Error: ${err.message}]`;
+      }
+    } finally {
+      bot.body.innerHTML = renderMarkdown(reply || '(stopped)');
+      if (timings) {
+        $('tel-dec').textContent = `${timings.decode_tps.toFixed(1)} tok/s`;
+        $('tel-pre').textContent = `${timings.prefill_tps.toFixed(1)} tok/s`;
+        $('tel-kv').textContent = `${timings.kv_reused_tokens} reused / ${timings.kv_seq_len} ctx`;
+        const meta = document.createElement('div');
+        meta.className = 'msg-meta';
+        meta.innerHTML = `<span class="hit">KV reused: ${timings.kv_reused_tokens} tok</span><span>new prefill: ${timings.prefill_tokens} tok (${timings.prefill_ms.toFixed(0)} ms)</span><span>decode: ${timings.decode_tokens} tok @ ${timings.decode_tps.toFixed(1)} tok/s</span>`;
+        bot.card.appendChild(meta);
+      }
+      if (reply.trim()) history.push([text, reply.trim()]);
+      controller = null;
+      sendBtn.style.display = 'inline-block';
+      stopBtn.style.display = 'none';
+      chatEl.scrollTop = chatEl.scrollHeight;
+    }
+  }
+
+  sendBtn.addEventListener('click', () => sendPrompt());
+  stopBtn.addEventListener('click', () => { if (controller) controller.abort(); });
+  resetBtn.addEventListener('click', async () => {
+    if (controller) controller.abort();
+    history = [];
+    chatEl.innerHTML = '';
+    if (emptyEl) { emptyEl.style.display = 'block'; chatEl.appendChild(emptyEl); }
+    try { await fetch('/v1/reset', { method: 'POST' }); } catch (_) {}
+    $('tel-kv').textContent = '0 / 0 tok';
+  });
+  settingsBtn.addEventListener('click', () => drawer.classList.toggle('open'));
+
+  $('in-temp').addEventListener('input', (e) => { $('val-temp').textContent = parseFloat(e.target.value).toFixed(2); });
+  $('in-topp').addEventListener('input', (e) => { $('val-topp').textContent = parseFloat(e.target.value).toFixed(2); });
+  $('in-max').addEventListener('input', (e) => { $('val-max').textContent = e.target.value; });
+
+  inputEl.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendPrompt(); }
+  });
+  inputEl.addEventListener('input', () => {
+    inputEl.style.height = 'auto';
+    inputEl.style.height = Math.min(inputEl.scrollHeight, 160) + 'px';
+  });
+  document.querySelectorAll('.chip').forEach((c) => {
+    c.addEventListener('click', () => sendPrompt(c.getAttribute('data-q')));
+  });
+
+  loadModelInfo();
+})();
+</script>
+</body>
+</html>

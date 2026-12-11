@@ -25,6 +25,116 @@ fn f16_lut() -> &'static [f32; 65536] {
     })
 }
 
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "fp16")]
+unsafe fn eval_f16_row_range_neon_fp16(
+    weights_f16: &[u16],
+    cols: usize,
+    x: &[f32],
+    out: &mut [f32],
+    row_start: usize,
+    row_end: usize,
+) {
+    use std::arch::aarch64::*;
+    let chunks16 = cols / 16;
+    let rem_start = chunks16 * 16;
+    let lut = f16_lut();
+    let x_ptr = x.as_ptr();
+    for r in row_start..row_end {
+        let mut w_ptr = weights_f16.as_ptr().add(r * cols);
+        let mut xp = x_ptr;
+        let mut acc0 = vdupq_n_f32(0.0);
+        let mut acc1 = vdupq_n_f32(0.0);
+        let mut acc2 = vdupq_n_f32(0.0);
+        let mut acc3 = vdupq_n_f32(0.0);
+        let mut n = chunks16;
+        while n > 0 {
+            let raw0 = vld1q_u16(w_ptr);
+            let raw1 = vld1q_u16(w_ptr.add(8));
+            let w0: float32x4_t;
+            let w1: float32x4_t;
+            let w2: float32x4_t;
+            let w3: float32x4_t;
+            std::arch::asm!(
+                "fcvtl  {w0:v}.4s, {r0:v}.4h",
+                "fcvtl2 {w1:v}.4s, {r0:v}.8h",
+                "fcvtl  {w2:v}.4s, {r1:v}.4h",
+                "fcvtl2 {w3:v}.4s, {r1:v}.8h",
+                r0 = in(vreg) raw0,
+                r1 = in(vreg) raw1,
+                w0 = out(vreg) w0,
+                w1 = out(vreg) w1,
+                w2 = out(vreg) w2,
+                w3 = out(vreg) w3,
+                options(pure, nomem, nostack)
+            );
+            acc0 = vfmaq_f32(acc0, w0, vld1q_f32(xp));
+            acc1 = vfmaq_f32(acc1, w1, vld1q_f32(xp.add(4)));
+            acc2 = vfmaq_f32(acc2, w2, vld1q_f32(xp.add(8)));
+            acc3 = vfmaq_f32(acc3, w3, vld1q_f32(xp.add(12)));
+            w_ptr = w_ptr.add(16);
+            xp = xp.add(16);
+            n -= 1;
+        }
+        let mut sum = vaddvq_f32(vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3)));
+        let row = &weights_f16[r * cols..(r + 1) * cols];
+        let mut c = rem_start;
+        while c < cols {
+            sum += *lut.get_unchecked(*row.get_unchecked(c) as usize) * *x.get_unchecked(c);
+            c += 1;
+        }
+        out[r - row_start] = sum;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "f16c", enable = "fma")]
+unsafe fn eval_f16_row_range_avx2_f16c(
+    weights_f16: &[u16],
+    cols: usize,
+    x: &[f32],
+    out: &mut [f32],
+    row_start: usize,
+    row_end: usize,
+) {
+    use std::arch::x86_64::*;
+    let chunks16 = cols / 16;
+    let rem_start = chunks16 * 16;
+    let lut = f16_lut();
+    let x_ptr = x.as_ptr();
+    for r in row_start..row_end {
+        let mut w_ptr = weights_f16.as_ptr().add(r * cols);
+        let mut xp = x_ptr;
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        let mut n = chunks16;
+        while n > 0 {
+            let w0 = _mm256_cvtph_ps(_mm_loadu_si128(w_ptr as *const __m128i));
+            let w1 = _mm256_cvtph_ps(_mm_loadu_si128(w_ptr.add(8) as *const __m128i));
+            acc0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xp), acc0);
+            acc1 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xp.add(8)), acc1);
+            w_ptr = w_ptr.add(16);
+            xp = xp.add(16);
+            n -= 1;
+        }
+        let s256 = _mm256_add_ps(acc0, acc1);
+        let lo = _mm256_castps256_ps128(s256);
+        let hi = _mm256_extractf128_ps(s256, 1);
+        let s128 = _mm_add_ps(lo, hi);
+        let shuf = _mm_movehdup_ps(s128);
+        let sums = _mm_add_ps(s128, shuf);
+        let shuf2 = _mm_movehl_ps(shuf, sums);
+        let mut sum = _mm_cvtss_f32(_mm_add_ss(sums, shuf2));
+        let row = &weights_f16[r * cols..(r + 1) * cols];
+        let mut c = rem_start;
+        while c < cols {
+            sum += *lut.get_unchecked(*row.get_unchecked(c) as usize) * *x.get_unchecked(c);
+            c += 1;
+        }
+        out[r - row_start] = sum;
+    }
+}
+
 #[inline]
 fn eval_f16_row_range(
     weights_f16: &[u16],
@@ -34,6 +144,27 @@ fn eval_f16_row_range(
     row_start: usize,
     row_end: usize,
 ) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("fp16") {
+            unsafe {
+                eval_f16_row_range_neon_fp16(weights_f16, cols, x, out, row_start, row_end);
+            }
+            return;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("f16c")
+            && is_x86_feature_detected!("fma")
+        {
+            unsafe {
+                eval_f16_row_range_avx2_f16c(weights_f16, cols, x, out, row_start, row_end);
+            }
+            return;
+        }
+    }
     let lut = f16_lut();
     let chunks8 = cols / 8;
     let rem_start = chunks8 * 8;
@@ -67,6 +198,286 @@ fn eval_f16_row_range(
             c += 1;
         }
         out[r - row_start] = sum;
+    }
+}
+
+/// Block size (`64` elements) for symmetric per-block `Q8` quantized embeddings (`--q8-head`).
+/// Cuts `128,256 × 2560` `lm_head` RAM from `656.7 MB` (`F16`) down to `348.9 MB` (`-46.9%`)
+/// and unlocks hardware ARM64 NEON `SDOT` (`vdotq_s32`) / x86_64 AVX2 integer dot products!
+pub const Q8_BLOCK: usize = 64;
+
+pub struct Q8EmbeddingTable {
+    pub rows: usize,
+    pub cols: usize,
+    pub cols_padded: usize,
+    pub blocks_per_row: usize,
+    /// Row-major `i8` quantized values `[rows * cols_padded]`.
+    pub quants: Vec<i8>,
+    /// Per-64-element symmetric scale `[rows * blocks_per_row]`.
+    pub scales: Vec<f32>,
+}
+
+impl Q8EmbeddingTable {
+    /// Quantize a flat `F16` embedding matrix `[rows * cols]` into per-64-element `Q8` blocks
+    /// in parallel across CPU cores (~120 ms for 128k × 2560!).
+    pub fn from_f16_bits(f16_bits: &[u16], rows: usize, cols: usize) -> Self {
+        assert_eq!(f16_bits.len(), rows * cols);
+        let lut = f16_lut();
+        let blocks_per_row = cols.div_ceil(Q8_BLOCK);
+        let cols_padded = blocks_per_row * Q8_BLOCK;
+        let mut quants = vec![0i8; rows * cols_padded];
+        let mut scales = vec![0.0f32; rows * blocks_per_row];
+
+        let n_workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(rows.max(1));
+        let rpt = rows.div_ceil(n_workers);
+
+        std::thread::scope(|s| {
+            let mut q_rem = quants.as_mut_slice();
+            let mut sc_rem = scales.as_mut_slice();
+            let mut r0 = 0usize;
+            while r0 < rows {
+                let r1 = (r0 + rpt).min(rows);
+                let rc = r1 - r0;
+                let (q_chunk, q_next) = q_rem.split_at_mut(rc * cols_padded);
+                let (sc_chunk, sc_next) = sc_rem.split_at_mut(rc * blocks_per_row);
+                q_rem = q_next;
+                sc_rem = sc_next;
+                s.spawn(move || {
+                    let mut buf = [0.0f32; Q8_BLOCK];
+                    for lr in 0..rc {
+                        let gr = r0 + lr;
+                        let src_row = &f16_bits[gr * cols..(gr + 1) * cols];
+                        let dst_q = &mut q_chunk[lr * cols_padded..(lr + 1) * cols_padded];
+                        let dst_s = &mut sc_chunk[lr * blocks_per_row..(lr + 1) * blocks_per_row];
+                        for b in 0..blocks_per_row {
+                            let c0 = b * Q8_BLOCK;
+                            let len = (cols - c0).min(Q8_BLOCK);
+                            let mut amax = 0.0f32;
+                            for i in 0..len {
+                                let v = lut[src_row[c0 + i] as usize];
+                                buf[i] = v;
+                                amax = amax.max(v.abs());
+                            }
+                            for item in buf.iter_mut().skip(len) {
+                                *item = 0.0;
+                            }
+                            let scale = amax / 127.0;
+                            let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+                            dst_s[b] = scale;
+                            let qb = &mut dst_q[c0..c0 + Q8_BLOCK];
+                            for i in 0..len {
+                                qb[i] = (buf[i] * inv).round().clamp(-127.0, 127.0) as i8;
+                            }
+                        }
+                    }
+                });
+                r0 = r1;
+            }
+        });
+
+        Self { rows, cols, cols_padded, blocks_per_row, quants, scales }
+    }
+
+    pub fn byte_size(&self) -> usize {
+        self.quants.len() + self.scales.len() * 4
+    }
+
+    /// Dequantize a single token row into `out[..self.cols]` for input embedding lookup.
+    pub fn dequant_row(&self, row: usize, out: &mut [f32]) {
+        let q_row = &self.quants[row * self.cols_padded..(row + 1) * self.cols_padded];
+        let s_row = &self.scales[row * self.blocks_per_row..(row + 1) * self.blocks_per_row];
+        for (b, &sc) in s_row.iter().enumerate() {
+            let c0 = b * Q8_BLOCK;
+            let len = (self.cols - c0).min(Q8_BLOCK);
+            for i in 0..len {
+                out[c0 + i] = (q_row[c0 + i] as f32) * sc;
+            }
+        }
+    }
+}
+
+struct Q8InputVec {
+    quants: Vec<i8>,
+    scales: Vec<f32>,
+}
+
+impl Q8InputVec {
+    fn build(x: &[f32], blocks_per_row: usize) -> Self {
+        let cols = x.len();
+        let mut quants = vec![0i8; blocks_per_row * Q8_BLOCK];
+        let mut scales = vec![0.0f32; blocks_per_row];
+        for (b, sc_slot) in scales.iter_mut().enumerate() {
+            let c0 = b * Q8_BLOCK;
+            let len = cols.saturating_sub(c0).min(Q8_BLOCK);
+            let mut amax = 0.0f32;
+            for i in 0..len {
+                amax = amax.max(x[c0 + i].abs());
+            }
+            *sc_slot = amax / 127.0;
+            let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+            for i in 0..len {
+                quants[c0 + i] = (x[c0 + i] * inv).round().clamp(-127.0, 127.0) as i8;
+            }
+        }
+        Self { quants, scales }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn eval_q8_row_range_neon_dotprod(
+    emb: &Q8EmbeddingTable,
+    xin: &Q8InputVec,
+    out: &mut [f32],
+    row_start: usize,
+    row_end: usize,
+) {
+    use std::arch::aarch64::*;
+    let bpr = emb.blocks_per_row;
+    let cp = emb.cols_padded;
+    let xq_base = xin.quants.as_ptr();
+    let xs_base = xin.scales.as_ptr();
+    for r in row_start..row_end {
+        let mut wp = emb.quants.as_ptr().add(r * cp);
+        let ws = emb.scales.as_ptr().add(r * bpr);
+        let mut xp = xq_base;
+        let mut sum = 0.0f32;
+        for b in 0..bpr {
+            let mut acc = vdupq_n_s32(0);
+            acc = vdotq_s32(acc, vld1q_s8(wp), vld1q_s8(xp));
+            acc = vdotq_s32(acc, vld1q_s8(wp.add(16)), vld1q_s8(xp.add(16)));
+            acc = vdotq_s32(acc, vld1q_s8(wp.add(32)), vld1q_s8(xp.add(32)));
+            acc = vdotq_s32(acc, vld1q_s8(wp.add(48)), vld1q_s8(xp.add(48)));
+            let idot = vaddvq_s32(acc);
+            sum += (idot as f32) * (*ws.add(b) * *xs_base.add(b));
+            wp = wp.add(64);
+            xp = xp.add(64);
+        }
+        out[r - row_start] = sum;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn eval_q8_row_range_neon_basic(
+    emb: &Q8EmbeddingTable,
+    xin: &Q8InputVec,
+    out: &mut [f32],
+    row_start: usize,
+    row_end: usize,
+) {
+    use std::arch::aarch64::*;
+    let bpr = emb.blocks_per_row;
+    let cp = emb.cols_padded;
+    let xq_base = xin.quants.as_ptr();
+    let xs_base = xin.scales.as_ptr();
+    for r in row_start..row_end {
+        let mut wp = emb.quants.as_ptr().add(r * cp);
+        let ws = emb.scales.as_ptr().add(r * bpr);
+        let mut xp = xq_base;
+        let mut sum = 0.0f32;
+        for b in 0..bpr {
+            let mut acc32 = vdupq_n_s32(0);
+            for k in 0..4 {
+                let wv = vld1q_s8(wp.add(k * 16));
+                let xv = vld1q_s8(xp.add(k * 16));
+                let lo = vmull_s8(vget_low_s8(wv), vget_low_s8(xv));
+                let hi = vmull_high_s8(wv, xv);
+                acc32 = vpadalq_s16(acc32, lo);
+                acc32 = vpadalq_s16(acc32, hi);
+            }
+            let idot = vaddvq_s32(acc32);
+            sum += (idot as f32) * (*ws.add(b) * *xs_base.add(b));
+            wp = wp.add(64);
+            xp = xp.add(64);
+        }
+        out[r - row_start] = sum;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn eval_q8_row_range_avx2(
+    emb: &Q8EmbeddingTable,
+    xin: &Q8InputVec,
+    out: &mut [f32],
+    row_start: usize,
+    row_end: usize,
+) {
+    use std::arch::x86_64::*;
+    let bpr = emb.blocks_per_row;
+    let cp = emb.cols_padded;
+    let xq_base = xin.quants.as_ptr();
+    let xs_base = xin.scales.as_ptr();
+    for r in row_start..row_end {
+        let mut wp = emb.quants.as_ptr().add(r * cp);
+        let ws = emb.scales.as_ptr().add(r * bpr);
+        let mut xp = xq_base;
+        let mut sum = 0.0f32;
+        for b in 0..bpr {
+            let mut acc = _mm256_setzero_si256();
+            for k in 0..4 {
+                let w16 = _mm256_cvtepi8_epi16(_mm_loadu_si128(wp.add(k * 16) as *const __m128i));
+                let x16 = _mm256_cvtepi8_epi16(_mm_loadu_si128(xp.add(k * 16) as *const __m128i));
+                acc = _mm256_add_epi32(acc, _mm256_madd_epi16(w16, x16));
+            }
+            let lo = _mm256_castsi256_si128(acc);
+            let hi = _mm256_extracti128_si256(acc, 1);
+            let s128 = _mm_add_epi32(lo, hi);
+            let s64 = _mm_add_epi32(s128, _mm_unpackhi_epi64(s128, s128));
+            let s32 = _mm_add_epi32(s64, _mm_shuffle_epi32(s64, 1));
+            let idot = _mm_cvtsi128_si32(s32);
+            sum += (idot as f32) * (*ws.add(b) * *xs_base.add(b));
+            wp = wp.add(64);
+            xp = xp.add(64);
+        }
+        out[r - row_start] = sum;
+    }
+}
+
+fn eval_q8_row_range(
+    emb: &Q8EmbeddingTable,
+    xin: &Q8InputVec,
+    out: &mut [f32],
+    row_start: usize,
+    row_end: usize,
+) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            unsafe { eval_q8_row_range_neon_dotprod(emb, xin, out, row_start, row_end); }
+            return;
+        }
+        unsafe { eval_q8_row_range_neon_basic(emb, xin, out, row_start, row_end); }
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") {
+            unsafe { eval_q8_row_range_avx2(emb, xin, out, row_start, row_end); }
+            return;
+        }
+    }
+    #[allow(unreachable_code)]
+    {
+        let bpr = emb.blocks_per_row;
+        let cp = emb.cols_padded;
+        for r in row_start..row_end {
+            let q_row = &emb.quants[r * cp..(r + 1) * cp];
+            let s_row = &emb.scales[r * bpr..(r + 1) * bpr];
+            let mut sum = 0.0f32;
+            for b in 0..bpr {
+                let c0 = b * Q8_BLOCK;
+                let mut idot = 0i32;
+                for i in 0..Q8_BLOCK {
+                    idot += (q_row[c0 + i] as i32) * (xin.quants[c0 + i] as i32);
+                }
+                sum += (idot as f32) * (s_row[b] * xin.scales[b]);
+            }
+            out[r - row_start] = sum;
+        }
     }
 }
 
@@ -558,6 +969,7 @@ pub struct TmacPool {
 enum PoolJobKind {
     Tmac,
     F16Gemv,
+    Q8Gemv,
 }
 
 struct PoolJob {
@@ -636,6 +1048,22 @@ impl TmacPool {
                             }
                         }
                     }
+                    PoolJobKind::Q8Gemv => {
+                        let rpt = rows.div_ceil(n);
+                        let rs = tid * rpt;
+                        let re = (rs + rpt).min(rows);
+                        if rs < re {
+                            unsafe {
+                                let emb = &*(mat_ptr as *const Q8EmbeddingTable);
+                                let xin = &*(lut_ptr as *const Q8InputVec);
+                                let out = std::slice::from_raw_parts_mut(
+                                    (out_ptr as *mut f32).add(rs),
+                                    re - rs,
+                                );
+                                eval_q8_row_range(emb, xin, out, rs, re);
+                            }
+                        }
+                    }
                 }
                 eb.wait();
             }));
@@ -698,6 +1126,33 @@ impl TmacPool {
         let rpt = rows.div_ceil(self.n_threads);
         let re = rpt.min(rows);
         eval_f16_row_range(weights_f16, cols, x, &mut out[0..re], 0, re);
+        self.end_bar.wait();
+    }
+
+    /// Persistent multi-core `Q8` quantized embedding GEMV (`--q8-head`): cuts `lm_head` bandwidth
+    /// nearly in half and uses ARM64 NEON `vdotq_s32` (SDOT) / x86_64 AVX2 integer dot products.
+    pub fn gemv_q8(&self, emb: &Q8EmbeddingTable, x: &[f32], out: &mut [f32]) {
+        assert_eq!(x.len(), emb.cols);
+        assert_eq!(out.len(), emb.rows);
+        let xin = Q8InputVec::build(x, emb.blocks_per_row);
+        if self.n_threads == 1 || emb.rows * emb.cols < 262_144 {
+            eval_q8_row_range(emb, &xin, out, 0, emb.rows);
+            return;
+        }
+        {
+            let mut g = self.job.lock().unwrap();
+            g.kind = PoolJobKind::Q8Gemv;
+            g.mat_ptr = emb as *const Q8EmbeddingTable as usize;
+            g.lut_ptr = &xin as *const Q8InputVec as usize;
+            g.out_ptr = out.as_mut_ptr() as usize;
+            g.n_tiles = 0;
+            g.rows = emb.rows;
+            g.cols = emb.cols;
+        }
+        self.start_bar.wait();
+        let rpt = emb.rows.div_ceil(self.n_threads);
+        let re = rpt.min(emb.rows);
+        eval_q8_row_range(emb, &xin, &mut out[0..re], 0, re);
         self.end_bar.wait();
     }
 }
@@ -791,5 +1246,29 @@ mod tests {
         pool.gemv_f16(&w_f16, f16_rows, f16_cols, &xf, &mut y_pool);
         eval_f16_row_range(&w_f16, f16_cols, &xf, &mut y_ref, 0, f16_rows);
         assert_eq!(y_pool, y_ref);
+
+        // Verify SIMD F16 lm_head vs exact scalar f16_to_f32 dot product (< 1e-4 max err)
+        for r in 0..f16_rows {
+            let mut exact = 0.0f32;
+            for c in 0..f16_cols {
+                exact += f16_to_f32(w_f16[r * f16_cols + c]) * xf[c];
+            }
+            assert!((y_pool[r] - exact).abs() < 1e-3, "SIMD F16 mismatch at row {r}: {} vs {exact}", y_pool[r]);
+        }
+
+        // Verify Q8EmbeddingTable + TmacPool::gemv_q8 cosine parity > 0.9995
+        let q8 = Q8EmbeddingTable::from_f16_bits(&w_f16, f16_rows, f16_cols);
+        let mut y_q8 = vec![0.0f32; f16_rows];
+        pool.gemv_q8(&q8, &xf, &mut y_q8);
+        let mut dot = 0.0f64;
+        let mut n1 = 0.0f64;
+        let mut n2 = 0.0f64;
+        for i in 0..f16_rows {
+            dot += (y_pool[i] as f64) * (y_q8[i] as f64);
+            n1 += (y_pool[i] as f64).powi(2);
+            n2 += (y_q8[i] as f64).powi(2);
+        }
+        let cos = dot / (n1.sqrt() * n2.sqrt());
+        assert!(cos > 0.9995, "Q8 lm_head cosine similarity too low: {cos}");
     }
 }

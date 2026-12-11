@@ -9,10 +9,22 @@
 
 use crate::gguf::{f16_to_f32, pack_trits_tq1_0, GgmlType, GgufFile, GgufValue, GgufWriter};
 use crate::quantize::{quantize_absmean, synthetic_fp32_weights};
-use crate::tmac::{TmacMatrix, TmacPool};
+use crate::tmac::{Q8EmbeddingTable, TmacMatrix, TmacPool};
 use crate::tokenizer::BpeTokenizer;
 use std::io;
 use std::path::Path;
+
+/// Model loading options (`q8_head = false` keeps lossless SIMD `F16` embeddings by default;
+/// `q8_head = true` quantizes `token_embd` to `Q8` blocks, cutting RAM ~308 MB and accelerating `lm_head`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LoadOptions {
+    pub q8_head: bool,
+}
+
+pub enum EmbeddingTable {
+    F16(Vec<u16>),
+    Q8(Q8EmbeddingTable),
+}
 
 #[derive(Debug, Clone)]
 pub struct GgufModelConfig {
@@ -45,32 +57,66 @@ pub struct GgufLayer {
 
 pub struct GgufBitnetModel {
     pub cfg: GgufModelConfig,
+    pub model_name: String,
     pub tokenizer: BpeTokenizer,
-    /// Compact IEEE-754 `f16` token embeddings `[vocab_size * d_model]`.
-    pub token_embd_f16: Vec<u16>,
+    /// Token embeddings & tied `lm_head`: lossless `F16` (default) or quantized `Q8` (`--q8-head`).
+    pub token_embd: EmbeddingTable,
     pub layers: Vec<GgufLayer>,
     pub output_norm: Vec<f32>,
-    /// Optional untied `output.weight`; if `None`, ties directly to `token_embd_f16`.
+    /// Optional untied `output.weight`; if `None`, ties directly to `token_embd`.
     pub lm_head: Option<TmacMatrix>,
 }
 
 pub struct GgufKvCache {
+    pub tokens: Vec<u32>,
     pub k: Vec<Vec<Vec<f32>>>, // [layer][pos][kv_dim]
     pub v: Vec<Vec<Vec<f32>>>,
 }
 
 impl GgufKvCache {
     pub fn new(n_layers: usize) -> Self {
-        Self { k: vec![Vec::new(); n_layers], v: vec![Vec::new(); n_layers] }
+        Self {
+            tokens: Vec::new(),
+            k: vec![Vec::new(); n_layers],
+            v: vec![Vec::new(); n_layers],
+        }
     }
 
     pub fn clear(&mut self) {
+        self.tokens.clear();
         for layer in &mut self.k {
             layer.clear();
         }
         for layer in &mut self.v {
             layer.clear();
         }
+    }
+
+    /// Truncate KV cache to exact prefix length `len` (preserving cached states for `0..len`).
+    pub fn truncate(&mut self, len: usize) {
+        if len < self.tokens.len() {
+            self.tokens.truncate(len);
+        }
+        for layer in &mut self.k {
+            if len < layer.len() {
+                layer.truncate(len);
+            }
+        }
+        for layer in &mut self.v {
+            if len < layer.len() {
+                layer.truncate(len);
+            }
+        }
+    }
+
+    /// Number of leading tokens in `prompt` that already match this KV cache.
+    pub fn common_prefix_len(&self, prompt: &[u32]) -> usize {
+        let mut n = 0usize;
+        let lim = self.tokens.len().min(prompt.len());
+        while n < lim && self.tokens[n] == prompt[n] {
+            n += 1;
+        }
+        n
     }
 
     pub fn seq_len(&self) -> usize {
@@ -266,14 +312,25 @@ fn apply_rope(
 }
 
 impl GgufBitnetModel {
+    /// Load a complete BitNet-b1.58 / Llama GGUF model with default lossless SIMD `F16` embeddings.
+    pub fn from_gguf(gguf: &GgufFile) -> io::Result<Self> {
+        Self::from_gguf_with_options(gguf, LoadOptions::default())
+    }
+
     /// Load a complete BitNet-b1.58 / Llama GGUF model and compile all linear layers to T-MAC SIMD
     /// in parallel across CPU cores!
-    pub fn from_gguf(gguf: &GgufFile) -> io::Result<Self> {
+    pub fn from_gguf_with_options(gguf: &GgufFile, opts: LoadOptions) -> io::Result<Self> {
         let arch = gguf
             .metadata
             .get("general.architecture")
             .and_then(|v| v.as_str())
             .unwrap_or("bitnet")
+            .to_string();
+        let model_name = gguf
+            .metadata
+            .get("general.name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&arch)
             .to_string();
 
         let get_u32 = |suffix: &str| -> Option<usize> {
@@ -300,6 +357,13 @@ impl GgufBitnetModel {
         let emb_info = gguf.tensor_info("token_embd.weight").unwrap();
         let d_model = get_u32("embedding_length").unwrap_or(emb_info.dims[0] as usize);
         let vocab_size = token_embd_f16.len() / d_model;
+        let token_embd = if opts.q8_head {
+            let q8 = Q8EmbeddingTable::from_f16_bits(&token_embd_f16, vocab_size, d_model);
+            drop(token_embd_f16);
+            EmbeddingTable::Q8(q8)
+        } else {
+            EmbeddingTable::F16(token_embd_f16)
+        };
         let n_layers = get_u32("block_count").unwrap_or(1);
         let n_heads = get_u32("attention.head_count").unwrap_or(4);
         let n_kv_heads = get_u32("attention.head_count_kv").unwrap_or(n_heads);
@@ -390,8 +454,9 @@ impl GgufBitnetModel {
                 use_relu2,
                 neox_rope,
             },
+            model_name,
             tokenizer,
-            token_embd_f16,
+            token_embd,
             layers,
             output_norm,
             lm_head,
@@ -399,8 +464,23 @@ impl GgufBitnetModel {
     }
 
     pub fn load(path: &Path) -> io::Result<Self> {
+        Self::load_with_options(path, LoadOptions::default())
+    }
+
+    pub fn load_with_options(path: &Path, opts: LoadOptions) -> io::Result<Self> {
         let gguf = GgufFile::load(path)?;
-        Self::from_gguf(&gguf)
+        Self::from_gguf_with_options(&gguf, opts)
+    }
+
+    pub fn head_mode_name(&self) -> &'static str {
+        if self.lm_head.is_some() {
+            "T-MAC untied"
+        } else {
+            match self.token_embd {
+                EmbeddingTable::F16(_) => "F16 SIMD",
+                EmbeddingTable::Q8(_) => "Q8_0 SDOT",
+            }
+        }
     }
 
     /// Total T-MAC packed weight footprint across all transformer layers (bytes).
@@ -421,9 +501,38 @@ impl GgufBitnetModel {
         bytes
     }
 
-    /// Compact F16 embedding table footprint (bytes).
+    /// Embedding table footprint (bytes) — `F16` (`~626 MB`) or `Q8` (`~333 MB`).
     pub fn embedding_bytes(&self) -> usize {
-        self.token_embd_f16.len() * 2
+        match &self.token_embd {
+            EmbeddingTable::F16(v) => v.len() * 2,
+            EmbeddingTable::Q8(q) => q.byte_size(),
+        }
+    }
+
+    /// Incrementally prefill `prompt_ids` reusing any matching cached prefix in `cache`!
+    /// Returns `(reused_tokens, newly_prefilled_tokens)` and guarantees `sc.logits` holds the
+    /// exact next-token logits after the final prompt token.
+    pub fn prefill_incremental(
+        &self,
+        prompt_ids: &[u32],
+        cache: &mut GgufKvCache,
+        sc: &mut ForwardScratch,
+        pool: &TmacPool,
+    ) -> (usize, usize) {
+        if prompt_ids.is_empty() {
+            return (0, 0);
+        }
+        // Always evaluate at least the final prompt token so `sc.logits` is fresh!
+        let max_reuse = prompt_ids.len().saturating_sub(1);
+        let reuse = cache.common_prefix_len(prompt_ids).min(max_reuse);
+        cache.truncate(reuse);
+        let new_count = prompt_ids.len() - reuse;
+        for (offset, &tid) in prompt_ids[reuse..].iter().enumerate() {
+            let pos = reuse + offset;
+            let is_last = pos + 1 == prompt_ids.len();
+            self.forward_token_pooled(tid, pos, cache, sc, pool, is_last);
+        }
+        (reuse, new_count)
     }
 
     /// Zero-allocation single-token forward pass using persistent `TmacPool`.
@@ -445,10 +554,18 @@ impl GgufBitnetModel {
         let inv_sqrt_hd = 1.0f32 / (head_dim as f32).sqrt();
 
         let tid = (token_id as usize).min(self.cfg.vocab_size - 1);
-        let emb_row = &self.token_embd_f16[tid * d..(tid + 1) * d];
-        for i in 0..d {
-            sc.x[i] = f16_to_f32(emb_row[i]);
+        match &self.token_embd {
+            EmbeddingTable::F16(v) => {
+                let emb_row = &v[tid * d..(tid + 1) * d];
+                for i in 0..d {
+                    sc.x[i] = f16_to_f32(emb_row[i]);
+                }
+            }
+            EmbeddingTable::Q8(q) => {
+                q.dequant_row(tid, &mut sc.x);
+            }
         }
+        cache.tokens.push(token_id);
 
         for (li, blk) in self.layers.iter().enumerate() {
             rms_norm_weighted(&sc.x, &blk.attn_norm, self.cfg.rms_eps, &mut sc.xn);
@@ -537,7 +654,14 @@ impl GgufBitnetModel {
         if let Some(head) = &self.lm_head {
             pool.gemv(head, &sc.xn, &mut sc.logits);
         } else {
-            pool.gemv_f16(&self.token_embd_f16, self.cfg.vocab_size, d, &sc.xn, &mut sc.logits);
+            match &self.token_embd {
+                EmbeddingTable::F16(v) => {
+                    pool.gemv_f16(v, self.cfg.vocab_size, d, &sc.xn, &mut sc.logits);
+                }
+                EmbeddingTable::Q8(q) => {
+                    pool.gemv_q8(q, &sc.xn, &mut sc.logits);
+                }
+            }
         }
     }
 
@@ -656,5 +780,18 @@ mod tests {
         let mut rng = sampler.seed;
         let next = sample_token(&sc.logits, &prompt_ids, &sampler, &mut rng);
         assert!((next as usize) < model.cfg.vocab_size);
+
+        // Verify incremental prefix-matched KV reuse matches a fresh full prefill bit-for-bit!
+        let extended = model.tokenizer.encode("Tryte BitNet 1.58 ternary", true);
+        let (reused, new_toks) = model.prefill_incremental(&extended, &mut cache, &mut sc, &pool);
+        assert_eq!(reused, prompt_ids.len());
+        assert_eq!(new_toks, extended.len() - prompt_ids.len());
+        let logits_inc = sc.logits.clone();
+
+        let mut fresh_cache = GgufKvCache::new(model.cfg.n_layers);
+        let (reused_fresh, new_fresh) = model.prefill_incremental(&extended, &mut fresh_cache, &mut sc, &pool);
+        assert_eq!(reused_fresh, 0);
+        assert_eq!(new_fresh, extended.len());
+        assert_eq!(logits_inc, sc.logits, "incremental KV reuse must match fresh prefill bit-for-bit!");
     }
 }
