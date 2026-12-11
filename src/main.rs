@@ -13,6 +13,7 @@ use bitnet_tryte::gguf_model::{
     export_demo_bitnet_gguf, sample_token, ForwardScratch, GgufBitnetModel, GgufKvCache,
     KvQuantMode, LoadOptions, SamplerConfig,
 };
+use bitnet_tryte::hub::{print_presets_table, pull_preset, resolve_model_arg};
 use bitnet_tryte::server::{run_server, ServerConfig};
 use bitnet_tryte::kernel::{
     gemm_ws_batched, gemv_f32_dense, gemv_i8_dense, gemv_packed_byte5, gemv_zero_skip,
@@ -44,10 +45,13 @@ fn print_help() {
     println!("Repo / DOI  : https://github.com/Blobicue/bitnet-tryte (DOI: 10.5281/zenodo.25087354)");
     println!();
     println!("USAGE:");
-    println!("  bitnet-tryte serve <model.gguf> [--host 127.0.0.1] [--port 8080] [--q8-head] [--q8-kv] [--threads T] [--system TEXT]");
-    println!("  bitnet-tryte chat <model.gguf> [--q8-head] [--q8-kv] [--system TEXT] [--temp F] [--top-k K] [--top-p P] [--max-tokens N] [--threads T]");
-    println!("  bitnet-tryte run-gguf <model.gguf> [--prompt TEXT] [--chat] [--q8-head] [--q8-kv] [--steps N] [--temp F] [--top-k K] [--top-p P] [--repeat-penalty R] [--seed S] [--threads T]");
-    println!("  bitnet-tryte gguf-inspect <model.gguf>");
+    println!("  bitnet-tryte models                                  List built-in model presets & cache status");
+    println!("  bitnet-tryte pull <preset>                           Download a preset GGUF (bitnet-2b, llama-3.2-1b, qwen2.5-0.5b, smollm2-135m)");
+    println!("  bitnet-tryte run <preset|model.gguf> [--prompt TEXT] Auto-pull preset & chat (or single-shot --prompt)");
+    println!("  bitnet-tryte serve <preset|model.gguf> [--host 127.0.0.1] [--port 8080] [--q8-head] [--q8-kv] [--threads T] [--system TEXT]");
+    println!("  bitnet-tryte chat <preset|model.gguf> [--q8-head] [--q8-kv] [--system TEXT] [--temp F] [--top-k K] [--top-p P] [--max-tokens N] [--threads T]");
+    println!("  bitnet-tryte run-gguf <preset|model.gguf> [--prompt TEXT] [--chat] [--q8-head] [--q8-kv] [--steps N] [--temp F] [--threads T]");
+    println!("  bitnet-tryte gguf-inspect <preset|model.gguf>");
     println!("  bitnet-tryte gguf-export <out.gguf>");
     println!("  bitnet-tryte bench [--rows N] [--cols M] [--iters K] [--threads T]");
     println!("  bitnet-tryte verify-trytevm");
@@ -98,10 +102,14 @@ fn cmd_gguf_export(args: &[String]) {
 
 fn cmd_gguf_inspect(args: &[String]) {
     if args.is_empty() {
-        eprintln!("Usage: bitnet-tryte gguf-inspect <model.gguf>");
+        eprintln!("Usage: bitnet-tryte gguf-inspect <preset|model.gguf>");
         std::process::exit(2);
     }
-    let path = Path::new(&args[0]);
+    let (resolved, _) = resolve_model_arg(&args[0], false).unwrap_or_else(|e| {
+        eprintln!("Error: {e}");
+        std::process::exit(1);
+    });
+    let path = resolved.as_path();
     let gguf = GgufFile::load(path).expect("failed to parse GGUF");
     let arch = gguf
         .metadata
@@ -154,14 +162,18 @@ fn cmd_gguf_inspect(args: &[String]) {
 
 fn cmd_run_gguf(args: &[String]) {
     if args.is_empty() {
-        eprintln!("Usage: bitnet-tryte run-gguf <model.gguf> [--prompt TEXT] [--chat] [--system TEXT] [--steps N] [--temp F] [--top-k K] [--top-p P] [--repeat-penalty R] [--seed S] [--threads T]");
+        eprintln!("Usage: bitnet-tryte run-gguf <preset|model.gguf> [--prompt TEXT] [--chat] [--system TEXT] [--steps N] [--temp F] [--top-k K] [--top-p P] [--repeat-penalty R] [--seed S] [--threads T]");
         std::process::exit(2);
     }
-    let path = Path::new(&args[0]);
+    let (resolved, preset) = resolve_model_arg(&args[0], true).unwrap_or_else(|e| {
+        eprintln!("Error: {e}");
+        std::process::exit(1);
+    });
+    let path = resolved.as_path();
     let mut prompt = "The capital of France is".to_string();
     let mut system = "You are a helpful, concise AI assistant.".to_string();
     let mut chat_mode = false;
-    let mut q8_head = false;
+    let mut q8_head = preset.map(|p| p.recommend_q8_head).unwrap_or(false);
     let mut kv_mode = KvQuantMode::F32;
     let mut steps = 64usize;
     let mut sampler = SamplerConfig::default();
@@ -173,6 +185,7 @@ fn cmd_run_gguf(args: &[String]) {
             "--system" if i + 1 < args.len() => { system = args[i + 1].clone(); i += 2; }
             "--chat" => { chat_mode = true; i += 1; }
             "--q8-head" => { q8_head = true; i += 1; }
+            "--f16-head" => { q8_head = false; i += 1; }
             "--q8-kv" => { kv_mode = KvQuantMode::Q8; i += 1; }
             "--steps" | "--max-tokens" if i + 1 < args.len() => { steps = args[i + 1].parse().unwrap(); i += 2; }
             "--temp" if i + 1 < args.len() => { sampler.temperature = args[i + 1].parse().unwrap(); i += 2; }
@@ -276,21 +289,26 @@ fn cmd_run_gguf(args: &[String]) {
 
 fn cmd_chat(args: &[String]) {
     if args.is_empty() {
-        eprintln!("Usage: bitnet-tryte chat <model.gguf> [--system TEXT] [--temp F] [--top-k K] [--top-p P] [--repeat-penalty R] [--max-tokens N] [--threads T]");
+        eprintln!("Usage: bitnet-tryte chat <preset|model.gguf> [--system TEXT] [--temp F] [--top-k K] [--top-p P] [--repeat-penalty R] [--max-tokens N] [--threads T]");
         std::process::exit(2);
     }
-    let path = Path::new(&args[0]);
+    let (resolved, preset) = resolve_model_arg(&args[0], true).unwrap_or_else(|e| {
+        eprintln!("Error: {e}");
+        std::process::exit(1);
+    });
+    let path = resolved.as_path();
     let mut system = "You are a helpful, concise AI assistant.".to_string();
     let mut max_tokens = 256usize;
     let mut sampler = SamplerConfig { temperature: 0.6, top_k: 40, top_p: 0.9, repeat_penalty: 1.1, seed: 42 };
     let mut threads = default_threads();
-    let mut q8_head = false;
+    let mut q8_head = preset.map(|p| p.recommend_q8_head).unwrap_or(false);
     let mut kv_mode = KvQuantMode::F32;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--system" if i + 1 < args.len() => { system = args[i + 1].clone(); i += 2; }
             "--q8-head" => { q8_head = true; i += 1; }
+            "--f16-head" => { q8_head = false; i += 1; }
             "--q8-kv" => { kv_mode = KvQuantMode::Q8; i += 1; }
             "--max-tokens" | "--steps" if i + 1 < args.len() => { max_tokens = args[i + 1].parse().unwrap(); i += 2; }
             "--temp" if i + 1 < args.len() => { sampler.temperature = args[i + 1].parse().unwrap(); i += 2; }
@@ -404,13 +422,17 @@ fn cmd_chat(args: &[String]) {
 
 fn cmd_serve(args: &[String]) {
     if args.is_empty() {
-        eprintln!("Usage: bitnet-tryte serve <model.gguf> [--host 127.0.0.1] [--port 8080] [--q8-head] [--q8-kv] [--threads T] [--system TEXT]");
+        eprintln!("Usage: bitnet-tryte serve <preset|model.gguf> [--host 127.0.0.1] [--port 8080] [--q8-head] [--q8-kv] [--threads T] [--system TEXT]");
         std::process::exit(2);
     }
-    let path = Path::new(&args[0]);
+    let (resolved, preset) = resolve_model_arg(&args[0], true).unwrap_or_else(|e| {
+        eprintln!("Error: {e}");
+        std::process::exit(1);
+    });
+    let path = resolved.as_path();
     let mut host = "127.0.0.1".to_string();
     let mut port: u16 = 8080;
-    let mut q8_head = false;
+    let mut q8_head = preset.map(|p| p.recommend_q8_head).unwrap_or(false);
     let mut kv_mode = KvQuantMode::F32;
     let mut threads = default_threads();
     let mut default_system = "You are a helpful, concise AI assistant.".to_string();
@@ -420,6 +442,7 @@ fn cmd_serve(args: &[String]) {
             "--host" if i + 1 < args.len() => { host = args[i + 1].clone(); i += 2; }
             "--port" if i + 1 < args.len() => { port = args[i + 1].parse().expect("invalid port"); i += 2; }
             "--q8-head" => { q8_head = true; i += 1; }
+            "--f16-head" => { q8_head = false; i += 1; }
             "--q8-kv" => { kv_mode = KvQuantMode::Q8; i += 1; }
             "--threads" if i + 1 < args.len() => { threads = args[i + 1].parse().unwrap(); i += 2; }
             "--system" if i + 1 < args.len() => { default_system = args[i + 1].clone(); i += 2; }
@@ -734,6 +757,34 @@ fn main() {
         return;
     }
     match args[0].as_str() {
+        "models" | "list" => print_presets_table(),
+        "pull" => {
+            if args.len() < 2 {
+                eprintln!("Usage: bitnet-tryte pull <preset>");
+                print_presets_table();
+                std::process::exit(2);
+            }
+            if let Err(e) = pull_preset(&args[1]) {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
+        "run" => {
+            if args.len() < 2 {
+                eprintln!("Usage: bitnet-tryte run <preset|model.gguf> [--prompt TEXT] [--max-tokens N] [--temp F]");
+                print_presets_table();
+                std::process::exit(2);
+            }
+            if args.iter().any(|a| a == "--prompt") {
+                let mut forwarded = args[1..].to_vec();
+                if !forwarded.iter().any(|a| a == "--chat") {
+                    forwarded.push("--chat".to_string());
+                }
+                cmd_run_gguf(&forwarded);
+            } else {
+                cmd_chat(&args[1..]);
+            }
+        }
         "verify-trytevm" => cmd_verify_trytevm(),
         "gguf-export" => cmd_gguf_export(&args[1..]),
         "gguf-inspect" => cmd_gguf_inspect(&args[1..]),

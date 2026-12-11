@@ -1,6 +1,6 @@
 [package]
 name = "bitnet-tryte"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 description = "Zero-dependency pure-Rust 1.58-bit BitNet & universal GGUF (I2_S/TQ1_0/TQ2_0/Q4_K/Q6_K/Q5_0/Q4_0/Q8_0) LLM engine: ARM64 NEON/x86_64 AVX2/WASM simd128, WebGPU WGSL, batched prefill, Q8 KV cache, browser Web Worker chat, and OpenAI HTTP/SSE server"
 license = "MIT"

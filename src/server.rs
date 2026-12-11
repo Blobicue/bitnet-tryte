@@ -12,7 +12,7 @@
 use crate::gguf_model::{
     sample_token, ForwardScratch, GgufBitnetModel, GgufKvCache, KvQuantMode, SamplerConfig,
 };
-use crate::json::{json_escape, parse_json, JsonValue};
+use crate::json::{json_escape, parse_json, JsonObjectState, JsonValue};
 use crate::tmac::{TmacMatrix, TmacPool};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -220,7 +220,7 @@ pub fn format_openai_messages(
     Ok(model.tokenizer.format_chat_prompt(&system, &turns, &user_msg))
 }
 
-fn parse_sampler_and_limits(body: &JsonValue) -> (SamplerConfig, usize, bool, Vec<String>) {
+fn parse_sampler_and_limits(body: &JsonValue) -> (SamplerConfig, usize, bool, Vec<String>, bool) {
     let mut sampler = SamplerConfig {
         temperature: body.get("temperature").and_then(|v| v.as_f64()).unwrap_or(0.6) as f32,
         top_k: body.get("top_k").and_then(|v| v.as_f64()).unwrap_or(40.0).max(1.0) as usize,
@@ -242,6 +242,12 @@ fn parse_sampler_and_limits(body: &JsonValue) -> (SamplerConfig, usize, bool, Ve
         .unwrap_or(512.0)
         .clamp(1.0, 4096.0) as usize;
     let stream_mode = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    let json_mode = body
+        .get("response_format")
+        .and_then(|rf| rf.get("type"))
+        .and_then(|t| t.as_str())
+        .map(|s| s == "json_object" || s == "json_schema")
+        .unwrap_or(false);
 
     let mut stops = Vec::new();
     if let Some(sv) = body.get("stop") {
@@ -259,7 +265,125 @@ fn parse_sampler_and_limits(body: &JsonValue) -> (SamplerConfig, usize, bool, Ve
             }
         }
     }
-    (sampler, max_tokens, stream_mode, stops)
+    (sampler, max_tokens, stream_mode, stops, json_mode)
+}
+
+/// Sample the next token constrained to valid RFC-8259 JSON object continuations (`response_format`).
+/// Scans the top-128 logits first (~0.15 ms) and only falls back to a full-vocab scan when needed.
+fn sample_token_json(
+    logits: &[f32],
+    recent_ids: &[u32],
+    sampler: &SamplerConfig,
+    rng_state: &mut u64,
+    model: &GgufBitnetModel,
+    json_st: &JsonObjectState,
+) -> (u32, Option<JsonObjectState>) {
+    if json_st.is_complete() {
+        return (model.tokenizer.eos_id, None);
+    }
+    let mut top: Vec<(usize, f32)> = Vec::with_capacity(129);
+    let mut min_top = f32::NEG_INFINITY;
+    for (i, &raw) in logits.iter().enumerate() {
+        let mut v = raw;
+        if sampler.repeat_penalty > 1.0001 && recent_ids.contains(&(i as u32)) {
+            v = if v > 0.0 { v / sampler.repeat_penalty } else { v * sampler.repeat_penalty };
+        }
+        if top.len() < 128 || v > min_top {
+            top.push((i, v));
+            if top.len() > 128 {
+                top.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+                top.truncate(128);
+                min_top = top[127].1;
+            }
+        }
+    }
+    top.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+
+    let mut valid: Vec<(usize, f32, JsonObjectState)> = Vec::new();
+    for (idx, score) in top {
+        let tid = idx as u32;
+        if model.tokenizer.is_stop_token(tid) {
+            continue;
+        }
+        let piece = model.tokenizer.decode_token(tid);
+        if piece.contains('\u{FFFD}') {
+            continue;
+        }
+        if let Some(next_st) = json_st.try_advance(piece.as_bytes()) {
+            valid.push((idx, score, next_st));
+            if sampler.temperature <= 1e-6 {
+                return (tid, Some(valid.pop().unwrap().2));
+            }
+            if valid.len() >= sampler.top_k.clamp(1, 32) {
+                break;
+            }
+        }
+    }
+
+    if valid.is_empty() {
+        // Fallback: full-vocab scan for the highest-logit valid JSON token (e.g. step 0 `{`)
+        let mut best: Option<(u32, f32, JsonObjectState)> = None;
+        for (i, &raw) in logits.iter().enumerate() {
+            let tid = i as u32;
+            if model.tokenizer.is_stop_token(tid) {
+                continue;
+            }
+            if let Some((_, best_v, _)) = &best {
+                if raw <= *best_v {
+                    continue;
+                }
+            }
+            let piece = model.tokenizer.decode_token(tid);
+            if piece.is_empty() || piece.contains('\u{FFFD}') {
+                continue;
+            }
+            if let Some(next_st) = json_st.try_advance(piece.as_bytes()) {
+                best = Some((tid, raw, next_st));
+            }
+        }
+        return match best {
+            Some((tid, _, st)) => (tid, Some(st)),
+            None => (model.tokenizer.eos_id, None),
+        };
+    }
+
+    if sampler.temperature <= 1e-6 || valid.len() == 1 {
+        let (idx, _, st) = valid.remove(0);
+        return (idx as u32, Some(st));
+    }
+    let inv_t = 1.0 / sampler.temperature;
+    let max_l = valid[0].1;
+    let mut probs: Vec<(usize, f32, JsonObjectState)> = valid
+        .into_iter()
+        .map(|(i, l, st)| (i, ((l - max_l) * inv_t).exp(), st))
+        .collect();
+    let sum: f32 = probs.iter().map(|x| x.1).sum();
+    for x in &mut probs {
+        x.1 /= sum.max(1e-12);
+    }
+    let mut cum = 0.0f32;
+    let mut cutoff = probs.len();
+    for (k, x) in probs.iter().enumerate() {
+        cum += x.1;
+        if cum >= sampler.top_p {
+            cutoff = k + 1;
+            break;
+        }
+    }
+    probs.truncate(cutoff.max(1));
+    let renorm: f32 = probs.iter().map(|x| x.1).sum();
+    let mut x = if *rng_state == 0 { 0x9E37_79B9_7F4A_7C15 } else { *rng_state };
+    x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+    *rng_state = x;
+    let r = ((x >> 11) as f64 / ((1u64 << 53) as f64)) as f32 * renorm;
+    let mut acc = 0.0f32;
+    for (idx, p, st) in probs.into_iter() {
+        acc += p;
+        if acc >= r {
+            return (idx as u32, Some(st));
+        }
+    }
+    (model.tokenizer.eos_id, None)
 }
 
 fn handle_models_json(srv: &SharedServer) -> String {
@@ -291,6 +415,7 @@ fn handle_models_json(srv: &SharedServer) -> String {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_generation(
     srv: &SharedServer,
     stream: &mut TcpStream,
@@ -300,6 +425,7 @@ fn run_generation(
     max_tokens: usize,
     stream_mode: bool,
     stops: &[String],
+    json_mode: bool,
 ) -> io::Result<()> {
     let req_id = srv.req_counter.fetch_add(1, Ordering::Relaxed) + 1;
     let id_str = if is_chat { format!("chatcmpl-tryte-{req_id}") } else { format!("cmpl-tryte-{req_id}") };
@@ -340,7 +466,14 @@ fn run_generation(
     let mut rng = sampler.seed;
     let mut recent = prompt_ids.clone();
     let mut pos = prompt_ids.len();
-    let mut next_tok = sample_token(&engine.scratch.logits, &recent, sampler, &mut rng);
+    let mut json_st = if json_mode { Some(JsonObjectState::new()) } else { None };
+    let mut next_tok = if let Some(st) = &json_st {
+        let (tok, nst) = sample_token_json(&engine.scratch.logits, &recent, sampler, &mut rng, &srv.model, st);
+        json_st = nst;
+        tok
+    } else {
+        sample_token(&engine.scratch.logits, &recent, sampler, &mut rng)
+    };
 
     let t_dec = Instant::now();
     let mut full_text = String::new();
@@ -395,6 +528,10 @@ fn run_generation(
         if step + 1 >= max_tokens {
             break;
         }
+        if json_mode && json_st.as_ref().map_or(true, |s| s.is_complete()) {
+            finish_reason = "stop";
+            break;
+        }
         srv.model.forward_token_pooled(
             next_tok,
             pos,
@@ -406,7 +543,13 @@ fn run_generation(
         pos += 1;
         srv.kv_len.store(engine.cache.seq_len(), Ordering::Relaxed);
         let ws = recent.len().saturating_sub(64);
-        next_tok = sample_token(&engine.scratch.logits, &recent[ws..], sampler, &mut rng);
+        next_tok = if let Some(st) = &json_st {
+            let (tok, nst) = sample_token_json(&engine.scratch.logits, &recent[ws..], sampler, &mut rng, &srv.model, st);
+            json_st = nst;
+            tok
+        } else {
+            sample_token(&engine.scratch.logits, &recent[ws..], sampler, &mut rng)
+        };
     }
 
     let decode_s = t_dec.elapsed().as_secs_f64();
@@ -549,8 +692,8 @@ fn handle_client(mut stream: TcpStream, srv: Arc<SharedServer>) {
                     return;
                 }
             };
-            let (sampler, max_tokens, stream_mode, stops) = parse_sampler_and_limits(&parsed);
-            let _ = run_generation(&srv, &mut stream, &prompt, true, &sampler, max_tokens, stream_mode, &stops);
+            let (sampler, max_tokens, stream_mode, stops, json_mode) = parse_sampler_and_limits(&parsed);
+            let _ = run_generation(&srv, &mut stream, &prompt, true, &sampler, max_tokens, stream_mode, &stops, json_mode);
         }
         ("POST", "/v1/completions") => {
             let parsed = match parse_json(&req.body) {
@@ -568,8 +711,8 @@ fn handle_client(mut stream: TcpStream, srv: Arc<SharedServer>) {
                     return;
                 }
             };
-            let (sampler, max_tokens, stream_mode, stops) = parse_sampler_and_limits(&parsed);
-            let _ = run_generation(&srv, &mut stream, prompt, false, &sampler, max_tokens, stream_mode, &stops);
+            let (sampler, max_tokens, stream_mode, stops, json_mode) = parse_sampler_and_limits(&parsed);
+            let _ = run_generation(&srv, &mut stream, prompt, false, &sampler, max_tokens, stream_mode, &stops, json_mode);
         }
         _ => {
             let _ = send_json(&mut stream, "404 Not Found", r#"{"error":{"message":"route not found"}}"#);

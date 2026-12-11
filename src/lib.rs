@@ -5,6 +5,8 @@
 
 pub mod gguf;
 pub mod gguf_model;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod hub;
 pub mod json;
 pub mod kernel;
 pub mod quantize;

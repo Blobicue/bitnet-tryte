@@ -280,6 +280,323 @@ pub fn parse_json(input: &str) -> Result<JsonValue, String> {
     Ok(val)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Container {
+    Obj,
+    Arr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Expect {
+    RootObjOpen,
+    ObjKeyOrEnd,
+    ObjKey,
+    ObjColon,
+    Value,
+    ArrValOrEnd,
+    AfterValue,
+    Done,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenMode {
+    Normal,
+    InString { is_key: bool, escaped: bool, unicode_rem: u8 },
+    InNum { has_dot: bool, has_exp: bool, need_digit: bool, leading_zero: bool, exp_sign_ok: bool },
+    InLit { target: &'static [u8], matched: usize },
+}
+
+/// Incremental RFC-8259 JSON object grammar state machine for constrained token sampling
+/// (`response_format: { "type": "json_object" }`).
+#[derive(Debug, Clone)]
+pub struct JsonObjectState {
+    stack: Vec<Container>,
+    expect: Expect,
+    mode: TokenMode,
+    ws_run: u8,
+}
+
+impl Default for JsonObjectState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl JsonObjectState {
+    pub fn new() -> Self {
+        Self {
+            stack: Vec::with_capacity(8),
+            expect: Expect::RootObjOpen,
+            mode: TokenMode::Normal,
+            ws_run: 0,
+        }
+    }
+
+    #[inline]
+    pub fn is_complete(&self) -> bool {
+        self.mode == TokenMode::Normal && self.expect == Expect::Done && self.stack.is_empty()
+    }
+
+    fn feed_normal_byte(&mut self, b: u8) -> bool {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            // Allow normal pretty-printing whitespace while preventing infinite blank-line loops
+            if self.ws_run >= 8 {
+                return false;
+            }
+            self.ws_run += 1;
+            return true;
+        }
+        self.ws_run = 0;
+        match self.expect {
+            Expect::RootObjOpen => {
+                if b == b'{' {
+                    self.stack.push(Container::Obj);
+                    self.expect = Expect::ObjKeyOrEnd;
+                    true
+                } else {
+                    false
+                }
+            }
+            Expect::ObjKeyOrEnd => match b {
+                b'}' => {
+                    self.stack.pop();
+                    self.expect = if self.stack.is_empty() { Expect::Done } else { Expect::AfterValue };
+                    true
+                }
+                b'"' => {
+                    self.mode = TokenMode::InString { is_key: true, escaped: false, unicode_rem: 0 };
+                    true
+                }
+                _ => false,
+            },
+            Expect::ObjKey => {
+                if b == b'"' {
+                    self.mode = TokenMode::InString { is_key: true, escaped: false, unicode_rem: 0 };
+                    true
+                } else {
+                    false
+                }
+            }
+            Expect::ObjColon => {
+                if b == b':' {
+                    self.expect = Expect::Value;
+                    true
+                } else {
+                    false
+                }
+            }
+            Expect::Value | Expect::ArrValOrEnd => {
+                if self.expect == Expect::ArrValOrEnd && b == b']' {
+                    self.stack.pop();
+                    self.expect = if self.stack.is_empty() { Expect::Done } else { Expect::AfterValue };
+                    return true;
+                }
+                match b {
+                    b'{' if self.stack.len() < 16 => {
+                        self.stack.push(Container::Obj);
+                        self.expect = Expect::ObjKeyOrEnd;
+                        true
+                    }
+                    b'[' if self.stack.len() < 16 => {
+                        self.stack.push(Container::Arr);
+                        self.expect = Expect::ArrValOrEnd;
+                        true
+                    }
+                    b'"' => {
+                        self.mode = TokenMode::InString { is_key: false, escaped: false, unicode_rem: 0 };
+                        true
+                    }
+                    b'-' => {
+                        self.mode = TokenMode::InNum {
+                            has_dot: false,
+                            has_exp: false,
+                            need_digit: true,
+                            leading_zero: false,
+                            exp_sign_ok: false,
+                        };
+                        true
+                    }
+                    b'0' => {
+                        self.mode = TokenMode::InNum {
+                            has_dot: false,
+                            has_exp: false,
+                            need_digit: false,
+                            leading_zero: true,
+                            exp_sign_ok: false,
+                        };
+                        true
+                    }
+                    b'1'..=b'9' => {
+                        self.mode = TokenMode::InNum {
+                            has_dot: false,
+                            has_exp: false,
+                            need_digit: false,
+                            leading_zero: false,
+                            exp_sign_ok: false,
+                        };
+                        true
+                    }
+                    b't' => {
+                        self.mode = TokenMode::InLit { target: b"true", matched: 1 };
+                        true
+                    }
+                    b'f' => {
+                        self.mode = TokenMode::InLit { target: b"false", matched: 1 };
+                        true
+                    }
+                    b'n' => {
+                        self.mode = TokenMode::InLit { target: b"null", matched: 1 };
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            Expect::AfterValue => match b {
+                b',' => match self.stack.last() {
+                    Some(Container::Obj) => {
+                        self.expect = Expect::ObjKey;
+                        true
+                    }
+                    Some(Container::Arr) => {
+                        self.expect = Expect::Value;
+                        true
+                    }
+                    None => false,
+                },
+                b'}' if self.stack.last() == Some(&Container::Obj) => {
+                    self.stack.pop();
+                    self.expect = if self.stack.is_empty() { Expect::Done } else { Expect::AfterValue };
+                    true
+                }
+                b']' if self.stack.last() == Some(&Container::Arr) => {
+                    self.stack.pop();
+                    self.expect = if self.stack.is_empty() { Expect::Done } else { Expect::AfterValue };
+                    true
+                }
+                _ => false,
+            },
+            Expect::Done => false,
+        }
+    }
+
+    fn feed_byte(&mut self, b: u8) -> bool {
+        match self.mode {
+            TokenMode::Normal => self.feed_normal_byte(b),
+            TokenMode::InString { is_key, escaped, unicode_rem } => {
+                self.ws_run = 0;
+                if unicode_rem > 0 {
+                    if b.is_ascii_hexdigit() {
+                        self.mode = TokenMode::InString { is_key, escaped: false, unicode_rem: unicode_rem - 1 };
+                        true
+                    } else {
+                        false
+                    }
+                } else if escaped {
+                    match b {
+                        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                            self.mode = TokenMode::InString { is_key, escaped: false, unicode_rem: 0 };
+                            true
+                        }
+                        b'u' => {
+                            self.mode = TokenMode::InString { is_key, escaped: false, unicode_rem: 4 };
+                            true
+                        }
+                        _ => false,
+                    }
+                } else if b == b'"' {
+                    self.mode = TokenMode::Normal;
+                    self.expect = if is_key { Expect::ObjColon } else { Expect::AfterValue };
+                    true
+                } else if b == b'\\' {
+                    self.mode = TokenMode::InString { is_key, escaped: true, unicode_rem: 0 };
+                    true
+                } else {
+                    b >= 0x20
+                }
+            }
+            TokenMode::InNum { has_dot, has_exp, need_digit, leading_zero, exp_sign_ok } => {
+                self.ws_run = 0;
+                if b.is_ascii_digit() {
+                    if leading_zero && !has_dot && !has_exp {
+                        return false;
+                    }
+                    let lz = need_digit && !has_dot && !has_exp && b == b'0';
+                    self.mode = TokenMode::InNum {
+                        has_dot,
+                        has_exp,
+                        need_digit: false,
+                        leading_zero: lz,
+                        exp_sign_ok: false,
+                    };
+                    true
+                } else if b == b'.' && !has_dot && !has_exp && !need_digit {
+                    self.mode = TokenMode::InNum {
+                        has_dot: true,
+                        has_exp: false,
+                        need_digit: true,
+                        leading_zero: false,
+                        exp_sign_ok: false,
+                    };
+                    true
+                } else if (b == b'e' || b == b'E') && !has_exp && !need_digit {
+                    self.mode = TokenMode::InNum {
+                        has_dot,
+                        has_exp: true,
+                        need_digit: true,
+                        leading_zero: false,
+                        exp_sign_ok: true,
+                    };
+                    true
+                } else if (b == b'+' || b == b'-') && exp_sign_ok {
+                    self.mode = TokenMode::InNum {
+                        has_dot,
+                        has_exp,
+                        need_digit: true,
+                        leading_zero: false,
+                        exp_sign_ok: false,
+                    };
+                    true
+                } else if !need_digit {
+                    self.mode = TokenMode::Normal;
+                    self.expect = Expect::AfterValue;
+                    self.feed_normal_byte(b)
+                } else {
+                    false
+                }
+            }
+            TokenMode::InLit { target, matched } => {
+                self.ws_run = 0;
+                if b == target[matched] {
+                    if matched + 1 == target.len() {
+                        self.mode = TokenMode::Normal;
+                        self.expect = Expect::AfterValue;
+                    } else {
+                        self.mode = TokenMode::InLit { target, matched: matched + 1 };
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    /// Test whether appending `chunk` preserves a valid RFC-8259 JSON object prefix,
+    /// returning the updated state if valid.
+    pub fn try_advance(&self, chunk: &[u8]) -> Option<Self> {
+        if chunk.is_empty() {
+            return None;
+        }
+        let mut next = self.clone();
+        for &b in chunk {
+            if !next.feed_byte(b) {
+                return None;
+            }
+        }
+        Some(next)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -310,5 +627,31 @@ mod tests {
         let esc = json_escape(s);
         let reparsed = parse_json(&esc).unwrap();
         assert_eq!(reparsed.as_str(), Some(s));
+    }
+
+    #[test]
+    fn json_object_grammar_state_machine_accepts_valid_and_rejects_invalid() {
+        let mut st = JsonObjectState::new();
+        assert!(st.try_advance(b"Sure! ").is_none());
+        assert!(st.try_advance(b"[1, 2]").is_none());
+        for tok in [
+            b"{\"" as &[u8],
+            b"answer",
+            b"\": ",
+            b"42.5, ",
+            b"\"ok\": true, ",
+            b"\"items\": [\"a\\nb\", null, -3e+2]",
+            b"}",
+        ] {
+            st = st.try_advance(tok).expect("valid JSON token rejected");
+        }
+        assert!(st.is_complete());
+        assert!(st.try_advance(b"extra").is_none());
+
+        // Reject raw unescaped newline inside string and trailing comma
+        let s1 = JsonObjectState::new().try_advance(b"{\"k\":\"hi").unwrap();
+        assert!(s1.try_advance(b"\n").is_none());
+        let s2 = JsonObjectState::new().try_advance(b"{\"k\":1,").unwrap();
+        assert!(s2.try_advance(b"}").is_none());
     }
 }

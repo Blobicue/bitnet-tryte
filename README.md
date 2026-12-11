@@ -1,5 +1,6 @@
 # `bitnet-tryte`
 
+[![Crates.io](https://img.shields.io/crates/v/bitnet-tryte.svg)](https://crates.io/crates/bitnet-tryte)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25087354.svg)](https://doi.org/10.5281/zenodo.25087354)
 [![CI](https://github.com/Blobicue/bitnet-tryte/actions/workflows/ci.yml/badge.svg)](https://github.com/Blobicue/bitnet-tryte/actions/workflows/ci.yml)
 [![Live Browser LLM Demo](https://img.shields.io/badge/Live%20Browser%20LLM-GitHub%20Pages-0ea5e9.svg)](https://blobicue.github.io/bitnet-tryte/)
@@ -11,8 +12,13 @@ A **zero-dependency pure-Rust** (`0` external crates!) 1.58-bit balanced-ternary
 > **Chat with a real LLM right in your browser (zero servers, zero install, zero crates):** [**`https://blobicue.github.io/bitnet-tryte/`**](https://blobicue.github.io/bitnet-tryte/)
 > Click one button to load **`SmolLM2-135M-Instruct-Q4_K_M` (`105 MB`, `31.5 tok/s` single-threaded in WASM `simd128`, `98.8 MB` RAM)** or **`Qwen2.5-0.5B-Instruct-Q4_K_M` (`491 MB`)** cached in IndexedDB, benchmark live **WASM `simd128` + WebGPU WGSL** ternary kernels, or inspect multi-GB local `.gguf` files client-side in ~47 ms.
 
-## Highlights (`v0.7.0`)
-- **Zero external dependencies**: Pure Rust stdlib (`edition = 2021`). Compiles with `0` warnings (`-D warnings`) to a **`739 KB`** standalone binary and a **`410 KB`** WASM `simd128` module with `0` crates (no `wasm-bindgen`, no `tokio`, no `serde`). Verified `crates.io`-ready via `cargo publish --dry-run`.
+## Highlights (`v0.8.0`)
+- **Zero external dependencies**: Pure Rust stdlib (`edition = 2021`). Live on [**crates.io**](https://crates.io/crates/bitnet-tryte) (`cargo install bitnet-tryte`) — compiles with `0` warnings (`-D warnings`) to a **`838 KB`** standalone binary and a **`410 KB`** WASM `simd128` module with `0` crates (no `wasm-bindgen`, no `tokio`, no `serde`).
+- **Ollama-Style One-Command Presets (`models`, `pull`, `run`, `serve`)**:
+  - Built-in presets (`bitnet-2b`, `llama-3.2-1b`, `qwen2.5-0.5b`, `smollm2-135m`) cached in `~/.cache/bitnet-tryte/models/` via system `curl` (0 TLS crates!): run `bitnet-tryte run bitnet-2b` or `bitnet-tryte serve smollm2-135m` in one command!
+- **RFC-8259 Constrained JSON Mode (`response_format: { "type": "json_object" }`) & Upgraded Local Workbench (`127.0.0.1:8080`)**:
+  - Byte-level incremental JSON grammar state machine enforces valid JSON objects in both streaming SSE and non-streaming `/v1/chat/completions` (`65.5 tok/s` on `BitNet-b1.58-2B-4T`!).
+  - Embedded offline Web Chat UI features safe Markdown + fenced code blocks with one-click **Copy**, live **JSON Mode toggle**, **System Prompt / Temp / Top-P / Max Tokens** drawer, and **Export `.md`**!
 - **One-Click In-Browser Real LLM Chat (`docs/index.html` + `docs/worker.js`)**:
   - Dedicated WASM `simd128` Web Worker with streaming token-by-token generation, instant Stop, automatic ChatML/Llama-3 prompt templating, multi-turn `Q8` KV prefix reuse, and persistent IndexedDB model caching (`SmolLM2-135M` loads in **`773 ms`** and decodes at **`31.5 tok/s`** in single-threaded WASM!).
 - **Triple-Arch K-Quant SIMD + Batched `Q4_K`/`Q6_K`/`Q5_0` Prefill**:
@@ -37,23 +43,21 @@ Measured in `--release` on a 12-core **Snapdragon X Elite (`aarch64-pc-windows-m
 
 ## Quick Start
 ```bash
-# Install from crates.io (once published) or build from source (0 external crates):
+# Install directly from crates.io (0 external dependencies!):
 cargo install bitnet-tryte
-# or:
+
+# List built-in model presets & run Microsoft BitNet-b1.58-2B-4T in ONE command (auto-pulls to cache):
+bitnet-tryte models
+bitnet-tryte run bitnet-2b
+
+# Or launch the OpenAI HTTP/SSE server + embedded Web Chat Workbench at http://127.0.0.1:8080/
+bitnet-tryte serve bitnet-2b --q8-kv
+# (Also works with: llama-3.2-1b, qwen2.5-0.5b, smollm2-135m, or any local .gguf path!)
+
+# Or build & test from source (22 unit tests, 0 crates):
 git clone https://github.com/Blobicue/bitnet-tryte && cd bitnet-tryte
-cargo test           # 20 unit tests (I2_S/TQ1_0/TQ2_0/Q4_K/Q6_K/Q4_0/Q8_0, fused QKV/FFN, KV reuse, JSON, Tryte-VM)
+cargo test
 cargo build --release
-
-# Download Microsoft's official 2B ternary checkpoint (~1.18 GB)
-mkdir -p models
-curl -L -o models/ggml-model-i2_s.gguf \
-  https://huggingface.co/microsoft/bitnet-b1.58-2B-4T-gguf/resolve/main/ggml-model-i2_s.gguf
-
-# Launch the OpenAI-compatible HTTP/SSE server + embedded Web Chat UI at http://127.0.0.1:8080/
-./target/release/bitnet-tryte serve models/ggml-model-i2_s.gguf --q8-head --q8-kv
-
-# Or chat directly in the terminal (or pass any Llama-3 / Qwen2.5 / Phi Q4_K_M, Q4_0, or Q8_0 GGUF!):
-./target/release/bitnet-tryte chat models/ggml-model-i2_s.gguf --q8-head
 
 # Rebuild the zero-dependency WASM simd128 browser module (docs/bitnet_tryte.wasm):
 RUSTFLAGS="-C target-feature=+simd128" \
@@ -69,7 +73,7 @@ If you use `bitnet-tryte` in research or software, please cite the archived Zeno
   author       = {Cruise, Owen},
   title        = {{bitnet-tryte: Zero-Dependency Pure-Rust 1.58-Bit BitNet \& Universal GGUF Inference Engine}},
   year         = {2026},
-  version      = {0.7.0},
+  version      = {0.8.0},
   publisher    = {Zenodo},
   doi          = {10.5281/zenodo.25087354},
   url          = {https://doi.org/10.5281/zenodo.25087354}
