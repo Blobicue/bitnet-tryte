@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "If you use bitnet-tryte in research or software, please cite it as below."
 type: software
 title: "bitnet-tryte: Zero-Dependency Pure-Rust 1.58-Bit BitNet GGUF & T-MAC SIMD Inference Engine"
-version: 0.1.0
+version: 0.1.1
 date-released: 2026-12-11
 license: MIT
 repository-code: "https://github.com/Blobicue/bitnet-tryte"
