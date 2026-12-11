@@ -29,11 +29,23 @@ struct BenchState {
     y_ref: Vec<f32>,
 }
 
+struct StreamState {
+    pos: usize,
+    pending_tok: u32,
+    recent: Vec<u32>,
+    sampler: SamplerConfig,
+    rng: u64,
+    generated: usize,
+    max_tokens: usize,
+    done: bool,
+}
+
 struct LoadedModelState {
     model: GgufBitnetModel,
     pool: TmacPool,
     scratch: ForwardScratch,
     cache: GgufKvCache,
+    stream: Option<StreamState>,
 }
 
 thread_local! {
@@ -311,7 +323,7 @@ fn load_model_from_gguf(gguf: &GgufFile) -> Result<String, String> {
     let cache = GgufKvCache::new_with_mode(model.cfg.n_layers, KvQuantMode::Q8);
     let pool = TmacPool::new(1);
     MODEL_STATE.with(|cell| {
-        *cell.borrow_mut() = Some(LoadedModelState { model, pool, scratch, cache });
+        *cell.borrow_mut() = Some(LoadedModelState { model, pool, scratch, cache, stream: None });
     });
     Ok(cfg_json)
 }
@@ -404,6 +416,162 @@ pub unsafe extern "C" fn wasm_generate_gguf(
             out_ids.len(),
             st.cache.byte_size(),
             json_escape(&text),
+        ))
+    })
+}
+
+/// Drop the currently loaded GGUF model and free its WASM linear memory before loading another.
+#[no_mangle]
+pub extern "C" fn wasm_unload_model() {
+    MODEL_STATE.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+}
+
+/// Clear the active KV cache and reset streaming chat state.
+#[no_mangle]
+pub extern "C" fn wasm_chat_reset() -> usize {
+    MODEL_STATE.with(|cell| {
+        if let Some(st) = cell.borrow_mut().as_mut() {
+            st.cache.clear();
+            st.stream = None;
+        }
+    });
+    set_result(r#"{"ok":true}"#.into())
+}
+
+/// Begin a streaming chat turn with automatic Llama-3 / ChatML templating and KV prefix reuse.
+///
+/// `payload` encodes turns delimited by ASCII `\x1e` (RS) and `\x1f` (US):
+/// `system\x1eu1\x1fa1\x1eu2\x1fa2\x1euser_msg` (if no `\x1e` is present, treated as a raw prompt).
+#[no_mangle]
+pub unsafe extern "C" fn wasm_chat_begin_turns(
+    payload_ptr: *const u8,
+    payload_len: usize,
+    max_tokens: usize,
+    temp: f32,
+    seed: u32,
+) -> usize {
+    let raw = std::slice::from_raw_parts(payload_ptr, payload_len);
+    let text = String::from_utf8_lossy(raw);
+    MODEL_STATE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let st = match guard.as_mut() {
+            Some(s) => s,
+            None => return set_result(r#"{"error":"no GGUF model loaded"}"#.into()),
+        };
+        let full_prompt = if text.contains('\x1e') {
+            let parts: Vec<&str> = text.split('\x1e').collect();
+            let system = parts.first().copied().unwrap_or("");
+            let user_msg = parts.last().copied().unwrap_or("");
+            let mut history = Vec::new();
+            for pair in &parts[1..parts.len().saturating_sub(1)] {
+                if let Some((u, a)) = pair.split_once('\x1f') {
+                    history.push((u.to_string(), a.to_string()));
+                }
+            }
+            st.model.tokenizer.format_chat_prompt(system, &history, user_msg)
+        } else {
+            text.into_owned()
+        };
+
+        let prompt_ids = st.model.tokenizer.encode(&full_prompt, true);
+        let (reused, new_pre) = st.model.prefill_incremental(
+            &prompt_ids,
+            &mut st.cache,
+            &mut st.scratch,
+            &st.pool,
+        );
+        let sampler = SamplerConfig {
+            temperature: temp.max(0.0),
+            top_k: 40,
+            top_p: 0.9,
+            repeat_penalty: 1.1,
+            seed: (seed as u64).max(1),
+        };
+        let mut rng = sampler.seed;
+        let ws = prompt_ids.len().saturating_sub(64);
+        let first_tok = sample_token(&st.scratch.logits, &prompt_ids[ws..], &sampler, &mut rng);
+        let done = st.model.tokenizer.is_stop_token(first_tok);
+        let kv_bytes = st.cache.byte_size();
+        st.stream = Some(StreamState {
+            pos: prompt_ids.len(),
+            pending_tok: first_tok,
+            recent: prompt_ids.clone(),
+            sampler,
+            rng,
+            generated: 0,
+            max_tokens: max_tokens.clamp(1, 512),
+            done,
+        });
+        set_result(format!(
+            "{{\"prompt_tokens\":{},\"kv_reused\":{reused},\"new_prefill\":{new_pre},\"kv_bytes\":{kv_bytes},\"done\":{done}}}",
+            prompt_ids.len()
+        ))
+    })
+}
+
+/// Emit ONE streaming token and advance the KV cache by one step (called in a loop from Web Worker).
+#[no_mangle]
+pub extern "C" fn wasm_chat_step() -> usize {
+    MODEL_STATE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let st = match guard.as_mut() {
+            Some(s) => s,
+            None => return set_result(r#"{"done":true,"error":"no GGUF model loaded"}"#.into()),
+        };
+        let stream = match st.stream.as_mut() {
+            Some(ss) => ss,
+            None => return set_result(r#"{"done":true,"error":"no active stream"}"#.into()),
+        };
+        if stream.done || stream.generated >= stream.max_tokens {
+            stream.done = true;
+            return set_result(format!(
+                "{{\"done\":true,\"token\":\"\",\"kv_bytes\":{}}}",
+                st.cache.byte_size()
+            ));
+        }
+        let tok = stream.pending_tok;
+        if st.model.tokenizer.is_stop_token(tok) {
+            stream.done = true;
+            return set_result(format!(
+                "{{\"done\":true,\"token\":\"\",\"kv_bytes\":{}}}",
+                st.cache.byte_size()
+            ));
+        }
+        let piece = st.model.tokenizer.decode_token(tok);
+        stream.recent.push(tok);
+        stream.generated += 1;
+        if stream.generated >= stream.max_tokens {
+            stream.done = true;
+        } else {
+            st.model.forward_token_pooled(
+                tok,
+                stream.pos,
+                &mut st.cache,
+                &mut st.scratch,
+                &st.pool,
+                true,
+            );
+            stream.pos += 1;
+            let ws = stream.recent.len().saturating_sub(64);
+            let next_tok = sample_token(
+                &st.scratch.logits,
+                &stream.recent[ws..],
+                &stream.sampler,
+                &mut stream.rng,
+            );
+            stream.pending_tok = next_tok;
+            if st.model.tokenizer.is_stop_token(next_tok) {
+                stream.done = true;
+            }
+        }
+        set_result(format!(
+            "{{\"done\":false,\"finished_after\":{},\"token\":{},\"token_id\":{tok},\"generated\":{},\"kv_bytes\":{}}}",
+            stream.done,
+            json_escape(&piece),
+            stream.generated,
+            st.cache.byte_size(),
         ))
     })
 }

@@ -21,6 +21,7 @@ pub enum GgmlType {
     F32 = 0,
     F16 = 1,
     Q4_0 = 2,
+    Q5_0 = 6,
     Q8_0 = 8,
     Q4_K = 12,
     Q6_K = 14,
@@ -37,6 +38,7 @@ impl GgmlType {
             0 => Self::F32,
             1 => Self::F16,
             2 => Self::Q4_0,
+            6 => Self::Q5_0,
             8 => Self::Q8_0,
             12 => Self::Q4_K,
             14 => Self::Q6_K,
@@ -53,6 +55,7 @@ impl GgmlType {
             Self::F32 => 0,
             Self::F16 => 1,
             Self::Q4_0 => 2,
+            Self::Q5_0 => 6,
             Self::Q8_0 => 8,
             Self::Q4_K => 12,
             Self::Q6_K => 14,
@@ -69,6 +72,7 @@ impl GgmlType {
             Self::F32 => "F32",
             Self::F16 => "F16",
             Self::Q4_0 => "Q4_0",
+            Self::Q5_0 => "Q5_0",
             Self::Q8_0 => "Q8_0",
             Self::Q4_K => "Q4_K",
             Self::Q6_K => "Q6_K",
@@ -86,6 +90,7 @@ impl GgmlType {
             Self::F32 => Some((1, 4)),
             Self::F16 => Some((1, 2)),
             Self::Q4_0 => Some((32, 18)),
+            Self::Q5_0 => Some((32, 22)),
             Self::Q8_0 => Some((32, 34)),
             Self::Q4_K => Some((256, 144)),
             Self::Q6_K => Some((256, 210)),
@@ -493,6 +498,64 @@ pub fn dequantize_q4_0(bytes: &[u8], n_elements: usize) -> Vec<f32> {
             let byte = raw[2 + j];
             dst[j] = (((byte & 0x0F) as i8) - 8) as f32 * d;
             dst[j + 16] = (((byte >> 4) as i8) - 8) as f32 * d;
+        }
+    }
+    out
+}
+
+/// Encode a `32`-multiple `f32` slice into `llama.cpp`-exact `GGML_TYPE_Q5_0` bytes
+/// (`22 bytes / 32 weights = 5.50 bpw`: `f16 d` + 4B `qh` high bits + 16B split-half low nibbles).
+pub fn quantize_row_q5_0(src: &[f32]) -> Vec<u8> {
+    assert_eq!(src.len() % 32, 0, "Q5_0 requires length multiple of 32");
+    let nb = src.len() / 32;
+    let mut out = Vec::with_capacity(nb * 22);
+    for b in 0..nb {
+        let blk = &src[b * 32..(b + 1) * 32];
+        let mut amax = 0.0f32;
+        let mut max_v = 0.0f32;
+        for &v in blk {
+            if v.abs() > amax {
+                amax = v.abs();
+                max_v = v;
+            }
+        }
+        let d = max_v / -16.0;
+        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+        out.extend_from_slice(&f32_to_f16(d).to_le_bytes());
+        let mut qh = 0u32;
+        let mut qs = [0u8; 16];
+        for j in 0..16 {
+            let x0 = (blk[j] * id + 16.5).floor().clamp(0.0, 31.0) as u8;
+            let x1 = (blk[j + 16] * id + 16.5).floor().clamp(0.0, 31.0) as u8;
+            qs[j] = (x0 & 0x0F) | ((x1 & 0x0F) << 4);
+            qh |= (((x0 >> 4) & 1) as u32) << j;
+            qh |= (((x1 >> 4) & 1) as u32) << (j + 16);
+        }
+        out.extend_from_slice(&qh.to_le_bytes());
+        out.extend_from_slice(&qs);
+    }
+    out
+}
+
+/// Dequantize `llama.cpp`-exact `GGML_TYPE_Q5_0` bytes (`22 B / 32 weights`) into `Vec<f32>`.
+pub fn dequantize_q5_0(bytes: &[u8], n_elements: usize) -> Vec<f32> {
+    assert_eq!(n_elements % 32, 0);
+    let nb = n_elements / 32;
+    assert_eq!(bytes.len(), nb * 22);
+    let mut out = vec![0.0f32; n_elements];
+    for b in 0..nb {
+        let raw = &bytes[b * 22..(b + 1) * 22];
+        let d = f16_to_f32(u16::from_le_bytes([raw[0], raw[1]]));
+        let qh = u32::from_le_bytes([raw[2], raw[3], raw[4], raw[5]]);
+        let qs = &raw[6..22];
+        let dst = &mut out[b * 32..(b + 1) * 32];
+        for j in 0..16 {
+            let xh0 = (((qh >> j) & 1) << 4) as u8;
+            let xh1 = (((qh >> (j + 16)) & 1) << 4) as u8;
+            let q0 = (((qs[j] & 0x0F) | xh0) as i8) - 16;
+            let q1 = (((qs[j] >> 4) | xh1) as i8) - 16;
+            dst[j] = (q0 as f32) * d;
+            dst[j + 16] = (q1 as f32) * d;
         }
     }
     out
@@ -1073,6 +1136,7 @@ impl GgufFile {
                 .map(|b| bf16_to_f32(u16::from_le_bytes([b[0], b[1]])))
                 .collect()),
             GgmlType::Q4_0 => Ok(dequantize_q4_0(raw, n)),
+            GgmlType::Q5_0 => Ok(dequantize_q5_0(raw, n)),
             GgmlType::Q8_0 => Ok(dequantize_q8_0(raw, n)),
             GgmlType::Q4_K => Ok(dequantize_q4_k(raw, n)),
             GgmlType::Q6_K => Ok(dequantize_q6_k(raw, n)),
@@ -1261,6 +1325,10 @@ mod tests {
             d / (n1.sqrt() * n2.sqrt())
         };
         assert!(cos(&wf, &dq4) > 0.995, "Q4_0 cosine too low");
+        let q5 = quantize_row_q5_0(&wf);
+        assert_eq!(q5.len(), 8 * 22);
+        let dq5 = dequantize_q5_0(&q5, 256);
+        assert!(cos(&wf, &dq5) > 0.999, "Q5_0 cosine too low: {}", cos(&wf, &dq5));
         assert!(cos(&wf, &dq8) > 0.9999, "Q8_0 cosine too low");
 
         // Verify Q4_K (144 B / 256) and Q6_K (210 B / 256) exact layout & cosine parity!

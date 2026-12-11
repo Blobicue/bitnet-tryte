@@ -1,0 +1,72 @@
+name: Release Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.artifact }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: linux-x86_64
+            ext: tar.gz
+            bin: bitnet-tryte
+          - os: ubuntu-24.04-arm
+            artifact: linux-aarch64
+            ext: tar.gz
+            bin: bitnet-tryte
+          - os: macos-latest
+            artifact: macos-aarch64
+            ext: tar.gz
+            bin: bitnet-tryte
+          - os: windows-latest
+            artifact: windows-x86_64
+            ext: zip
+            bin: bitnet-tryte.exe
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test & build release
+        run: |
+          cargo test
+          cargo build --release
+      - name: Package archive
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          ART: ${{ matrix.artifact }}
+          EXT: ${{ matrix.ext }}
+          BIN: ${{ matrix.bin }}
+        run: |
+          mkdir -p dist/stage
+          cp "target/release/${BIN}" README.md LICENSE CITATION.cff dist/stage/
+          OUT="dist/bitnet-tryte-${TAG}-${ART}.${EXT}"
+          if [ "${EXT}" = "tar.gz" ]; then
+            tar -czf "${OUT}" -C dist/stage .
+          else
+            powershell -NoProfile -Command "Compress-Archive -Path 'dist/stage/*' -DestinationPath '${OUT}' -CompressionLevel Optimal"
+          fi
+          ls -lh "${OUT}"
+      - name: Upload to GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          ART: ${{ matrix.artifact }}
+          EXT: ${{ matrix.ext }}
+        run: |
+          OUT="dist/bitnet-tryte-${TAG}-${ART}.${EXT}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${OUT}" --clobber
+          else
+            gh release create "${TAG}" "${OUT}" --title "bitnet-tryte ${TAG}" --generate-notes
+          fi
