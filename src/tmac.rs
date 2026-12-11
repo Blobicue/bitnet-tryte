@@ -490,6 +490,363 @@ fn eval_q8_row_range(
     }
 }
 
+/// Block size (`32` elements) for `llama.cpp`-exact `Q4_0` and `Q8_0` universal GGUF layers.
+pub const Q32_BLOCK: usize = 32;
+
+/// Native 4-bit `GGML_TYPE_Q4_0` weight matrix (`18 B / 32 weights` unpacked to split-half `qs`
+/// `[rows * blocks * 16]` + `scales` `[rows * blocks]`) for Llama-3 / Qwen / Phi / Mistral GGUFs.
+#[derive(Debug, Clone)]
+pub struct Q4Matrix {
+    pub rows: usize,
+    pub cols: usize,
+    pub blocks_per_row: usize,
+    /// Split-half packed 4-bit nibbles (`lo = elem 0..16`, `hi = elem 16..32`, offset by `+8`).
+    pub qs: Vec<u8>,
+    pub scales: Vec<f32>,
+}
+
+impl Q4Matrix {
+    pub fn from_q4_0_bytes(raw: &[u8], rows: usize, cols: usize) -> Self {
+        assert_eq!(cols % Q32_BLOCK, 0, "Q4_0 requires cols multiple of 32");
+        let bpr = cols / Q32_BLOCK;
+        let nb = rows * bpr;
+        assert_eq!(raw.len(), nb * 18);
+        let mut qs = vec![0u8; nb * 16];
+        let mut scales = Vec::with_capacity(nb);
+        for b in 0..nb {
+            let blk = &raw[b * 18..(b + 1) * 18];
+            scales.push(f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])));
+            qs[b * 16..(b + 1) * 16].copy_from_slice(&blk[2..18]);
+        }
+        Self { rows, cols, blocks_per_row: bpr, qs, scales }
+    }
+
+    pub fn packed_bytes(&self) -> usize {
+        self.qs.len() + self.scales.len() * 4
+    }
+}
+
+/// Native 8-bit `GGML_TYPE_Q8_0` (or quantized `F16`/`F32`) weight matrix (`32`-element blocks).
+#[derive(Debug, Clone)]
+pub struct Q8Matrix {
+    pub rows: usize,
+    pub cols: usize,
+    pub blocks_per_row: usize,
+    pub qs: Vec<i8>,
+    pub scales: Vec<f32>,
+}
+
+impl Q8Matrix {
+    pub fn from_q8_0_bytes(raw: &[u8], rows: usize, cols: usize) -> Self {
+        assert_eq!(cols % Q32_BLOCK, 0, "Q8_0 requires cols multiple of 32");
+        let bpr = cols / Q32_BLOCK;
+        let nb = rows * bpr;
+        assert_eq!(raw.len(), nb * 34);
+        let mut qs = vec![0i8; rows * cols];
+        let mut scales = Vec::with_capacity(nb);
+        for b in 0..nb {
+            let blk = &raw[b * 34..(b + 1) * 34];
+            scales.push(f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])));
+            let dst = &mut qs[b * 32..(b + 1) * 32];
+            for i in 0..32 {
+                dst[i] = blk[2 + i] as i8;
+            }
+        }
+        Self { rows, cols, blocks_per_row: bpr, qs, scales }
+    }
+
+    pub fn from_f32(src: &[f32], rows: usize, cols: usize) -> Self {
+        assert_eq!(cols % Q32_BLOCK, 0, "Q8Matrix requires cols multiple of 32");
+        let bpr = cols / Q32_BLOCK;
+        let nb = rows * bpr;
+        let mut qs = vec![0i8; rows * cols];
+        let mut scales = vec![0.0f32; nb];
+        for b in 0..nb {
+            let off = b * 32;
+            let mut amax = 0.0f32;
+            for i in 0..32 {
+                amax = amax.max(src[off + i].abs());
+            }
+            scales[b] = amax / 127.0;
+            let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+            for i in 0..32 {
+                qs[off + i] = (src[off + i] * inv).round().clamp(-127.0, 127.0) as i8;
+            }
+        }
+        Self { rows, cols, blocks_per_row: bpr, qs, scales }
+    }
+
+    pub fn packed_bytes(&self) -> usize {
+        self.qs.len() + self.scales.len() * 4
+    }
+}
+
+struct Q32InputVec {
+    quants: Vec<i8>,
+    scales: Vec<f32>,
+}
+
+impl Q32InputVec {
+    fn build(x: &[f32]) -> Self {
+        let nb = x.len() / Q32_BLOCK;
+        let mut quants = vec![0i8; x.len()];
+        let mut scales = vec![0.0f32; nb];
+        for b in 0..nb {
+            let off = b * 32;
+            let mut amax = 0.0f32;
+            for i in 0..32 {
+                amax = amax.max(x[off + i].abs());
+            }
+            scales[b] = amax / 127.0;
+            let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+            for i in 0..32 {
+                quants[off + i] = (x[off + i] * inv).round().clamp(-127.0, 127.0) as i8;
+            }
+        }
+        Self { quants, scales }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn eval_q4_row_range_neon_dotprod(
+    mat: &Q4Matrix,
+    xin: &Q32InputVec,
+    out: &mut [f32],
+    row_start: usize,
+    row_end: usize,
+) {
+    use std::arch::aarch64::*;
+    let bpr = mat.blocks_per_row;
+    let mask0f = vdupq_n_u8(0x0F);
+    let eight = vdupq_n_s8(8);
+    let xq_base = xin.quants.as_ptr();
+    let xs_base = xin.scales.as_ptr();
+    for r in row_start..row_end {
+        let mut qp = mat.qs.as_ptr().add(r * bpr * 16);
+        let ws = mat.scales.as_ptr().add(r * bpr);
+        let mut xp = xq_base;
+        let mut sum = 0.0f32;
+        for b in 0..bpr {
+            let raw = vld1q_u8(qp);
+            let w0 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(raw, mask0f)), eight);
+            let w1 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<4>(raw)), eight);
+            let mut acc = vdupq_n_s32(0);
+            acc = vdotq_s32(acc, w0, vld1q_s8(xp));
+            acc = vdotq_s32(acc, w1, vld1q_s8(xp.add(16)));
+            sum += (vaddvq_s32(acc) as f32) * (*ws.add(b) * *xs_base.add(b));
+            qp = qp.add(16);
+            xp = xp.add(32);
+        }
+        out[r - row_start] = sum;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn eval_q4_row_range_avx2(
+    mat: &Q4Matrix,
+    xin: &Q32InputVec,
+    out: &mut [f32],
+    row_start: usize,
+    row_end: usize,
+) {
+    use std::arch::x86_64::*;
+    let bpr = mat.blocks_per_row;
+    let mask0f = _mm_set1_epi8(0x0F);
+    let eight = _mm_set1_epi8(8);
+    let xq_base = xin.quants.as_ptr();
+    let xs_base = xin.scales.as_ptr();
+    for r in row_start..row_end {
+        let mut qp = mat.qs.as_ptr().add(r * bpr * 16);
+        let ws = mat.scales.as_ptr().add(r * bpr);
+        let mut xp = xq_base;
+        let mut sum = 0.0f32;
+        for b in 0..bpr {
+            let raw = _mm_loadu_si128(qp as *const __m128i);
+            let w0 = _mm_sub_epi8(_mm_and_si128(raw, mask0f), eight);
+            let w1 = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(raw, 4), mask0f), eight);
+            let w0_16 = _mm256_cvtepi8_epi16(w0);
+            let w1_16 = _mm256_cvtepi8_epi16(w1);
+            let x0_16 = _mm256_cvtepi8_epi16(_mm_loadu_si128(xp as *const __m128i));
+            let x1_16 = _mm256_cvtepi8_epi16(_mm_loadu_si128(xp.add(16) as *const __m128i));
+            let acc = _mm256_add_epi32(_mm256_madd_epi16(w0_16, x0_16), _mm256_madd_epi16(w1_16, x1_16));
+            let s128 = _mm_add_epi32(_mm256_castsi256_si128(acc), _mm256_extracti128_si256(acc, 1));
+            let s64 = _mm_add_epi32(s128, _mm_unpackhi_epi64(s128, s128));
+            let idot = _mm_cvtsi128_si32(_mm_add_epi32(s64, _mm_shuffle_epi32(s64, 1)));
+            sum += (idot as f32) * (*ws.add(b) * *xs_base.add(b));
+            qp = qp.add(16);
+            xp = xp.add(32);
+        }
+        out[r - row_start] = sum;
+    }
+}
+
+fn eval_q4_row_range(
+    mat: &Q4Matrix,
+    xin: &Q32InputVec,
+    out: &mut [f32],
+    row_start: usize,
+    row_end: usize,
+) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            unsafe { eval_q4_row_range_neon_dotprod(mat, xin, out, row_start, row_end); }
+            return;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") {
+            unsafe { eval_q4_row_range_avx2(mat, xin, out, row_start, row_end); }
+            return;
+        }
+    }
+    let bpr = mat.blocks_per_row;
+    for r in row_start..row_end {
+        let q_row = &mat.qs[r * bpr * 16..(r + 1) * bpr * 16];
+        let s_row = &mat.scales[r * bpr..(r + 1) * bpr];
+        let mut sum = 0.0f32;
+        for b in 0..bpr {
+            let qb = &q_row[b * 16..(b + 1) * 16];
+            let xb = &xin.quants[b * 32..(b + 1) * 32];
+            let mut idot = 0i32;
+            for j in 0..16 {
+                let w0 = ((qb[j] & 0x0F) as i32) - 8;
+                let w1 = ((qb[j] >> 4) as i32) - 8;
+                idot += w0 * (xb[j] as i32) + w1 * (xb[j + 16] as i32);
+            }
+            sum += (idot as f32) * (s_row[b] * xin.scales[b]);
+        }
+        out[r - row_start] = sum;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn eval_q8_mat_row_range_neon_dotprod(
+    mat: &Q8Matrix,
+    xin: &Q32InputVec,
+    out: &mut [f32],
+    row_start: usize,
+    row_end: usize,
+) {
+    use std::arch::aarch64::*;
+    let bpr = mat.blocks_per_row;
+    let xq_base = xin.quants.as_ptr();
+    let xs_base = xin.scales.as_ptr();
+    for r in row_start..row_end {
+        let mut wp = mat.qs.as_ptr().add(r * mat.cols);
+        let ws = mat.scales.as_ptr().add(r * bpr);
+        let mut xp = xq_base;
+        let mut sum = 0.0f32;
+        for b in 0..bpr {
+            let mut acc = vdupq_n_s32(0);
+            acc = vdotq_s32(acc, vld1q_s8(wp), vld1q_s8(xp));
+            acc = vdotq_s32(acc, vld1q_s8(wp.add(16)), vld1q_s8(xp.add(16)));
+            sum += (vaddvq_s32(acc) as f32) * (*ws.add(b) * *xs_base.add(b));
+            wp = wp.add(32);
+            xp = xp.add(32);
+        }
+        out[r - row_start] = sum;
+    }
+}
+
+fn eval_q8_mat_row_range(
+    mat: &Q8Matrix,
+    xin: &Q32InputVec,
+    out: &mut [f32],
+    row_start: usize,
+    row_end: usize,
+) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            unsafe { eval_q8_mat_row_range_neon_dotprod(mat, xin, out, row_start, row_end); }
+            return;
+        }
+    }
+    let bpr = mat.blocks_per_row;
+    for r in row_start..row_end {
+        let q_row = &mat.qs[r * mat.cols..(r + 1) * mat.cols];
+        let s_row = &mat.scales[r * bpr..(r + 1) * bpr];
+        let mut sum = 0.0f32;
+        for b in 0..bpr {
+            let off = b * 32;
+            let mut idot = 0i32;
+            for i in 0..32 {
+                idot += (q_row[off + i] as i32) * (xin.quants[off + i] as i32);
+            }
+            sum += (idot as f32) * (s_row[b] * xin.scales[b]);
+        }
+        out[r - row_start] = sum;
+    }
+}
+
+/// Unified linear projection weight supporting 1.58-bit ternary (`T-MAC`), 4-bit (`Q4_0`), and 8-bit (`Q8_0`).
+#[derive(Debug, Clone)]
+pub enum LinearLayer {
+    Tmac(TmacMatrix),
+    Q4(Q4Matrix),
+    Q8(Q8Matrix),
+}
+
+impl LinearLayer {
+    /// Load any 2D GGUF weight tensor into its optimal native kernel (`Tmac` for `I2_S`/`TQ1_0`/`TQ2_0`,
+    /// `Q4` for `Q4_0`, `Q8` for `Q8_0` or non-BitNet `F16`/`BF16`/`F32`).
+    pub fn from_gguf_tensor(gguf: &GgufFile, name: &str, prefer_ternary: bool) -> io::Result<Self> {
+        let info = gguf.tensor_info(name).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("missing tensor {name}"))
+        })?;
+        if info.dims.len() != 2 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("expected 2D tensor {name}, got {:?}", info.dims),
+            ));
+        }
+        let cols = info.dims[0] as usize;
+        let rows = info.dims[1] as usize;
+        match info.dtype {
+            GgmlType::TQ1_0 | GgmlType::TQ2_0 | GgmlType::I2_S => {
+                Ok(Self::Tmac(TmacMatrix::from_gguf_tensor(gguf, name)?))
+            }
+            GgmlType::Q4_0 => {
+                let raw = gguf.tensor_bytes(info)?;
+                Ok(Self::Q4(Q4Matrix::from_q4_0_bytes(raw, rows, cols)))
+            }
+            GgmlType::Q8_0 => {
+                let raw = gguf.tensor_bytes(info)?;
+                Ok(Self::Q8(Q8Matrix::from_q8_0_bytes(raw, rows, cols)))
+            }
+            _ => {
+                if prefer_ternary {
+                    Ok(Self::Tmac(TmacMatrix::from_gguf_tensor(gguf, name)?))
+                } else {
+                    let w = gguf.read_tensor_f32(name)?;
+                    Ok(Self::Q8(Q8Matrix::from_f32(&w, rows, cols)))
+                }
+            }
+        }
+    }
+
+    pub fn packed_bytes(&self) -> usize {
+        match self {
+            Self::Tmac(m) => m.packed_bytes(),
+            Self::Q4(m) => m.packed_bytes(),
+            Self::Q8(m) => m.packed_bytes(),
+        }
+    }
+
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Tmac(_) => "T-MAC 1.58b",
+            Self::Q4(_) => "Q4_0 SDOT",
+            Self::Q8(_) => "Q8_0 SDOT",
+        }
+    }
+}
+
 pub const TILE_ROWS: usize = 32;
 
 /// T-MAC `TL1` (`2` trits/nibble, `4` trits/byte) tiled weight matrix optimized for
@@ -1133,9 +1490,13 @@ pub struct TmacPool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PoolJobKind {
     Tmac,
+    TmacMulti,
     TmacBatched,
+    TmacBatchedMulti,
     F16Gemv,
     Q8Gemv,
+    Q4Gemv,
+    Q8MatGemv,
 }
 
 struct PoolJob {
@@ -1148,6 +1509,9 @@ struct PoolJob {
     rows: usize,
     cols: usize,
     batch: usize,
+    mats: [usize; 3],
+    outs: [usize; 3],
+    n_mats: usize,
 }
 
 impl TmacPool {
@@ -1169,6 +1533,9 @@ impl TmacPool {
             rows: 0,
             cols: 0,
             batch: 1,
+            mats: [0; 3],
+            outs: [0; 3],
+            n_mats: 0,
         }));
         let start_bar = std::sync::Arc::new(std::sync::Barrier::new(n));
         let end_bar = std::sync::Arc::new(std::sync::Barrier::new(n));
@@ -1182,9 +1549,9 @@ impl TmacPool {
             let eb = std::sync::Arc::clone(&end_bar);
             workers.push(std::thread::spawn(move || loop {
                 sb.wait();
-                let (shutdown, kind, mat_ptr, lut_ptr, out_ptr, n_tiles, rows, cols, batch) = {
+                let (shutdown, kind, mat_ptr, lut_ptr, out_ptr, n_tiles, rows, cols, batch, mats, outs, n_mats) = {
                     let g = job_c.lock().unwrap();
-                    (g.shutdown, g.kind, g.mat_ptr, g.lut_ptr, g.out_ptr, g.n_tiles, g.rows, g.cols, g.batch)
+                    (g.shutdown, g.kind, g.mat_ptr, g.lut_ptr, g.out_ptr, g.n_tiles, g.rows, g.cols, g.batch, g.mats, g.outs, g.n_mats)
                 };
                 if shutdown {
                     break;
@@ -1208,6 +1575,26 @@ impl TmacPool {
                             }
                         }
                     }
+                    PoolJobKind::TmacMulti => {
+                        unsafe {
+                            let lut = &*(lut_ptr as *const TmacActivationLut);
+                            for k in 0..n_mats {
+                                let mat = &*(mats[k] as *const TmacMatrix);
+                                let tpt = mat.n_tiles.div_ceil(n);
+                                let ts = tid * tpt;
+                                let te = (ts + tpt).min(mat.n_tiles);
+                                if ts < te {
+                                    let r_start = ts * TILE_ROWS;
+                                    let r_end = (te * TILE_ROWS).min(mat.rows);
+                                    let out = std::slice::from_raw_parts_mut(
+                                        (outs[k] as *mut f32).add(r_start),
+                                        r_end - r_start,
+                                    );
+                                    eval_tile_range(mat, lut, ts, te, out, r_start);
+                                }
+                            }
+                        }
+                    }
                     PoolJobKind::TmacBatched => {
                         let tpt = n_tiles.div_ceil(n);
                         let ts = tid * tpt;
@@ -1217,6 +1604,20 @@ impl TmacPool {
                                 let mat = &*(mat_ptr as *const TmacMatrix);
                                 let luts = std::slice::from_raw_parts(lut_ptr as *const TmacActivationLut, batch);
                                 eval_tile_range_batched(mat, luts, ts, te, out_ptr as *mut f32);
+                            }
+                        }
+                    }
+                    PoolJobKind::TmacBatchedMulti => {
+                        unsafe {
+                            let luts = std::slice::from_raw_parts(lut_ptr as *const TmacActivationLut, batch);
+                            for k in 0..n_mats {
+                                let mat = &*(mats[k] as *const TmacMatrix);
+                                let tpt = mat.n_tiles.div_ceil(n);
+                                let ts = tid * tpt;
+                                let te = (ts + tpt).min(mat.n_tiles);
+                                if ts < te {
+                                    eval_tile_range_batched(mat, luts, ts, te, outs[k] as *mut f32);
+                                }
                             }
                         }
                     }
@@ -1249,6 +1650,38 @@ impl TmacPool {
                                     re - rs,
                                 );
                                 eval_q8_row_range(emb, xin, out, rs, re);
+                            }
+                        }
+                    }
+                    PoolJobKind::Q4Gemv => {
+                        let rpt = rows.div_ceil(n);
+                        let rs = tid * rpt;
+                        let re = (rs + rpt).min(rows);
+                        if rs < re {
+                            unsafe {
+                                let mat = &*(mat_ptr as *const Q4Matrix);
+                                let xin = &*(lut_ptr as *const Q32InputVec);
+                                let out = std::slice::from_raw_parts_mut(
+                                    (out_ptr as *mut f32).add(rs),
+                                    re - rs,
+                                );
+                                eval_q4_row_range(mat, xin, out, rs, re);
+                            }
+                        }
+                    }
+                    PoolJobKind::Q8MatGemv => {
+                        let rpt = rows.div_ceil(n);
+                        let rs = tid * rpt;
+                        let re = (rs + rpt).min(rows);
+                        if rs < re {
+                            unsafe {
+                                let mat = &*(mat_ptr as *const Q8Matrix);
+                                let xin = &*(lut_ptr as *const Q32InputVec);
+                                let out = std::slice::from_raw_parts_mut(
+                                    (out_ptr as *mut f32).add(rs),
+                                    re - rs,
+                                );
+                                eval_q8_mat_row_range(mat, xin, out, rs, re);
                             }
                         }
                     }
@@ -1388,6 +1821,347 @@ impl TmacPool {
         eval_q8_row_range(emb, &xin, &mut out[0..re], 0, re);
         self.end_bar.wait();
     }
+
+    /// Fused 2-matrix T-MAC GEMV (`w_gate`, `w_up`) sharing ONE activation LUT build and ONE barrier!
+    pub fn gemv_pair(&self, m0: &TmacMatrix, m1: &TmacMatrix, x: &[f32], o0: &mut [f32], o1: &mut [f32]) {
+        assert_eq!(x.len(), m0.cols);
+        assert_eq!(x.len(), m1.cols);
+        let lut = TmacActivationLut::build(x, m0.cols_padded);
+        if self.n_threads == 1 || (m0.rows + m1.rows) * m0.cols < 512_000 {
+            eval_tile_range(m0, &lut, 0, m0.n_tiles, o0, 0);
+            eval_tile_range(m1, &lut, 0, m1.n_tiles, o1, 0);
+            return;
+        }
+        let mats = [m0 as *const TmacMatrix as usize, m1 as *const TmacMatrix as usize, 0];
+        let outs = [o0.as_mut_ptr() as usize, o1.as_mut_ptr() as usize, 0];
+        {
+            let mut g = self.job.lock().unwrap();
+            g.kind = PoolJobKind::TmacMulti;
+            g.lut_ptr = &lut as *const TmacActivationLut as usize;
+            g.mats = mats;
+            g.outs = outs;
+            g.n_mats = 2;
+        }
+        self.start_bar.wait();
+        for (m, o) in [(m0, o0), (m1, o1)] {
+            let te = m.n_tiles.div_ceil(self.n_threads).min(m.n_tiles);
+            let r_end = (te * TILE_ROWS).min(m.rows);
+            eval_tile_range(m, &lut, 0, te, &mut o[0..r_end], 0);
+        }
+        self.end_bar.wait();
+    }
+
+    /// Fused 3-matrix T-MAC GEMV (`wq`, `wk`, `wv`) sharing ONE activation LUT build and ONE barrier!
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_triple(
+        &self,
+        m0: &TmacMatrix,
+        m1: &TmacMatrix,
+        m2: &TmacMatrix,
+        x: &[f32],
+        o0: &mut [f32],
+        o1: &mut [f32],
+        o2: &mut [f32],
+    ) {
+        assert_eq!(x.len(), m0.cols);
+        let lut = TmacActivationLut::build(x, m0.cols_padded);
+        if self.n_threads == 1 || (m0.rows + m1.rows + m2.rows) * m0.cols < 512_000 {
+            eval_tile_range(m0, &lut, 0, m0.n_tiles, o0, 0);
+            eval_tile_range(m1, &lut, 0, m1.n_tiles, o1, 0);
+            eval_tile_range(m2, &lut, 0, m2.n_tiles, o2, 0);
+            return;
+        }
+        let mats = [
+            m0 as *const TmacMatrix as usize,
+            m1 as *const TmacMatrix as usize,
+            m2 as *const TmacMatrix as usize,
+        ];
+        let outs = [
+            o0.as_mut_ptr() as usize,
+            o1.as_mut_ptr() as usize,
+            o2.as_mut_ptr() as usize,
+        ];
+        {
+            let mut g = self.job.lock().unwrap();
+            g.kind = PoolJobKind::TmacMulti;
+            g.lut_ptr = &lut as *const TmacActivationLut as usize;
+            g.mats = mats;
+            g.outs = outs;
+            g.n_mats = 3;
+        }
+        self.start_bar.wait();
+        for (m, o) in [(m0, o0), (m1, o1), (m2, o2)] {
+            let te = m.n_tiles.div_ceil(self.n_threads).min(m.n_tiles);
+            let r_end = (te * TILE_ROWS).min(m.rows);
+            eval_tile_range(m, &lut, 0, te, &mut o[0..r_end], 0);
+        }
+        self.end_bar.wait();
+    }
+
+    /// Fused 2-matrix batched T-MAC GEMM (`w_gate`, `w_up`) sharing ONE batch of LUTs and ONE barrier!
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_batched_pair(
+        &self,
+        m0: &TmacMatrix,
+        m1: &TmacMatrix,
+        xs: &[f32],
+        o0: &mut [f32],
+        o1: &mut [f32],
+        batch: usize,
+    ) {
+        if batch <= 1 {
+            if batch == 1 {
+                self.gemv_pair(m0, m1, xs, o0, o1);
+            }
+            return;
+        }
+        let mut luts = Vec::with_capacity(batch);
+        for b in 0..batch {
+            luts.push(TmacActivationLut::build(
+                &xs[b * m0.cols..(b + 1) * m0.cols],
+                m0.cols_padded,
+            ));
+        }
+        if self.n_threads == 1 || (m0.rows + m1.rows) * m0.cols * batch < 512_000 {
+            unsafe {
+                eval_tile_range_batched(m0, &luts, 0, m0.n_tiles, o0.as_mut_ptr());
+                eval_tile_range_batched(m1, &luts, 0, m1.n_tiles, o1.as_mut_ptr());
+            }
+            return;
+        }
+        let mats = [m0 as *const TmacMatrix as usize, m1 as *const TmacMatrix as usize, 0];
+        let outs = [o0.as_mut_ptr() as usize, o1.as_mut_ptr() as usize, 0];
+        {
+            let mut g = self.job.lock().unwrap();
+            g.kind = PoolJobKind::TmacBatchedMulti;
+            g.lut_ptr = luts.as_ptr() as usize;
+            g.batch = batch;
+            g.mats = mats;
+            g.outs = outs;
+            g.n_mats = 2;
+        }
+        self.start_bar.wait();
+        unsafe {
+            for (m, o) in [(m0, o0), (m1, o1)] {
+                let te = m.n_tiles.div_ceil(self.n_threads).min(m.n_tiles);
+                eval_tile_range_batched(m, &luts, 0, te, o.as_mut_ptr());
+            }
+        }
+        self.end_bar.wait();
+    }
+
+    /// Fused 3-matrix batched T-MAC GEMM (`wq`, `wk`, `wv`) sharing ONE batch of LUTs and ONE barrier!
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_batched_triple(
+        &self,
+        m0: &TmacMatrix,
+        m1: &TmacMatrix,
+        m2: &TmacMatrix,
+        xs: &[f32],
+        o0: &mut [f32],
+        o1: &mut [f32],
+        o2: &mut [f32],
+        batch: usize,
+    ) {
+        if batch <= 1 {
+            if batch == 1 {
+                self.gemv_triple(m0, m1, m2, xs, o0, o1, o2);
+            }
+            return;
+        }
+        let mut luts = Vec::with_capacity(batch);
+        for b in 0..batch {
+            luts.push(TmacActivationLut::build(
+                &xs[b * m0.cols..(b + 1) * m0.cols],
+                m0.cols_padded,
+            ));
+        }
+        if self.n_threads == 1 || (m0.rows + m1.rows + m2.rows) * m0.cols * batch < 512_000 {
+            unsafe {
+                eval_tile_range_batched(m0, &luts, 0, m0.n_tiles, o0.as_mut_ptr());
+                eval_tile_range_batched(m1, &luts, 0, m1.n_tiles, o1.as_mut_ptr());
+                eval_tile_range_batched(m2, &luts, 0, m2.n_tiles, o2.as_mut_ptr());
+            }
+            return;
+        }
+        let mats = [
+            m0 as *const TmacMatrix as usize,
+            m1 as *const TmacMatrix as usize,
+            m2 as *const TmacMatrix as usize,
+        ];
+        let outs = [
+            o0.as_mut_ptr() as usize,
+            o1.as_mut_ptr() as usize,
+            o2.as_mut_ptr() as usize,
+        ];
+        {
+            let mut g = self.job.lock().unwrap();
+            g.kind = PoolJobKind::TmacBatchedMulti;
+            g.lut_ptr = luts.as_ptr() as usize;
+            g.batch = batch;
+            g.mats = mats;
+            g.outs = outs;
+            g.n_mats = 3;
+        }
+        self.start_bar.wait();
+        unsafe {
+            for (m, o) in [(m0, o0), (m1, o1), (m2, o2)] {
+                let te = m.n_tiles.div_ceil(self.n_threads).min(m.n_tiles);
+                eval_tile_range_batched(m, &luts, 0, te, o.as_mut_ptr());
+            }
+        }
+        self.end_bar.wait();
+    }
+
+    pub fn gemv_q4_mat(&self, mat: &Q4Matrix, x: &[f32], out: &mut [f32]) {
+        let xin = Q32InputVec::build(x);
+        if self.n_threads == 1 || mat.rows * mat.cols < 262_144 {
+            eval_q4_row_range(mat, &xin, out, 0, mat.rows);
+            return;
+        }
+        {
+            let mut g = self.job.lock().unwrap();
+            g.kind = PoolJobKind::Q4Gemv;
+            g.mat_ptr = mat as *const Q4Matrix as usize;
+            g.lut_ptr = &xin as *const Q32InputVec as usize;
+            g.out_ptr = out.as_mut_ptr() as usize;
+            g.rows = mat.rows;
+            g.cols = mat.cols;
+        }
+        self.start_bar.wait();
+        let re = mat.rows.div_ceil(self.n_threads).min(mat.rows);
+        eval_q4_row_range(mat, &xin, &mut out[0..re], 0, re);
+        self.end_bar.wait();
+    }
+
+    pub fn gemv_q8_mat(&self, mat: &Q8Matrix, x: &[f32], out: &mut [f32]) {
+        let xin = Q32InputVec::build(x);
+        if self.n_threads == 1 || mat.rows * mat.cols < 262_144 {
+            eval_q8_mat_row_range(mat, &xin, out, 0, mat.rows);
+            return;
+        }
+        {
+            let mut g = self.job.lock().unwrap();
+            g.kind = PoolJobKind::Q8MatGemv;
+            g.mat_ptr = mat as *const Q8Matrix as usize;
+            g.lut_ptr = &xin as *const Q32InputVec as usize;
+            g.out_ptr = out.as_mut_ptr() as usize;
+            g.rows = mat.rows;
+            g.cols = mat.cols;
+        }
+        self.start_bar.wait();
+        let re = mat.rows.div_ceil(self.n_threads).min(mat.rows);
+        eval_q8_mat_row_range(mat, &xin, &mut out[0..re], 0, re);
+        self.end_bar.wait();
+    }
+
+    /// Unified single-token linear projection (`T-MAC`, `Q4_0`, or `Q8_0`).
+    pub fn linear_gemv(&self, layer: &LinearLayer, x: &[f32], out: &mut [f32]) {
+        match layer {
+            LinearLayer::Tmac(m) => self.gemv(m, x, out),
+            LinearLayer::Q4(m) => self.gemv_q4_mat(m, x, out),
+            LinearLayer::Q8(m) => self.gemv_q8_mat(m, x, out),
+        }
+    }
+
+    pub fn linear_gemv_pair(
+        &self,
+        l0: &LinearLayer,
+        l1: &LinearLayer,
+        x: &[f32],
+        o0: &mut [f32],
+        o1: &mut [f32],
+    ) {
+        if let (LinearLayer::Tmac(m0), LinearLayer::Tmac(m1)) = (l0, l1) {
+            self.gemv_pair(m0, m1, x, o0, o1);
+        } else {
+            self.linear_gemv(l0, x, o0);
+            self.linear_gemv(l1, x, o1);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_gemv_triple(
+        &self,
+        l0: &LinearLayer,
+        l1: &LinearLayer,
+        l2: &LinearLayer,
+        x: &[f32],
+        o0: &mut [f32],
+        o1: &mut [f32],
+        o2: &mut [f32],
+    ) {
+        if let (LinearLayer::Tmac(m0), LinearLayer::Tmac(m1), LinearLayer::Tmac(m2)) = (l0, l1, l2) {
+            self.gemv_triple(m0, m1, m2, x, o0, o1, o2);
+        } else {
+            self.linear_gemv(l0, x, o0);
+            self.linear_gemv(l1, x, o1);
+            self.linear_gemv(l2, x, o2);
+        }
+    }
+
+    pub fn linear_gemm_batched(&self, layer: &LinearLayer, xs: &[f32], out: &mut [f32], batch: usize) {
+        match layer {
+            LinearLayer::Tmac(m) => self.gemm_batched(m, xs, out, batch),
+            LinearLayer::Q4(m) => {
+                for b in 0..batch {
+                    self.gemv_q4_mat(
+                        m,
+                        &xs[b * m.cols..(b + 1) * m.cols],
+                        &mut out[b * m.rows..(b + 1) * m.rows],
+                    );
+                }
+            }
+            LinearLayer::Q8(m) => {
+                for b in 0..batch {
+                    self.gemv_q8_mat(
+                        m,
+                        &xs[b * m.cols..(b + 1) * m.cols],
+                        &mut out[b * m.rows..(b + 1) * m.rows],
+                    );
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_gemm_batched_pair(
+        &self,
+        l0: &LinearLayer,
+        l1: &LinearLayer,
+        xs: &[f32],
+        o0: &mut [f32],
+        o1: &mut [f32],
+        batch: usize,
+    ) {
+        if let (LinearLayer::Tmac(m0), LinearLayer::Tmac(m1)) = (l0, l1) {
+            self.gemm_batched_pair(m0, m1, xs, o0, o1, batch);
+        } else {
+            self.linear_gemm_batched(l0, xs, o0, batch);
+            self.linear_gemm_batched(l1, xs, o1, batch);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_gemm_batched_triple(
+        &self,
+        l0: &LinearLayer,
+        l1: &LinearLayer,
+        l2: &LinearLayer,
+        xs: &[f32],
+        o0: &mut [f32],
+        o1: &mut [f32],
+        o2: &mut [f32],
+        batch: usize,
+    ) {
+        if let (LinearLayer::Tmac(m0), LinearLayer::Tmac(m1), LinearLayer::Tmac(m2)) = (l0, l1, l2) {
+            self.gemm_batched_triple(m0, m1, m2, xs, o0, o1, o2, batch);
+        } else {
+            self.linear_gemm_batched(l0, xs, o0, batch);
+            self.linear_gemm_batched(l1, xs, o1, batch);
+            self.linear_gemm_batched(l2, xs, o2, batch);
+        }
+    }
 }
 
 impl Drop for TmacPool {
@@ -1503,5 +2277,73 @@ mod tests {
         }
         let cos = dot / (n1.sqrt() * n2.sqrt());
         assert!(cos > 0.9995, "Q8 lm_head cosine similarity too low: {cos}");
+    }
+
+    #[test]
+    fn fused_qkv_gate_up_exact_and_q4_q8_linear_layers_accurate() {
+        let rows_q = 256usize;
+        let rows_kv = 128usize;
+        let cols = 512usize;
+        let (tm_q, _) = quantize_absmean(&synthetic_fp32_weights(rows_q, cols, 0.12, 11), rows_q, cols);
+        let (tm_k, _) = quantize_absmean(&synthetic_fp32_weights(rows_kv, cols, 0.12, 12), rows_kv, cols);
+        let (tm_v, _) = quantize_absmean(&synthetic_fp32_weights(rows_kv, cols, 0.12, 13), rows_kv, cols);
+        let mq = TmacMatrix::from_ternary(&tm_q);
+        let mk = TmacMatrix::from_ternary(&tm_k);
+        let mv = TmacMatrix::from_ternary(&tm_v);
+        let pool = TmacPool::new(4);
+
+        // Single-token fused triple vs individual gemv: MUST BE BIT-EXACT!
+        let x = synthetic_fp32_weights(1, cols, 1.0, 99);
+        let (mut q1, mut k1, mut v1) = (vec![0.0; rows_q], vec![0.0; rows_kv], vec![0.0; rows_kv]);
+        let (mut q2, mut k2, mut v2) = (vec![0.0; rows_q], vec![0.0; rows_kv], vec![0.0; rows_kv]);
+        pool.gemv(&mq, &x, &mut q1);
+        pool.gemv(&mk, &x, &mut k1);
+        pool.gemv(&mv, &x, &mut v1);
+        pool.gemv_triple(&mq, &mk, &mv, &x, &mut q2, &mut k2, &mut v2);
+        assert_eq!(q1, q2);
+        assert_eq!(k1, k2);
+        assert_eq!(v1, v2);
+
+        // Batched fused triple vs individual gemv: MUST BE BIT-EXACT!
+        let batch = 4usize;
+        let xs = synthetic_fp32_weights(batch, cols, 1.0, 123);
+        let (mut bq, mut bk, mut bv) = (
+            vec![0.0; batch * rows_q],
+            vec![0.0; batch * rows_kv],
+            vec![0.0; batch * rows_kv],
+        );
+        pool.gemm_batched_triple(&mq, &mk, &mv, &xs, &mut bq, &mut bk, &mut bv, batch);
+        for b in 0..batch {
+            let xb = &xs[b * cols..(b + 1) * cols];
+            pool.gemv(&mq, xb, &mut q1);
+            pool.gemv(&mk, xb, &mut k1);
+            pool.gemv(&mv, xb, &mut v1);
+            assert_eq!(&bq[b * rows_q..(b + 1) * rows_q], &q1[..]);
+            assert_eq!(&bk[b * rows_kv..(b + 1) * rows_kv], &k1[..]);
+            assert_eq!(&bv[b * rows_kv..(b + 1) * rows_kv], &v1[..]);
+        }
+
+        // Q4_0 and Q8_0 universal linear layers vs exact FP32 GEMV
+        let w_f32 = synthetic_fp32_weights(rows_q, cols, 0.25, 777);
+        let mut y_fp = vec![0.0f32; rows_q];
+        gemv_f32_dense(&w_f32, rows_q, cols, &x, &mut y_fp);
+
+        let q4_raw = crate::gguf::quantize_row_q4_0(&w_f32);
+        let q4_mat = Q4Matrix::from_q4_0_bytes(&q4_raw, rows_q, cols);
+        let mut y_q4 = vec![0.0f32; rows_q];
+        pool.gemv_q4_mat(&q4_mat, &x, &mut y_q4);
+
+        let q8_raw = crate::gguf::quantize_row_q8_0(&w_f32);
+        let q8_mat = Q8Matrix::from_q8_0_bytes(&q8_raw, rows_q, cols);
+        let mut y_q8 = vec![0.0f32; rows_q];
+        pool.gemv_q8_mat(&q8_mat, &x, &mut y_q8);
+
+        let cos = |a: &[f32], b: &[f32]| {
+            let mut d = 0.0f64; let mut n1 = 0.0f64; let mut n2 = 0.0f64;
+            for (u, v) in a.iter().zip(b.iter()) { d += (*u as f64)*(*v as f64); n1 += (*u as f64).powi(2); n2 += (*v as f64).powi(2); }
+            d / (n1.sqrt() * n2.sqrt())
+        };
+        assert!(cos(&y_fp, &y_q4) > 0.99, "Q4_0 GEMV cosine too low: {}", cos(&y_fp, &y_q4));
+        assert!(cos(&y_fp, &y_q8) > 0.9995, "Q8_0 GEMV cosine too low: {}", cos(&y_fp, &y_q8));
     }
 }

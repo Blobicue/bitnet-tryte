@@ -145,23 +145,23 @@
     <div class="links">
       <span class="badge ok">WASM Engine <b id="wasm-status">Loading bitnet_tryte.wasm...</b></span>
       <span class="badge cyan">Active Kernel <b id="wasm-simd">...</b></span>
+      <span class="badge">WebGPU <b id="gpu-status">Checking...</b></span>
       <span class="badge">External Crates <b>0</b></span>
-      <span class="badge">Binary <b>bitnet_tryte.wasm (~310 KB)</b></span>
     </div>
   </header>
 
   <nav class="tabs">
-    <button class="tab active" data-tab="bench">1. Live WASM simd128 Benchmark</button>
+    <button class="tab active" data-tab="bench">1. Live WASM simd128 + WebGPU Benchmark</button>
     <button class="tab" data-tab="gguf">2. Client-Side GGUF Inspector &amp; Runner</button>
     <button class="tab" data-tab="parity">3. Tryte-VM Parity &amp; 1.58-Bit Quantizer</button>
   </nav>
 
-  <!-- TAB 1: Live WASM simd128 T-MAC Benchmark -->
+  <!-- TAB 1: Live WASM simd128 + WebGPU WGSL Benchmark -->
   <section id="pane-bench" class="pane active">
     <div class="card">
-      <h2>T-MAC 16-Byte Register-LUT SIMD (<code>i8x16_swizzle</code>) — Live on Your CPU</h2>
+      <h2>T-MAC WASM <code>simd128</code> (<code>i8x16_swizzle</code>) + WebGPU Ternary Compute Shader (WGSL)</h2>
       <p class="desc">
-        Executes our zero-dependency Rust <code>TmacMatrix</code> (<code>2.0 bpw</code>, 128 multiplication-free ternary MACs per loop step via WASM <code>i8x16_swizzle</code>) head-to-head against dense <code>INT8</code> and <code>FP32</code> inside your browser tab.
+        Executes our zero-dependency Rust <code>TmacMatrix</code> (<code>2.0 bpw</code>, 128 multiplication-free ternary MACs/step via WASM <code>i8x16_swizzle</code>) and an inline <strong>WebGPU WGSL 1.58-bit ternary compute shader</strong> (16 packed trits per <code>u32</code>) head-to-head against dense <code>INT8</code> and <code>FP32</code> inside your browser tab.
       </p>
       <div class="row">
         <label style="font-size:12.5px;color:var(--muted);">Layer Shape:
@@ -171,7 +171,7 @@
             <option value="2560,2560,12">2560 × 2560 (12 iters — BitNet-2B Q/K/V/O)</option>
           </select>
         </label>
-        <button class="btn primary" id="btn-run-bench" disabled>Run Live Benchmark</button>
+        <button class="btn primary" id="btn-run-bench" disabled>Run Live Benchmark (CPU + WebGPU)</button>
         <span id="bench-msg" style="font-family:var(--mono);font-size:12px;color:var(--muted);"></span>
       </div>
       <div class="kpis" id="bench-kpis" style="display:none;">
@@ -301,7 +301,112 @@
     });
   });
 
+  let gpuDevice = null;
+  const WGSL_TERNARY = `
+    struct Params { rows: u32, cols: u32, words_per_row: u32, gamma: f32 };
+    @group(0) @binding(0) var<uniform> p: Params;
+    @group(0) @binding(1) var<storage, read> w_packed: array<u32>;
+    @group(0) @binding(2) var<storage, read> x_in: array<f32>;
+    @group(0) @binding(3) var<storage, read_write> y_out: array<f32>;
+
+    @compute @workgroup_size(64)
+    fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+      let row = gid.x;
+      if (row >= p.rows) { return; }
+      var acc: f32 = 0.0;
+      let base = row * p.words_per_row;
+      for (var w: u32 = 0u; w < p.words_per_row; w = w + 1u) {
+        let word = w_packed[base + w];
+        let c0 = w * 16u;
+        for (var k: u32 = 0u; k < 16u; k = k + 1u) {
+          let t = i32((word >> (k * 2u)) & 3u) - 1;
+          acc = acc + f32(t) * x_in[c0 + k];
+        }
+      }
+      y_out[row] = acc * p.gamma;
+    }
+  `;
+
+  async function initWebGpu() {
+    if (!navigator.gpu) { $('gpu-status').textContent = 'Unavailable (WASM active)'; return; }
+    try {
+      const adapter = await navigator.gpu.requestAdapter();
+      if (!adapter) { $('gpu-status').textContent = 'No Adapter (WASM active)'; return; }
+      gpuDevice = await adapter.requestDevice();
+      $('gpu-status').textContent = 'Ready (WGSL 2.0 bpw)';
+    } catch (_) {
+      $('gpu-status').textContent = 'Unavailable (WASM active)';
+    }
+  }
+
+  async function runWebGpuTernary(prep, iters) {
+    if (!gpuDevice) return null;
+    const wArr = new Uint32Array(wasm.memory.buffer, prep.gpu_w_ptr, prep.gpu_w_words);
+    const xArr = new Float32Array(wasm.memory.buffer, prep.gpu_x_ptr, prep.cols);
+    const yRef = new Float32Array(wasm.memory.buffer, prep.gpu_yref_ptr, prep.rows);
+
+    const pBuf = new ArrayBuffer(16);
+    const dv = new DataView(pBuf);
+    dv.setUint32(0, prep.rows, true);
+    dv.setUint32(4, prep.cols, true);
+    dv.setUint32(8, prep.words_per_row, true);
+    dv.setFloat32(12, prep.gamma, true);
+
+    const uBuf = gpuDevice.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const wBuf = gpuDevice.createBuffer({ size: wArr.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const xBuf = gpuDevice.createBuffer({ size: xArr.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const yBuf = gpuDevice.createBuffer({ size: prep.rows * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+    const readBuf = gpuDevice.createBuffer({ size: prep.rows * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+
+    gpuDevice.queue.writeBuffer(uBuf, 0, pBuf);
+    gpuDevice.queue.writeBuffer(wBuf, 0, wArr);
+    gpuDevice.queue.writeBuffer(xBuf, 0, xArr);
+
+    const module = gpuDevice.createShaderModule({ code: WGSL_TERNARY });
+    const pipeline = gpuDevice.createComputePipeline({ layout: 'auto', compute: { module, entryPoint: 'main' } });
+    const bindGroup = gpuDevice.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: uBuf } },
+        { binding: 1, resource: { buffer: wBuf } },
+        { binding: 2, resource: { buffer: xBuf } },
+        { binding: 3, resource: { buffer: yBuf } }
+      ]
+    });
+    const wg = Math.ceil(prep.rows / 64);
+
+    // Warmup + verify parity
+    {
+      const enc = gpuDevice.createCommandEncoder();
+      const pass = enc.beginComputePass();
+      pass.setPipeline(pipeline); pass.setBindGroup(0, bindGroup); pass.dispatchWorkgroups(wg); pass.end();
+      enc.copyBufferToBuffer(yBuf, 0, readBuf, 0, prep.rows * 4);
+      gpuDevice.queue.submit([enc.finish()]);
+      await readBuf.mapAsync(GPUMapMode.READ);
+      const yGpu = new Float32Array(readBuf.getMappedRange());
+      let dot = 0, n1 = 0, n2 = 0;
+      for (let i = 0; i < prep.rows; i++) { dot += yRef[i] * yGpu[i]; n1 += yRef[i] * yRef[i]; n2 += yGpu[i] * yGpu[i]; }
+      readBuf.unmap();
+      var gpuCos = dot / (Math.sqrt(n1) * Math.sqrt(n2));
+    }
+
+    // Timed GPU dispatches
+    const t0 = performance.now();
+    const enc = gpuDevice.createCommandEncoder();
+    const pass = enc.beginComputePass();
+    pass.setPipeline(pipeline); pass.setBindGroup(0, bindGroup);
+    for (let i = 0; i < iters; i++) pass.dispatchWorkgroups(wg);
+    pass.end();
+    gpuDevice.queue.submit([enc.finish()]);
+    await gpuDevice.queue.onSubmittedWorkDone();
+    const msGpu = Math.max(performance.now() - t0, 0.001);
+
+    [uBuf, wBuf, xBuf, yBuf, readBuf].forEach((b) => b.destroy());
+    return { ms: msGpu, cos: gpuCos };
+  }
+
   async function initWasm() {
+    initWebGpu();
     try {
       const resp = await fetch('./bitnet_tryte.wasm');
       const bytes = await resp.arrayBuffer();
@@ -319,11 +424,11 @@
     }
   }
 
-  // Tab 1: Live Benchmark
+  // Tab 1: Live Benchmark (WASM simd128 + optional WebGPU WGSL)
   $('btn-run-bench').addEventListener('click', () => {
     const [rows, cols, iters] = $('bench-shape').value.split(',').map(Number);
-    $('bench-msg').textContent = `Running ${rows}×${cols} × ${iters} iters in WASM...`;
-    setTimeout(() => {
+    $('bench-msg').textContent = `Running ${rows}×${cols} × ${iters} iters in WASM${gpuDevice ? ' + WebGPU' : ''}...`;
+    setTimeout(async () => {
       wasm.wasm_bench_prepare(rows, cols);
       const prep = readResultJson();
       // Warmup
@@ -341,6 +446,8 @@
       wasm.wasm_bench_run_f32(f32Iters);
       const msF32 = Math.max((performance.now() - t2) * (iters / f32Iters), 0.001);
 
+      const gpuRes = await runWebGpuTernary(prep, iters);
+
       const totalMacs = rows * cols * iters;
       const gmacTmac = totalMacs / (msTmac * 1e6);
       const gmacI8 = totalMacs / (msI8 * 1e6);
@@ -351,25 +458,30 @@
       $('kpi-gmac').textContent = `${gmacTmac.toFixed(2)} GMAC/s`;
       $('kpi-vs-i8').textContent = `${(msI8 / msTmac).toFixed(2)}×`;
       $('kpi-vs-f32').textContent = `${(msF32 / msTmac).toFixed(2)}×`;
-      $('kpi-cos').textContent = prep.cosine.toFixed(5);
+      $('kpi-cos').textContent = gpuRes ? `${prep.cosine.toFixed(5)} / GPU ${gpuRes.cos.toFixed(5)}` : prep.cosine.toFixed(5);
       $('kpi-sp').textContent = `${(prep.sparsity * 100).toFixed(1)}%`;
       $('kpi-mem').textContent = `${(prep.packed_bytes / 1024).toFixed(0)} KB (16×)`;
-      $('bench-msg').textContent = 'Done.';
+      $('bench-msg').textContent = gpuRes ? `Done (WASM + WebGPU verified cos=${gpuRes.cos.toFixed(5)}).` : 'Done.';
 
-      const rowsData = [
-        { name: 'T-MAC WASM simd128 (i8x16_swizzle)', ms: msTmac, gmac: gmacTmac, color: '#34d399', win: true },
+      const rowsData = [];
+      if (gpuRes) {
+        const gmacGpu = totalMacs / (gpuRes.ms * 1e6);
+        rowsData.push({ name: 'WebGPU Ternary Shader (WGSL 2.0 bpw)', ms: gpuRes.ms, gmac: gmacGpu, color: '#a78bfa', win: gmacGpu >= gmacTmac });
+      }
+      rowsData.push(
+        { name: 'T-MAC WASM simd128 (i8x16_swizzle)', ms: msTmac, gmac: gmacTmac, color: '#34d399', win: !gpuRes || gmacTmac > (totalMacs / (gpuRes.ms * 1e6)) },
         { name: 'Dense INT8 scalar baseline', ms: msI8, gmac: gmacI8, color: '#38bdf8', win: false },
         { name: 'Dense FP32 scalar baseline', ms: msF32, gmac: gmacF32, color: '#fbbf24', win: false }
-      ];
+      );
       $('bench-tbody').innerHTML = rowsData.map((r) => `
         <tr class="${r.win ? 'win' : ''}">
           <td>${r.name}</td>
           <td class="num">${r.ms.toFixed(2)} ms</td>
           <td class="num">${(r.ms / iters).toFixed(3)} ms</td>
           <td class="num">${r.gmac.toFixed(2)} GMAC/s</td>
-          <td class="num">${(r.ms / msTmac).toFixed(2)}×</td>
+          <td class="num">${(msI8 / r.ms).toFixed(2)}× INT8</td>
         </tr>`).join('');
-      const maxG = Math.max(gmacTmac, gmacI8, gmacF32, 0.01);
+      const maxG = Math.max(...rowsData.map((r) => r.gmac), 0.01);
       $('bench-bars').innerHTML = rowsData.map((r) => `
         <div class="bar-row">
           <div style="display:flex;justify-content:space-between;"><span>${r.name}</span><span>${r.gmac.toFixed(2)} GMAC/s</span></div>

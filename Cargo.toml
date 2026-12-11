@@ -1,8 +1,8 @@
 [package]
 name = "bitnet-tryte"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
-description = "Zero-dependency pure-Rust 1.58-bit BitNet inference engine: real BitNet-b1.58-2B-4T GGUF (I2_S/TQ1_0/TQ2_0), ARM64 NEON/AVX2/WASM simd128 T-MAC & F16/Q8_0 lm_head, batched prefill, Q8 KV cache, and OpenAI HTTP/SSE server"
+description = "Zero-dependency pure-Rust 1.58-bit BitNet & universal GGUF (I2_S/TQ1_0/TQ2_0/Q4_0/Q8_0) LLM engine: fused QKV/FFN T-MAC SIMD (ARM64 NEON/AVX2/WASM simd128), WebGPU WGSL shaders, batched prefill, Q8 KV cache, and OpenAI HTTP/SSE server"
 license = "MIT"
 repository = "https://github.com/Blobicue/bitnet-tryte"
 readme = "README.md"

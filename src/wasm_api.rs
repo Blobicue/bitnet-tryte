@@ -23,6 +23,10 @@ struct BenchState {
     scale_i8: f32,
     x: Vec<f32>,
     out: Vec<f32>,
+    #[allow(dead_code)]
+    gpu_packed: Vec<u32>,
+    #[allow(dead_code)]
+    y_ref: Vec<f32>,
 }
 
 struct LoadedModelState {
@@ -119,6 +123,28 @@ pub extern "C" fn wasm_bench_prepare(rows: usize, cols: usize) -> usize {
     let cos = if n1 > 0.0 && n2 > 0.0 { dot / (n1.sqrt() * n2.sqrt()) } else { 1.0 };
     let packed_bytes = tmac.packed_bytes();
     let fp32_bytes = rows * cols * 4;
+    let gamma = tm.gamma;
+
+    // Pack 16 balanced trits per u32 (2.0 bpw) for zero-dependency WebGPU WGSL compute shader!
+    let trits = tm.to_trits();
+    let words_per_row = cols.div_ceil(16);
+    let mut gpu_packed = vec![0u32; rows * words_per_row];
+    for r in 0..rows {
+        let row = &trits[r * cols..(r + 1) * cols];
+        for w in 0..words_per_row {
+            let mut word = 0u32;
+            for k in 0..16 {
+                let c = w * 16 + k;
+                let code = if c < cols { (row[c] + 1) as u32 } else { 1u32 };
+                word |= (code & 3) << (k * 2);
+            }
+            gpu_packed[r * words_per_row + w] = word;
+        }
+    }
+    let gpu_w_ptr = gpu_packed.as_ptr() as usize;
+    let gpu_w_words = gpu_packed.len();
+    let gpu_x_ptr = x.as_ptr() as usize;
+    let gpu_yref_ptr = y_fp.as_ptr() as usize;
 
     BENCH_STATE.with(|cell| {
         *cell.borrow_mut() = Some(BenchState {
@@ -131,11 +157,13 @@ pub extern "C" fn wasm_bench_prepare(rows: usize, cols: usize) -> usize {
             scale_i8: total_scale_i8,
             x,
             out: vec![0.0f32; rows],
+            gpu_packed,
+            y_ref: y_fp,
         });
     });
 
     set_result(format!(
-        "{{\"rows\":{rows},\"cols\":{cols},\"cosine\":{cos:.6},\"sparsity\":{:.4},\"packed_bytes\":{packed_bytes},\"fp32_bytes\":{fp32_bytes}}}",
+        "{{\"rows\":{rows},\"cols\":{cols},\"cosine\":{cos:.6},\"sparsity\":{:.4},\"packed_bytes\":{packed_bytes},\"fp32_bytes\":{fp32_bytes},\"gamma\":{gamma:.8},\"words_per_row\":{words_per_row},\"gpu_w_ptr\":{gpu_w_ptr},\"gpu_w_words\":{gpu_w_words},\"gpu_x_ptr\":{gpu_x_ptr},\"gpu_yref_ptr\":{gpu_yref_ptr}}}",
         rep.sparsity
     ))
 }

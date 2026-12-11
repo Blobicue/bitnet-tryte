@@ -9,7 +9,7 @@
 
 use crate::gguf::{f16_to_f32, pack_trits_tq1_0, GgmlType, GgufFile, GgufValue, GgufWriter};
 use crate::quantize::{quantize_absmean, synthetic_fp32_weights};
-use crate::tmac::{Q8EmbeddingTable, TmacMatrix, TmacPool};
+use crate::tmac::{LinearLayer, Q8EmbeddingTable, TmacPool};
 use crate::tokenizer::BpeTokenizer;
 use std::io;
 use std::path::Path;
@@ -44,15 +44,15 @@ pub struct GgufModelConfig {
 pub struct GgufLayer {
     pub attn_norm: Vec<f32>,
     pub attn_sub_norm: Option<Vec<f32>>,
-    pub wq: TmacMatrix,
-    pub wk: TmacMatrix,
-    pub wv: TmacMatrix,
-    pub wo: TmacMatrix,
+    pub wq: LinearLayer,
+    pub wk: LinearLayer,
+    pub wv: LinearLayer,
+    pub wo: LinearLayer,
     pub ffn_norm: Vec<f32>,
     pub ffn_sub_norm: Option<Vec<f32>>,
-    pub w_gate: TmacMatrix,
-    pub w_up: TmacMatrix,
-    pub w_down: TmacMatrix,
+    pub w_gate: LinearLayer,
+    pub w_up: LinearLayer,
+    pub w_down: LinearLayer,
 }
 
 pub struct GgufBitnetModel {
@@ -64,7 +64,7 @@ pub struct GgufBitnetModel {
     pub layers: Vec<GgufLayer>,
     pub output_norm: Vec<f32>,
     /// Optional untied `output.weight`; if `None`, ties directly to `token_embd`.
-    pub lm_head: Option<TmacMatrix>,
+    pub lm_head: Option<LinearLayer>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -565,10 +565,10 @@ impl GgufBitnetModel {
         // Parallel layer compilation across available cores (cuts 30-layer 2B load time ~6x!)
         let load_layer = |l: usize| -> io::Result<GgufLayer> {
             let pfx = format!("blk.{l}");
-            // Note: TQ1_0, TQ2_0, and Microsoft bitnet.cpp I2_S all store direct weight scales
-            // (`w_eff = trit * scale`), so `TmacMatrix::from_gguf_tensor` applies them verbatim.
-            let load_mat = |name: &str| -> io::Result<TmacMatrix> {
-                TmacMatrix::from_gguf_tensor(gguf, name)
+            // Note: TQ1_0, TQ2_0, and Microsoft bitnet.cpp I2_S load into 1.58-bit T-MAC;
+            // Q4_0 and Q8_0 (Llama-3 / Qwen / Phi / Mistral) load into native SDOT/AVX2 kernels!
+            let load_mat = |name: &str| -> io::Result<LinearLayer> {
+                LinearLayer::from_gguf_tensor(gguf, name, is_bitnet)
             };
             Ok(GgufLayer {
                 attn_norm: gguf.read_tensor_f32(&format!("{pfx}.attn_norm.weight"))?,
@@ -634,7 +634,7 @@ impl GgufBitnetModel {
 
         let output_norm = gguf.read_tensor_f32("output_norm.weight")?;
         let lm_head = if gguf.tensor_info("output.weight").is_some() {
-            Some(TmacMatrix::from_gguf_tensor(gguf, "output.weight")?)
+            Some(LinearLayer::from_gguf_tensor(gguf, "output.weight", false)?)
         } else {
             None
         };
@@ -672,8 +672,8 @@ impl GgufBitnetModel {
     }
 
     pub fn head_mode_name(&self) -> &'static str {
-        if self.lm_head.is_some() {
-            "T-MAC untied"
+        if let Some(h) = &self.lm_head {
+            h.kind_name()
         } else {
             match self.token_embd {
                 EmbeddingTable::F16(_) => "F16 SIMD",
@@ -818,9 +818,7 @@ impl GgufBitnetModel {
                     &mut xn[b * d..(b + 1) * d],
                 );
             }
-            pool.gemm_batched(&blk.wq, &xn, &mut q, batch);
-            pool.gemm_batched(&blk.wk, &xn, &mut k, batch);
-            pool.gemm_batched(&blk.wv, &xn, &mut v, batch);
+            pool.linear_gemm_batched_triple(&blk.wq, &blk.wk, &blk.wv, &xn, &mut q, &mut k, &mut v, batch);
 
             // Apply RoPE & append all B tokens to KV cache in causal order
             for b in 0..batch {
@@ -868,9 +866,9 @@ impl GgufBitnetModel {
                         &mut attn_n[b * d..(b + 1) * d],
                     );
                 }
-                pool.gemm_batched(&blk.wo, &attn_n, &mut proj, batch);
+                pool.linear_gemm_batched(&blk.wo, &attn_n, &mut proj, batch);
             } else {
-                pool.gemm_batched(&blk.wo, &attn, &mut proj, batch);
+                pool.linear_gemm_batched(&blk.wo, &attn, &mut proj, batch);
             }
             for i in 0..batch * d {
                 x[i] += proj[i];
@@ -884,8 +882,7 @@ impl GgufBitnetModel {
                     &mut xn[b * d..(b + 1) * d],
                 );
             }
-            pool.gemm_batched(&blk.w_gate, &xn, &mut gate, batch);
-            pool.gemm_batched(&blk.w_up, &xn, &mut up, batch);
+            pool.linear_gemm_batched_pair(&blk.w_gate, &blk.w_up, &xn, &mut gate, &mut up, batch);
             for i in 0..batch * d_ff {
                 let act = if self.cfg.use_relu2 {
                     let r = gate[i].max(0.0);
@@ -904,9 +901,9 @@ impl GgufBitnetModel {
                         &mut ff_n[b * d_ff..(b + 1) * d_ff],
                     );
                 }
-                pool.gemm_batched(&blk.w_down, &ff_n, &mut proj, batch);
+                pool.linear_gemm_batched(&blk.w_down, &ff_n, &mut proj, batch);
             } else {
-                pool.gemm_batched(&blk.w_down, &gate, &mut proj, batch);
+                pool.linear_gemm_batched(&blk.w_down, &gate, &mut proj, batch);
             }
             for i in 0..batch * d {
                 x[i] += proj[i];
@@ -921,7 +918,7 @@ impl GgufBitnetModel {
         }
         rms_norm_weighted(&sc.x, &self.output_norm, self.cfg.rms_eps, &mut sc.xn);
         if let Some(head) = &self.lm_head {
-            pool.gemv(head, &sc.xn, &mut sc.logits);
+            pool.linear_gemv(head, &sc.xn, &mut sc.logits);
         } else {
             match &self.token_embd {
                 EmbeddingTable::F16(v_emb) => {
@@ -968,9 +965,7 @@ impl GgufBitnetModel {
 
         for (li, blk) in self.layers.iter().enumerate() {
             rms_norm_weighted(&sc.x, &blk.attn_norm, self.cfg.rms_eps, &mut sc.xn);
-            pool.gemv(&blk.wq, &sc.xn, &mut sc.q);
-            pool.gemv(&blk.wk, &sc.xn, &mut sc.k);
-            pool.gemv(&blk.wv, &sc.xn, &mut sc.v);
+            pool.linear_gemv_triple(&blk.wq, &blk.wk, &blk.wv, &sc.xn, &mut sc.q, &mut sc.k, &mut sc.v);
 
             apply_rope(&mut sc.q, self.cfg.n_heads, head_dim, pos, self.cfg.rope_theta, self.cfg.neox_rope);
             apply_rope(&mut sc.k, self.cfg.n_kv_heads, head_dim, pos, self.cfg.rope_theta, self.cfg.neox_rope);
@@ -996,17 +991,16 @@ impl GgufBitnetModel {
 
             if let Some(sub) = &blk.attn_sub_norm {
                 rms_norm_weighted(&sc.attn, sub, self.cfg.rms_eps, &mut sc.attn_n);
-                pool.gemv(&blk.wo, &sc.attn_n, &mut sc.proj);
+                pool.linear_gemv(&blk.wo, &sc.attn_n, &mut sc.proj);
             } else {
-                pool.gemv(&blk.wo, &sc.attn, &mut sc.proj);
+                pool.linear_gemv(&blk.wo, &sc.attn, &mut sc.proj);
             }
             for i in 0..d {
                 sc.x[i] += sc.proj[i];
             }
 
             rms_norm_weighted(&sc.x, &blk.ffn_norm, self.cfg.rms_eps, &mut sc.xn);
-            pool.gemv(&blk.w_gate, &sc.xn, &mut sc.gate);
-            pool.gemv(&blk.w_up, &sc.xn, &mut sc.up);
+            pool.linear_gemv_pair(&blk.w_gate, &blk.w_up, &sc.xn, &mut sc.gate, &mut sc.up);
             for i in 0..self.cfg.d_ff {
                 let act = if self.cfg.use_relu2 {
                     let r = sc.gate[i].max(0.0);
@@ -1018,9 +1012,9 @@ impl GgufBitnetModel {
             }
             if let Some(sub) = &blk.ffn_sub_norm {
                 rms_norm_weighted(&sc.gate, sub, self.cfg.rms_eps, &mut sc.ff_n);
-                pool.gemv(&blk.w_down, &sc.ff_n, &mut sc.proj);
+                pool.linear_gemv(&blk.w_down, &sc.ff_n, &mut sc.proj);
             } else {
-                pool.gemv(&blk.w_down, &sc.gate, &mut sc.proj);
+                pool.linear_gemv(&blk.w_down, &sc.gate, &mut sc.proj);
             }
             for i in 0..d {
                 sc.x[i] += sc.proj[i];
@@ -1032,7 +1026,7 @@ impl GgufBitnetModel {
         }
         rms_norm_weighted(&sc.x, &self.output_norm, self.cfg.rms_eps, &mut sc.xn);
         if let Some(head) = &self.lm_head {
-            pool.gemv(head, &sc.xn, &mut sc.logits);
+            pool.linear_gemv(head, &sc.xn, &mut sc.logits);
         } else {
             match &self.token_embd {
                 EmbeddingTable::F16(v) => {
@@ -1208,5 +1202,68 @@ mod tests {
         }
         let cos = dot / (n1.sqrt() * n2.sqrt());
         assert!(cos > 0.999, "Q8 KV logit cosine similarity too low: {cos}");
+    }
+
+    #[test]
+    fn gguf_llama_q4_0_and_q8_0_end_to_end() {
+        let tok = BpeTokenizer::demo_bpe();
+        let d_model = 128usize;
+        let n_heads = 4usize;
+        let n_kv_heads = 2usize;
+        let kv_dim = 64usize;
+        let d_ff = 256usize;
+        let vocab_size = tok.vocab.len();
+
+        let mut w = GgufWriter::new();
+        w.add_kv("general.architecture", GgufValue::Str("llama".into()));
+        w.add_kv("general.name", GgufValue::Str("llama-q4-test".into()));
+        w.add_kv("llama.block_count", GgufValue::U32(1));
+        w.add_kv("llama.embedding_length", GgufValue::U32(d_model as u32));
+        w.add_kv("llama.attention.head_count", GgufValue::U32(n_heads as u32));
+        w.add_kv("llama.attention.head_count_kv", GgufValue::U32(n_kv_heads as u32));
+        w.add_kv("llama.feed_forward_length", GgufValue::U32(d_ff as u32));
+        w.add_kv("tokenizer.ggml.model", GgufValue::Str("gpt2".into()));
+        w.add_kv("tokenizer.ggml.bos_token_id", GgufValue::U32(tok.bos_id));
+        w.add_kv("tokenizer.ggml.eos_token_id", GgufValue::U32(tok.eos_id));
+        w.add_kv("tokenizer.ggml.tokens", GgufValue::Array(8, tok.vocab.iter().cloned().map(GgufValue::Str).collect()));
+        w.add_kv("tokenizer.ggml.merges", GgufValue::Array(8, tok.merges_as_strings().into_iter().map(GgufValue::Str).collect()));
+
+        let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let emb = synthetic_fp32_weights(vocab_size, d_model, 0.2, 50);
+        w.add_tensor("token_embd.weight", vec![d_model as u64, vocab_size as u64], GgmlType::F32, f32_bytes(&emb));
+        let ones = vec![1.0f32; d_model];
+        w.add_tensor("blk.0.attn_norm.weight", vec![d_model as u64], GgmlType::F32, f32_bytes(&ones));
+        w.add_tensor("blk.0.ffn_norm.weight", vec![d_model as u64], GgmlType::F32, f32_bytes(&ones));
+        w.add_tensor("output_norm.weight", vec![d_model as u64], GgmlType::F32, f32_bytes(&ones));
+
+        let add_q4 = |w: &mut GgufWriter, name: &str, rows: usize, cols: usize, seed: u64| {
+            let wf = synthetic_fp32_weights(rows, cols, 0.1, seed);
+            w.add_tensor(name, vec![cols as u64, rows as u64], GgmlType::Q4_0, crate::gguf::quantize_row_q4_0(&wf));
+        };
+        let add_q8 = |w: &mut GgufWriter, name: &str, rows: usize, cols: usize, seed: u64| {
+            let wf = synthetic_fp32_weights(rows, cols, 0.1, seed);
+            w.add_tensor(name, vec![cols as u64, rows as u64], GgmlType::Q8_0, crate::gguf::quantize_row_q8_0(&wf));
+        };
+        add_q4(&mut w, "blk.0.attn_q.weight", d_model, d_model, 1);
+        add_q4(&mut w, "blk.0.attn_k.weight", kv_dim, d_model, 2);
+        add_q4(&mut w, "blk.0.attn_v.weight", kv_dim, d_model, 3);
+        add_q8(&mut w, "blk.0.attn_output.weight", d_model, d_model, 4);
+        add_q4(&mut w, "blk.0.ffn_gate.weight", d_ff, d_model, 5);
+        add_q4(&mut w, "blk.0.ffn_up.weight", d_ff, d_model, 6);
+        add_q8(&mut w, "blk.0.ffn_down.weight", d_model, d_ff, 7);
+
+        let gguf = GgufFile::parse(&w.to_bytes()).unwrap();
+        let model = GgufBitnetModel::from_gguf(&gguf).unwrap();
+        assert!(!model.cfg.use_relu2);
+        assert!(!model.cfg.neox_rope);
+        assert_eq!(model.layers[0].wq.kind_name(), "Q4_0 SDOT");
+        assert_eq!(model.layers[0].wo.kind_name(), "Q8_0 SDOT");
+
+        let ids = model.tokenizer.encode("Tryte BitNet 1.58", true);
+        let pool = TmacPool::new(2);
+        let mut sc = ForwardScratch::new(&model.cfg);
+        let mut cache = GgufKvCache::new(1);
+        model.prefill_incremental(&ids, &mut cache, &mut sc, &pool);
+        assert!(sc.logits.iter().all(|v| v.is_finite()));
     }
 }
