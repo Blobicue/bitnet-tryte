@@ -1,8 +1,8 @@
 [package]
 name = "bitnet-tryte"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
-description = "Zero-dependency pure-Rust 1.58-bit BitNet balanced-ternary quantizer, packed 5-trit/byte & 6-trit/tryte codec, zero-skip weight-stationary kernel, and causal Transformer runtime (spin-out from tryte-vm-lean)"
+description = "Zero-dependency pure-Rust 1.58-bit BitNet inference engine: real BitNet-b1.58-2B-4T GGUF (I2_S/TQ1_0/TQ2_0), Llama-3 byte-level BPE, ARM64 NEON/AVX2 T-MAC SIMD, and interactive streaming chat"
 license = "MIT"
 
 [dependencies]

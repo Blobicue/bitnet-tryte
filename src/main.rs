@@ -9,7 +9,10 @@
 //! - `run-demo [--steps N]`            — Run built-in 1.58-bit Causal Transformer parity demo
 
 use bitnet_tryte::gguf::GgufFile;
-use bitnet_tryte::gguf_model::{export_demo_bitnet_gguf, GgufBitnetModel, GgufKvCache};
+use bitnet_tryte::gguf_model::{
+    export_demo_bitnet_gguf, sample_token, ForwardScratch, GgufBitnetModel, GgufKvCache,
+    SamplerConfig,
+};
 use bitnet_tryte::kernel::{
     gemm_ws_batched, gemv_f32_dense, gemv_i8_dense, gemv_packed_byte5, gemv_zero_skip,
 };
@@ -20,20 +23,25 @@ use bitnet_tryte::transformer::{
     verify_trytevm_parity, BitnetTransformer, KernelMode, KvCache, TransformerConfig,
 };
 use std::env;
+use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::time::Instant;
 
 fn print_help() {
-    println!("bitnet-tryte v0.1.0 — Zero-Dependency Pure-Rust 1.58-Bit BitNet Inference Engine");
+    println!(
+        "bitnet-tryte v{} — Zero-Dependency Pure-Rust 1.58-Bit BitNet Inference Engine",
+        env!("CARGO_PKG_VERSION")
+    );
     println!("SIMD Backend: {}", TmacMatrix::simd_backend_name());
-    println!("Spin-out from tryte-vm-lean (https://github.com/Blobicue/tryte-vm-lean)");
+    println!("Repo / DOI  : https://github.com/Blobicue/bitnet-tryte (DOI: 10.5281/zenodo.25087354)");
     println!();
     println!("USAGE:");
-    println!("  bitnet-tryte verify-trytevm");
-    println!("  bitnet-tryte bench [--rows N] [--cols M] [--iters K] [--threads T]");
-    println!("  bitnet-tryte gguf-export <out.gguf>");
+    println!("  bitnet-tryte chat <model.gguf> [--system TEXT] [--temp F] [--top-k K] [--top-p P] [--max-tokens N] [--threads T]");
+    println!("  bitnet-tryte run-gguf <model.gguf> [--prompt TEXT] [--chat] [--steps N] [--temp F] [--top-k K] [--top-p P] [--repeat-penalty R] [--seed S] [--threads T]");
     println!("  bitnet-tryte gguf-inspect <model.gguf>");
-    println!("  bitnet-tryte run-gguf <model.gguf> [--prompt TEXT] [--steps N] [--threads T]");
+    println!("  bitnet-tryte gguf-export <out.gguf>");
+    println!("  bitnet-tryte bench [--rows N] [--cols M] [--iters K] [--threads T]");
+    println!("  bitnet-tryte verify-trytevm");
     println!("  bitnet-tryte quantize <rows> <cols> <out.tryt> [--tryte6|--byte5]");
     println!("  bitnet-tryte inspect <file.tryt>");
     println!("  bitnet-tryte run-demo [--steps N]");
@@ -137,18 +145,28 @@ fn cmd_gguf_inspect(args: &[String]) {
 
 fn cmd_run_gguf(args: &[String]) {
     if args.is_empty() {
-        eprintln!("Usage: bitnet-tryte run-gguf <model.gguf> [--prompt TEXT] [--steps N] [--threads T]");
+        eprintln!("Usage: bitnet-tryte run-gguf <model.gguf> [--prompt TEXT] [--chat] [--system TEXT] [--steps N] [--temp F] [--top-k K] [--top-p P] [--repeat-penalty R] [--seed S] [--threads T]");
         std::process::exit(2);
     }
     let path = Path::new(&args[0]);
-    let mut prompt = "Tryte BitNet 1.58".to_string();
-    let mut steps = 16usize;
+    let mut prompt = "The capital of France is".to_string();
+    let mut system = "You are a helpful, concise AI assistant.".to_string();
+    let mut chat_mode = false;
+    let mut steps = 64usize;
+    let mut sampler = SamplerConfig::default();
     let mut threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--prompt" if i + 1 < args.len() => { prompt = args[i + 1].clone(); i += 2; }
-            "--steps" if i + 1 < args.len() => { steps = args[i + 1].parse().unwrap(); i += 2; }
+            "--system" if i + 1 < args.len() => { system = args[i + 1].clone(); i += 2; }
+            "--chat" => { chat_mode = true; i += 1; }
+            "--steps" | "--max-tokens" if i + 1 < args.len() => { steps = args[i + 1].parse().unwrap(); i += 2; }
+            "--temp" if i + 1 < args.len() => { sampler.temperature = args[i + 1].parse().unwrap(); i += 2; }
+            "--top-k" if i + 1 < args.len() => { sampler.top_k = args[i + 1].parse().unwrap(); i += 2; }
+            "--top-p" if i + 1 < args.len() => { sampler.top_p = args[i + 1].parse().unwrap(); i += 2; }
+            "--repeat-penalty" if i + 1 < args.len() => { sampler.repeat_penalty = args[i + 1].parse().unwrap(); i += 2; }
+            "--seed" if i + 1 < args.len() => { sampler.seed = args[i + 1].parse().unwrap(); i += 2; }
             "--threads" if i + 1 < args.len() => { threads = args[i + 1].parse().unwrap(); i += 2; }
             _ => i += 1,
         }
@@ -157,8 +175,11 @@ fn cmd_run_gguf(args: &[String]) {
     let t_load = Instant::now();
     let model = GgufBitnetModel::load(path).expect("failed to load GGUF model");
     let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
-    println!("=== bitnet-tryte GGUF T-MAC Inference ===");
-    println!("  Backend  : {} ({threads} threads)", TmacMatrix::simd_backend_name());
+    let pool = TmacPool::new(threads);
+    let mut sc = ForwardScratch::new(&model.cfg);
+
+    println!("=== bitnet-tryte v{} GGUF T-MAC Inference ===", env!("CARGO_PKG_VERSION"));
+    println!("  Backend  : {} ({threads} persistent threads)", TmacMatrix::simd_backend_name());
     println!(
         "  Model    : arch={}, layers={}, d={}, heads={}/{}, d_ff={}, vocab={}",
         model.cfg.arch,
@@ -170,58 +191,198 @@ fn cmd_run_gguf(args: &[String]) {
         model.cfg.vocab_size
     );
     println!(
-        "  Loaded   : {:.2} ms | T-MAC packed weights: {:.2} KB",
+        "  Memory   : loaded in {:.1} ms | T-MAC weights: {:.1} MB | F16 embd: {:.1} MB",
         load_ms,
-        model.tmac_weight_bytes() as f64 / 1024.0
+        model.tmac_weight_bytes() as f64 / (1024.0 * 1024.0),
+        model.embedding_bytes() as f64 / (1024.0 * 1024.0),
     );
 
-    let prompt_ids = model.tokenizer.encode(&prompt, true);
-    println!("  Prompt   : {:?} -> {} BPE tokens {:?}", prompt, prompt_ids.len(), prompt_ids);
+    let full_prompt = if chat_mode {
+        model.tokenizer.format_chat_prompt(&system, &[], &prompt)
+    } else {
+        prompt.clone()
+    };
+    let prompt_ids = model.tokenizer.encode(&full_prompt, true);
+    println!("  Prompt   : {:?} ({} BPE tokens)", prompt, prompt_ids.len());
     let mut cache = GgufKvCache::new(model.cfg.n_layers);
+    let mut rng = sampler.seed;
+    let mut recent: Vec<u32> = prompt_ids.clone();
 
     let t_prefill = Instant::now();
     let mut pos = 0usize;
-    let mut next_tok = model.tokenizer.bos_id;
-    for &tid in &prompt_ids {
-        let logits = model.forward_token(tid, pos, &mut cache, threads);
+    for (idx, &tid) in prompt_ids.iter().enumerate() {
+        let is_last = idx + 1 == prompt_ids.len();
+        model.forward_token_pooled(tid, pos, &mut cache, &mut sc, &pool, is_last);
         pos += 1;
-        next_tok = logits
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .map(|(idx, _)| idx as u32)
-            .unwrap();
     }
-    let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
+    let prefill_s = t_prefill.elapsed().as_secs_f64();
+    let mut next_tok = sample_token(&sc.logits, &recent, &sampler, &mut rng);
 
+    print!("\n");
+    let mut stdout = io::stdout();
     let t_gen = Instant::now();
-    let mut out_ids = vec![next_tok];
-    for _ in 1..steps {
-        let logits = model.forward_token(next_tok, pos, &mut cache, threads);
-        pos += 1;
-        next_tok = logits
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .map(|(idx, _)| idx as u32)
-            .unwrap();
-        out_ids.push(next_tok);
-        if next_tok == model.tokenizer.eos_id {
+    let mut out_ids = Vec::with_capacity(steps);
+    for step in 0..steps {
+        if model.tokenizer.is_stop_token(next_tok) {
             break;
         }
+        out_ids.push(next_tok);
+        recent.push(next_tok);
+        let piece = model.tokenizer.decode_token(next_tok);
+        print!("{piece}");
+        let _ = stdout.flush();
+        if step + 1 >= steps {
+            break;
+        }
+        model.forward_token_pooled(next_tok, pos, &mut cache, &mut sc, &pool, true);
+        pos += 1;
+        let window_start = recent.len().saturating_sub(64);
+        next_tok = sample_token(&sc.logits, &recent[window_start..], &sampler, &mut rng);
     }
     let gen_s = t_gen.elapsed().as_secs_f64();
-    let tok_s = (out_ids.len() as f64) / gen_s.max(1e-9);
+    let prefill_tps = (prompt_ids.len() as f64) / prefill_s.max(1e-9);
+    let decode_tps = if out_ids.len() > 1 {
+        ((out_ids.len() - 1) as f64) / gen_s.max(1e-9)
+    } else {
+        (out_ids.len() as f64) / gen_s.max(1e-9)
+    };
+    println!("\n");
     println!(
-        "  Prefill  : {} tokens in {:.2} ms | Decode: {} tokens in {:.2} ms ({:.1} tok/s)",
+        "  Stats    : Prefill {} tok in {:.1} ms ({:.1} tok/s) | Decode {} tok in {:.1} ms ({:.2} tok/s)",
         prompt_ids.len(),
-        prefill_ms,
+        prefill_s * 1000.0,
+        prefill_tps,
         out_ids.len(),
         gen_s * 1000.0,
-        tok_s
+        decode_tps,
     );
-    println!("  Out IDs  : {:?}", out_ids);
-    println!("  Decoded  : {:?}", model.tokenizer.decode(&out_ids));
+}
+
+fn cmd_chat(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: bitnet-tryte chat <model.gguf> [--system TEXT] [--temp F] [--top-k K] [--top-p P] [--repeat-penalty R] [--max-tokens N] [--threads T]");
+        std::process::exit(2);
+    }
+    let path = Path::new(&args[0]);
+    let mut system = "You are a helpful, concise AI assistant.".to_string();
+    let mut max_tokens = 256usize;
+    let mut sampler = SamplerConfig { temperature: 0.6, top_k: 40, top_p: 0.9, repeat_penalty: 1.1, seed: 42 };
+    let mut threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--system" if i + 1 < args.len() => { system = args[i + 1].clone(); i += 2; }
+            "--max-tokens" | "--steps" if i + 1 < args.len() => { max_tokens = args[i + 1].parse().unwrap(); i += 2; }
+            "--temp" if i + 1 < args.len() => { sampler.temperature = args[i + 1].parse().unwrap(); i += 2; }
+            "--top-k" if i + 1 < args.len() => { sampler.top_k = args[i + 1].parse().unwrap(); i += 2; }
+            "--top-p" if i + 1 < args.len() => { sampler.top_p = args[i + 1].parse().unwrap(); i += 2; }
+            "--repeat-penalty" if i + 1 < args.len() => { sampler.repeat_penalty = args[i + 1].parse().unwrap(); i += 2; }
+            "--seed" if i + 1 < args.len() => { sampler.seed = args[i + 1].parse().unwrap(); i += 2; }
+            "--threads" if i + 1 < args.len() => { threads = args[i + 1].parse().unwrap(); i += 2; }
+            _ => i += 1,
+        }
+    }
+
+    let t_load = Instant::now();
+    let model = GgufBitnetModel::load(path).expect("failed to load GGUF model");
+    let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+    let pool = TmacPool::new(threads);
+    let mut sc = ForwardScratch::new(&model.cfg);
+    let mut cache = GgufKvCache::new(model.cfg.n_layers);
+    let mut rng = sampler.seed;
+    let mut history: Vec<(String, String)> = Vec::new();
+    let mut total_gen_tokens = 0usize;
+    let mut total_gen_s = 0.0f64;
+
+    println!("=== bitnet-tryte v{} Interactive Chat ===", env!("CARGO_PKG_VERSION"));
+    println!(
+        "  Model   : {} ({} layers, d={}, vocab={}) loaded in {:.1} ms ({:.1} MB T-MAC + {:.1} MB F16 embd)",
+        model.cfg.arch,
+        model.cfg.n_layers,
+        model.cfg.d_model,
+        model.cfg.vocab_size,
+        load_ms,
+        model.tmac_weight_bytes() as f64 / (1024.0 * 1024.0),
+        model.embedding_bytes() as f64 / (1024.0 * 1024.0),
+    );
+    println!("  Backend : {} ({threads} threads) | temp={:.2}, top_k={}, top_p={:.2}", TmacMatrix::simd_backend_name(), sampler.temperature, sampler.top_k, sampler.top_p);
+    println!("  Commands: /reset (clear KV cache), /stats (session tok/s), /quit (exit)\n");
+
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+    loop {
+        print!("You> ");
+        let _ = stdout.flush();
+        let mut line = String::new();
+        match stdin.lock().read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        let user_msg = line.trim();
+        if user_msg.is_empty() {
+            continue;
+        }
+        if user_msg == "/quit" || user_msg == "/exit" {
+            break;
+        }
+        if user_msg == "/reset" {
+            history.clear();
+            cache.clear();
+            println!("[Cleared conversation history & KV cache]\n");
+            continue;
+        }
+        if user_msg == "/stats" {
+            let avg = if total_gen_s > 0.0 { total_gen_tokens as f64 / total_gen_s } else { 0.0 };
+            println!("[Session: {} turns, {} tokens generated, avg {:.2} tok/s, KV len {}]\n", history.len(), total_gen_tokens, avg, cache.seq_len());
+            continue;
+        }
+
+        // Rebuild KV cleanly from formatted multi-turn prompt so chat headers stay exact
+        cache.clear();
+        let formatted = model.tokenizer.format_chat_prompt(&system, &history, user_msg);
+        let prompt_ids = model.tokenizer.encode(&formatted, true);
+        let mut recent = prompt_ids.clone();
+        let t_pre = Instant::now();
+        let mut pos = 0usize;
+        for (idx, &tid) in prompt_ids.iter().enumerate() {
+            let is_last = idx + 1 == prompt_ids.len();
+            model.forward_token_pooled(tid, pos, &mut cache, &mut sc, &pool, is_last);
+            pos += 1;
+        }
+        let pre_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+        let mut next_tok = sample_token(&sc.logits, &recent, &sampler, &mut rng);
+
+        print!("BitNet> ");
+        let _ = stdout.flush();
+        let t_dec = Instant::now();
+        let mut reply = String::new();
+        let mut gen_count = 0usize;
+        for step in 0..max_tokens {
+            if model.tokenizer.is_stop_token(next_tok) {
+                break;
+            }
+            let piece = model.tokenizer.decode_token(next_tok);
+            print!("{piece}");
+            let _ = stdout.flush();
+            reply.push_str(&piece);
+            recent.push(next_tok);
+            gen_count += 1;
+            if step + 1 >= max_tokens {
+                break;
+            }
+            model.forward_token_pooled(next_tok, pos, &mut cache, &mut sc, &pool, true);
+            pos += 1;
+            let ws = recent.len().saturating_sub(64);
+            next_tok = sample_token(&sc.logits, &recent[ws..], &sampler, &mut rng);
+        }
+        let dec_s = t_dec.elapsed().as_secs_f64();
+        total_gen_tokens += gen_count;
+        total_gen_s += dec_s;
+        let tps = if gen_count > 1 { (gen_count - 1) as f64 / dec_s.max(1e-9) } else { gen_count as f64 / dec_s.max(1e-9) };
+        println!("\n  [prefill {} tok in {:.0} ms | decode {} tok @ {:.2} tok/s]\n", prompt_ids.len(), pre_ms, gen_count, tps);
+        history.push((user_msg.to_string(), reply.trim().to_string()));
+    }
 }
 
 fn cmd_quantize(args: &[String]) {
@@ -528,6 +689,7 @@ fn main() {
         "gguf-export" => cmd_gguf_export(&args[1..]),
         "gguf-inspect" => cmd_gguf_inspect(&args[1..]),
         "run-gguf" => cmd_run_gguf(&args[1..]),
+        "chat" => cmd_chat(&args[1..]),
         "quantize" => cmd_quantize(&args[1..]),
         "inspect" => cmd_inspect(&args[1..]),
         "bench" => cmd_bench(&args[1..]),

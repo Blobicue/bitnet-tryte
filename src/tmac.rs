@@ -7,9 +7,68 @@
 //! - **Exact `QK_K = 256` block-scale support**: handles both uniform BitNet b1.58 `gamma` and
 //!   per-256-weight `GGML_TYPE_TQ1_0` / `TQ2_0` block scales natively.
 
-use crate::gguf::{unpack_tq1_0, unpack_tq2_0, GgmlType, GgufFile, QK_K};
+use crate::gguf::{f16_to_f32, unpack_i2_s, unpack_tq1_0, unpack_tq2_0, GgmlType, GgufFile, QK_K};
 use crate::ternary::TernaryMatrix;
 use std::io;
+use std::sync::OnceLock;
+
+/// Precomputed 65,536-entry `f16 -> f32` table (256 KiB, fits in L2 cache) for branchless
+/// high-throughput `lm_head` F16 matrix-vector multiplication.
+fn f16_lut() -> &'static [f32; 65536] {
+    static LUT: OnceLock<Box<[f32; 65536]>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut v = vec![0.0f32; 65536].into_boxed_slice();
+        for i in 0..65536usize {
+            v[i] = f16_to_f32(i as u16);
+        }
+        v.try_into().unwrap()
+    })
+}
+
+#[inline]
+fn eval_f16_row_range(
+    weights_f16: &[u16],
+    cols: usize,
+    x: &[f32],
+    out: &mut [f32],
+    row_start: usize,
+    row_end: usize,
+) {
+    let lut = f16_lut();
+    let chunks8 = cols / 8;
+    let rem_start = chunks8 * 8;
+    for r in row_start..row_end {
+        let row = &weights_f16[r * cols..(r + 1) * cols];
+        let mut s0 = 0.0f32;
+        let mut s1 = 0.0f32;
+        let mut s2 = 0.0f32;
+        let mut s3 = 0.0f32;
+        let mut s4 = 0.0f32;
+        let mut s5 = 0.0f32;
+        let mut s6 = 0.0f32;
+        let mut s7 = 0.0f32;
+        let mut c = 0usize;
+        while c < rem_start {
+            unsafe {
+                s0 += *lut.get_unchecked(*row.get_unchecked(c) as usize) * *x.get_unchecked(c);
+                s1 += *lut.get_unchecked(*row.get_unchecked(c + 1) as usize) * *x.get_unchecked(c + 1);
+                s2 += *lut.get_unchecked(*row.get_unchecked(c + 2) as usize) * *x.get_unchecked(c + 2);
+                s3 += *lut.get_unchecked(*row.get_unchecked(c + 3) as usize) * *x.get_unchecked(c + 3);
+                s4 += *lut.get_unchecked(*row.get_unchecked(c + 4) as usize) * *x.get_unchecked(c + 4);
+                s5 += *lut.get_unchecked(*row.get_unchecked(c + 5) as usize) * *x.get_unchecked(c + 5);
+                s6 += *lut.get_unchecked(*row.get_unchecked(c + 6) as usize) * *x.get_unchecked(c + 6);
+                s7 += *lut.get_unchecked(*row.get_unchecked(c + 7) as usize) * *x.get_unchecked(c + 7);
+            }
+            c += 8;
+        }
+        let mut sum = (s0 + s1) + (s2 + s3) + (s4 + s5) + (s6 + s7);
+        while c < cols {
+            sum += lut[row[c] as usize] * x[c];
+            c += 1;
+        }
+        out[r - row_start] = sum;
+    }
+}
 
 pub const TILE_ROWS: usize = 32;
 
@@ -48,7 +107,7 @@ impl TmacMatrix {
     pub fn simd_backend_name() -> &'static str {
         #[cfg(target_arch = "aarch64")]
         {
-            return "ARM64 NEON vqtbl1q_s8 (T-MAC TL1)";
+            "ARM64 NEON vqtbl1q_s8 (T-MAC TL1)"
         }
         #[cfg(target_arch = "x86_64")]
         {
@@ -151,6 +210,14 @@ impl TmacMatrix {
                 let raw = gguf.tensor_bytes(info)?;
                 let (trits, scales) = unpack_tq2_0(raw, n);
                 Ok(Self::from_trits_blocked(rows, cols, &trits, scales))
+            }
+            GgmlType::I2_S => {
+                let raw = gguf.tensor_bytes(info)?;
+                let (trits, scale) = unpack_i2_s(raw, n);
+                // Microsoft BitNet-b1.58 I2_S stores `weight_scale` such that dequant = trits / scale
+                // when scale > 0 and offline-quantized, OR trits * scale; we store `scale` verbatim
+                // and let GgufBitnetModel apply the exact architecture convention!
+                Ok(Self::from_trits_uniform(rows, cols, scale, &trits))
             }
             _ => {
                 let w = gguf.read_tensor_f32(name)?;
@@ -295,8 +362,8 @@ fn tile_kernel_neon(
         }
 
         let mut tmp = [0i32; TILE_ROWS];
-        for i in 0..8 {
-            vst1q_s32(tmp.as_mut_ptr().add(i * 4), sum32[i]);
+        for (i, &v) in sum32.iter().enumerate() {
+            vst1q_s32(tmp.as_mut_ptr().add(i * 4), v);
         }
         for r in 0..TILE_ROWS {
             acc[r] += tmp[r];
@@ -487,13 +554,21 @@ pub struct TmacPool {
     workers: Vec<std::thread::JoinHandle<()>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PoolJobKind {
+    Tmac,
+    F16Gemv,
+}
+
 struct PoolJob {
     shutdown: bool,
+    kind: PoolJobKind,
     mat_ptr: usize,
     lut_ptr: usize,
     out_ptr: usize,
     n_tiles: usize,
     rows: usize,
+    cols: usize,
 }
 
 impl TmacPool {
@@ -501,11 +576,13 @@ impl TmacPool {
         let n = n_threads.max(1);
         let job = std::sync::Arc::new(std::sync::Mutex::new(PoolJob {
             shutdown: false,
+            kind: PoolJobKind::Tmac,
             mat_ptr: 0,
             lut_ptr: 0,
             out_ptr: 0,
             n_tiles: 0,
             rows: 0,
+            cols: 0,
         }));
         let start_bar = std::sync::Arc::new(std::sync::Barrier::new(n));
         let end_bar = std::sync::Arc::new(std::sync::Barrier::new(n));
@@ -517,27 +594,47 @@ impl TmacPool {
             let eb = std::sync::Arc::clone(&end_bar);
             workers.push(std::thread::spawn(move || loop {
                 sb.wait();
-                let (shutdown, mat_ptr, lut_ptr, out_ptr, n_tiles, rows) = {
+                let (shutdown, kind, mat_ptr, lut_ptr, out_ptr, n_tiles, rows, cols) = {
                     let g = job_c.lock().unwrap();
-                    (g.shutdown, g.mat_ptr, g.lut_ptr, g.out_ptr, g.n_tiles, g.rows)
+                    (g.shutdown, g.kind, g.mat_ptr, g.lut_ptr, g.out_ptr, g.n_tiles, g.rows, g.cols)
                 };
                 if shutdown {
                     break;
                 }
-                let tpt = n_tiles.div_ceil(n);
-                let ts = tid * tpt;
-                let te = (ts + tpt).min(n_tiles);
-                if ts < te {
-                    let r_start = ts * TILE_ROWS;
-                    let r_end = (te * TILE_ROWS).min(rows);
-                    unsafe {
-                        let mat = &*(mat_ptr as *const TmacMatrix);
-                        let lut = &*(lut_ptr as *const TmacActivationLut);
-                        let out = std::slice::from_raw_parts_mut(
-                            (out_ptr as *mut f32).add(r_start),
-                            r_end - r_start,
-                        );
-                        eval_tile_range(mat, lut, ts, te, out, r_start);
+                match kind {
+                    PoolJobKind::Tmac => {
+                        let tpt = n_tiles.div_ceil(n);
+                        let ts = tid * tpt;
+                        let te = (ts + tpt).min(n_tiles);
+                        if ts < te {
+                            let r_start = ts * TILE_ROWS;
+                            let r_end = (te * TILE_ROWS).min(rows);
+                            unsafe {
+                                let mat = &*(mat_ptr as *const TmacMatrix);
+                                let lut = &*(lut_ptr as *const TmacActivationLut);
+                                let out = std::slice::from_raw_parts_mut(
+                                    (out_ptr as *mut f32).add(r_start),
+                                    r_end - r_start,
+                                );
+                                eval_tile_range(mat, lut, ts, te, out, r_start);
+                            }
+                        }
+                    }
+                    PoolJobKind::F16Gemv => {
+                        let rpt = rows.div_ceil(n);
+                        let rs = tid * rpt;
+                        let re = (rs + rpt).min(rows);
+                        if rs < re {
+                            unsafe {
+                                let w = std::slice::from_raw_parts(mat_ptr as *const u16, rows * cols);
+                                let x = std::slice::from_raw_parts(lut_ptr as *const f32, cols);
+                                let out = std::slice::from_raw_parts_mut(
+                                    (out_ptr as *mut f32).add(rs),
+                                    re - rs,
+                                );
+                                eval_f16_row_range(w, cols, x, out, rs, re);
+                            }
+                        }
                     }
                 }
                 eb.wait();
@@ -546,27 +643,61 @@ impl TmacPool {
         Self { n_threads: n, job, start_bar, end_bar, workers }
     }
 
+    pub fn num_threads(&self) -> usize {
+        self.n_threads
+    }
+
     pub fn gemv(&self, mat: &TmacMatrix, x: &[f32], out: &mut [f32]) {
         assert_eq!(x.len(), mat.cols);
         assert_eq!(out.len(), mat.rows);
-        if self.n_threads == 1 || mat.rows * mat.cols < 2_000_000 {
+        if self.n_threads == 1 || mat.rows * mat.cols < 512_000 {
             gemv_tmac(mat, x, out);
             return;
         }
         let lut = TmacActivationLut::build(x, mat.cols_padded);
         {
             let mut g = self.job.lock().unwrap();
+            g.kind = PoolJobKind::Tmac;
             g.mat_ptr = mat as *const TmacMatrix as usize;
             g.lut_ptr = &lut as *const TmacActivationLut as usize;
             g.out_ptr = out.as_mut_ptr() as usize;
             g.n_tiles = mat.n_tiles;
             g.rows = mat.rows;
+            g.cols = mat.cols;
         }
         self.start_bar.wait();
         let tpt = mat.n_tiles.div_ceil(self.n_threads);
         let te = tpt.min(mat.n_tiles);
         let r_end = (te * TILE_ROWS).min(mat.rows);
         eval_tile_range(mat, &lut, 0, te, &mut out[0..r_end], 0);
+        self.end_bar.wait();
+    }
+
+    /// Persistent multi-core F16 matrix-vector multiplication (`out[r] = dot(W_f16[r], x)`),
+    /// accelerating tied 128k-vocab `lm_head` logits across all CPU cores with zero thread spawns.
+    pub fn gemv_f16(&self, weights_f16: &[u16], rows: usize, cols: usize, x: &[f32], out: &mut [f32]) {
+        assert_eq!(weights_f16.len(), rows * cols);
+        assert_eq!(x.len(), cols);
+        assert_eq!(out.len(), rows);
+        let _ = f16_lut(); // Ensure LUT is initialized before spawning workers
+        if self.n_threads == 1 || rows * cols < 262_144 {
+            eval_f16_row_range(weights_f16, cols, x, out, 0, rows);
+            return;
+        }
+        {
+            let mut g = self.job.lock().unwrap();
+            g.kind = PoolJobKind::F16Gemv;
+            g.mat_ptr = weights_f16.as_ptr() as usize;
+            g.lut_ptr = x.as_ptr() as usize;
+            g.out_ptr = out.as_mut_ptr() as usize;
+            g.n_tiles = 0;
+            g.rows = rows;
+            g.cols = cols;
+        }
+        self.start_bar.wait();
+        let rpt = rows.div_ceil(self.n_threads);
+        let re = rpt.min(rows);
+        eval_f16_row_range(weights_f16, cols, x, &mut out[0..re], 0, re);
         self.end_bar.wait();
     }
 }
@@ -628,5 +759,37 @@ mod tests {
         }
         let cos = dot / (n1.sqrt() * n2.sqrt());
         assert!(cos > 0.9995, "T-MAC cosine similarity too low: {cos}");
+    }
+
+    #[test]
+    fn tmac_simd_6912_cols_no_i16_overflow_and_f16_pool_exact() {
+        // 6912 cols = 1728 quads (> 27x the 64-quad i16 flush window) with saturated activations!
+        let rows = 64usize;
+        let cols = 6912usize;
+        let trits: Vec<i8> = (0..rows * cols).map(|i| if i % 3 == 0 { 1 } else if i % 3 == 1 { -1 } else { 0 }).collect();
+        let tmac = TmacMatrix::from_trits_uniform(rows, cols, 1.5, &trits);
+        let x: Vec<f32> = (0..cols).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect();
+
+        let lut = TmacActivationLut::build(&x, tmac.cols_padded);
+        let td = &tmac.data[0..tmac.quads * TILE_ROWS];
+        let mut acc_simd = [0i32; TILE_ROWS];
+        let mut acc_scalar = [0i32; TILE_ROWS];
+        run_tile(td, &lut.tables, 0, tmac.quads, &mut acc_simd);
+        tile_kernel_scalar(td, &lut.tables, 0, tmac.quads, &mut acc_scalar);
+        assert_eq!(acc_simd, acc_scalar, "6912-col SIMD T-MAC must match scalar bit-for-bit without i16 wrap!");
+
+        // Verify persistent TmacPool::gemv_f16 matches single-threaded f16 dot product
+        let pool = TmacPool::new(4);
+        let f16_rows = 256usize;
+        let f16_cols = 128usize;
+        let w_f16: Vec<u16> = (0..f16_rows * f16_cols)
+            .map(|i| crate::gguf::f32_to_f16(((i % 17) as f32 - 8.0) * 0.125))
+            .collect();
+        let xf: Vec<f32> = (0..f16_cols).map(|i| (i as f32 - 64.0) * 0.05).collect();
+        let mut y_pool = vec![0.0f32; f16_rows];
+        let mut y_ref = vec![0.0f32; f16_rows];
+        pool.gemv_f16(&w_f16, f16_rows, f16_cols, &xf, &mut y_pool);
+        eval_f16_row_range(&w_f16, f16_cols, &xf, &mut y_ref, 0, f16_rows);
+        assert_eq!(y_pool, y_ref);
     }
 }

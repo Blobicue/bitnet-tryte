@@ -2,10 +2,11 @@
 //! - `F32` (0), `F16` (1), `Q8_0` (8), `BF16` (30)
 //! - **`TQ1_0` (34)**: exact `block_tq1_0` (`48 qs + 4 qh + f16 d = 54 B / 256 weights = 1.6875 bpw`)
 //! - **`TQ2_0` (35)**: exact `block_tq2_0` (`64 qs + f16 d = 66 B / 256 weights = 2.0625 bpw`)
+//! - **`I2_S` (36)**: exact Microsoft `bitnet.cpp` 128-element interleaved 2-bit ternary + 32B `f32` scale trailer (`n/4 + 32` B)
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 pub const GGUF_MAGIC: &[u8; 4] = b"GGUF";
@@ -14,6 +15,7 @@ pub const QK_K: usize = 256;
 
 /// GGML tensor quantization type IDs matching `ggml.h`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(non_camel_case_types)]
 #[repr(u32)]
 pub enum GgmlType {
     F32 = 0,
@@ -22,6 +24,7 @@ pub enum GgmlType {
     BF16 = 30,
     TQ1_0 = 34,
     TQ2_0 = 35,
+    I2_S = 36,
     Unknown(u32),
 }
 
@@ -34,6 +37,7 @@ impl GgmlType {
             30 => Self::BF16,
             34 => Self::TQ1_0,
             35 => Self::TQ2_0,
+            36 => Self::I2_S,
             other => Self::Unknown(other),
         }
     }
@@ -46,6 +50,7 @@ impl GgmlType {
             Self::BF16 => 30,
             Self::TQ1_0 => 34,
             Self::TQ2_0 => 35,
+            Self::I2_S => 36,
             Self::Unknown(v) => v,
         }
     }
@@ -58,11 +63,12 @@ impl GgmlType {
             Self::BF16 => "BF16",
             Self::TQ1_0 => "TQ1_0",
             Self::TQ2_0 => "TQ2_0",
+            Self::I2_S => "I2_S",
             Self::Unknown(_) => "UNKNOWN",
         }
     }
 
-    /// Block element count and byte size per block.
+    /// Block element count and byte size per block (for uniform block-structured types).
     pub fn block_layout(self) -> Option<(usize, usize)> {
         match self {
             Self::F32 => Some((1, 4)),
@@ -71,11 +77,18 @@ impl GgmlType {
             Self::Q8_0 => Some((32, 34)),
             Self::TQ1_0 => Some((256, 54)),
             Self::TQ2_0 => Some((256, 66)),
+            Self::I2_S => None, // Special tensor-level 32-byte scale trailer
             Self::Unknown(_) => None,
         }
     }
 
     pub fn byte_size(self, n_elements: usize) -> Option<usize> {
+        if self == Self::I2_S {
+            if n_elements % 4 != 0 {
+                return None;
+            }
+            return Some(n_elements / 4 + 32);
+        }
         let (blck, sz) = self.block_layout()?;
         if n_elements % blck != 0 {
             return None;
@@ -357,6 +370,72 @@ pub fn dequantize_tq2_0(bytes: &[u8], n_elements: usize) -> Vec<f32> {
     out
 }
 
+/// Pack explicit trits `{-1, 0, +1}` + tensor-level `scale` into Microsoft `bitnet.cpp`-exact
+/// `GGML_TYPE_I2_S` bytes (`n/4 + 32` bytes: 128-weight interleaved 32-byte blocks + 32B tail).
+pub fn pack_trits_i2_s(trits: &[i8], scale: f32) -> Vec<u8> {
+    assert_eq!(trits.len() % 4, 0, "I2_S requires length multiple of 4");
+    let n = trits.len();
+    let packed_size = n / 4;
+    let mut out = vec![0u8; packed_size + 32];
+    let n_blocks = n.div_ceil(128);
+    for blk in 0..n_blocks {
+        let base_w = blk * 128;
+        let base_b = blk * 32;
+        for pos in 0..32 {
+            let mut byte = 0u8;
+            for grp in 0..4 {
+                let idx = base_w + grp * 32 + pos;
+                let q = if idx < n { (trits[idx].clamp(-1, 1) + 1) as u8 } else { 1u8 };
+                byte |= (q & 3) << (6 - 2 * grp);
+            }
+            if base_b + pos < packed_size {
+                out[base_b + pos] = byte;
+            }
+        }
+    }
+    out[packed_size..packed_size + 4].copy_from_slice(&scale.to_le_bytes());
+    out
+}
+
+/// Decode Microsoft `bitnet.cpp`-exact `GGML_TYPE_I2_S` bytes (`n/4 + 32` bytes) into
+/// `(trits in {-1, 0, +1}, tensor_scale_f32)`.
+pub fn unpack_i2_s(bytes: &[u8], n_elements: usize) -> (Vec<i8>, f32) {
+    assert_eq!(n_elements % 4, 0, "I2_S requires length multiple of 4");
+    let packed_size = n_elements / 4;
+    assert!(
+        bytes.len() >= packed_size + 4,
+        "I2_S buffer too small: {} < {}",
+        bytes.len(),
+        packed_size + 4
+    );
+    let scale = f32::from_le_bytes(bytes[packed_size..packed_size + 4].try_into().unwrap());
+    let mut trits = vec![0i8; n_elements];
+    let n_blocks = n_elements.div_ceil(128);
+    for blk in 0..n_blocks {
+        let base_w = blk * 128;
+        let base_b = blk * 32;
+        for pos in 0..32 {
+            if base_b + pos >= packed_size {
+                break;
+            }
+            let byte = bytes[base_b + pos];
+            for grp in 0..4 {
+                let idx = base_w + grp * 32 + pos;
+                if idx < n_elements {
+                    let q = ((byte >> (6 - 2 * grp)) & 3) as i8;
+                    trits[idx] = q - 1;
+                }
+            }
+        }
+    }
+    (trits, scale)
+}
+
+pub fn dequantize_i2_s(bytes: &[u8], n_elements: usize) -> Vec<f32> {
+    let (trits, scale) = unpack_i2_s(bytes, n_elements);
+    trits.into_iter().map(|t| (t as f32) * scale).collect()
+}
+
 pub fn dequantize_q8_0(bytes: &[u8], n_elements: usize) -> Vec<f32> {
     assert_eq!(n_elements % 32, 0);
     let nb = n_elements / 32;
@@ -543,16 +622,48 @@ impl<'a> Cursor<'a> {
 }
 
 impl GgufFile {
-    /// Load and parse a `.gguf` file (v2 or v3) from disk.
+    /// Load and parse a `.gguf` file (v2 or v3) from disk without doubling RAM for the tensor payload.
     pub fn load(path: &Path) -> io::Result<Self> {
         let mut f = File::open(path)?;
-        let mut buf = Vec::new();
-        f.read_to_end(&mut buf)?;
-        Self::parse(&buf)
+        let file_len = f.metadata()?.len() as usize;
+        // Read header chunk first (expands automatically if metadata > 24 MiB)
+        let mut head_cap = file_len.min(24 * 1024 * 1024);
+        loop {
+            f.seek(SeekFrom::Start(0))?;
+            let mut head = vec![0u8; head_cap];
+            f.read_exact(&mut head)?;
+            match Self::parse_header(&head) {
+                Ok((version, alignment, metadata, tensors, data_offset)) => {
+                    if data_offset > file_len {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "truncated GGUF tensor section",
+                        ));
+                    }
+                    let payload_len = file_len - data_offset;
+                    let mut raw_data = vec![0u8; payload_len];
+                    f.seek(SeekFrom::Start(data_offset as u64))?;
+                    f.read_exact(&mut raw_data)?;
+                    return Ok(Self {
+                        version,
+                        alignment,
+                        metadata,
+                        tensors,
+                        data_offset,
+                        raw_data,
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && head_cap < file_len => {
+                    head_cap = (head_cap * 2).min(file_len);
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
-    /// Parse a GGUF v2/v3 byte buffer.
-    pub fn parse(buf: &[u8]) -> io::Result<Self> {
+    fn parse_header(
+        buf: &[u8],
+    ) -> io::Result<(u32, usize, BTreeMap<String, GgufValue>, Vec<GgufTensorInfo>, usize)> {
         let mut c = Cursor { buf, pos: 0 };
         if c.read_bytes(4)? != GGUF_MAGIC {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid GGUF magic"));
@@ -597,6 +708,12 @@ impl GgufFile {
 
         let rem = c.pos % alignment;
         let data_offset = if rem == 0 { c.pos } else { c.pos + (alignment - rem) };
+        Ok((version, alignment, metadata, tensors, data_offset))
+    }
+
+    /// Parse a GGUF v2/v3 byte buffer.
+    pub fn parse(buf: &[u8]) -> io::Result<Self> {
+        let (version, alignment, metadata, tensors, data_offset) = Self::parse_header(buf)?;
         if data_offset > buf.len() {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated GGUF tensor section"));
         }
@@ -649,10 +766,30 @@ impl GgufFile {
             GgmlType::Q8_0 => Ok(dequantize_q8_0(raw, n)),
             GgmlType::TQ1_0 => Ok(dequantize_tq1_0(raw, n)),
             GgmlType::TQ2_0 => Ok(dequantize_tq2_0(raw, n)),
+            GgmlType::I2_S => Ok(dequantize_i2_s(raw, n)),
             GgmlType::Unknown(id) => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 format!("unsupported GGUF tensor dtype {id} for {name}"),
             )),
+        }
+    }
+
+    /// Read any supported tensor directly as compact IEEE-754 `f16` bits (`Vec<u16>`),
+    /// keeping `F16` embeddings at 2 bytes/elem (656 MB for 128k × 2560 instead of 1.31 GB FP32).
+    pub fn read_tensor_f16_bits(&self, name: &str) -> io::Result<Vec<u16>> {
+        let info = self.tensor_info(name).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("missing GGUF tensor: {name}"))
+        })?;
+        let raw = self.tensor_bytes(info)?;
+        match info.dtype {
+            GgmlType::F16 => Ok(raw
+                .chunks_exact(2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .collect()),
+            _ => {
+                let f = self.read_tensor_f32(name)?;
+                Ok(f.into_iter().map(f32_to_f16).collect())
+            }
         }
     }
 }
@@ -791,6 +928,12 @@ mod tests {
         let (u2, s2) = unpack_tq2_0(&p2, 512);
         assert_eq!(u2, trits);
         assert!((s2[0] - 0.5).abs() < 1e-3);
+
+        let pi2 = pack_trits_i2_s(&trits, 1.21885);
+        assert_eq!(pi2.len(), 512 / 4 + 32);
+        let (ui2, si2) = unpack_i2_s(&pi2, 512);
+        assert_eq!(ui2, trits);
+        assert!((si2 - 1.21885).abs() < 1e-5);
     }
 
     #[test]
