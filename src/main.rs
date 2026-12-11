@@ -28,6 +28,13 @@ use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::time::Instant;
 
+fn default_threads() -> usize {
+    let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    // Cap default pool to 8 threads on 10+ core CPUs so OS tasks never preempt
+    // spin-wait barriers while still saturating system memory bandwidth.
+    if n >= 10 { 8 } else if n >= 6 { n - 1 } else { n }
+}
+
 fn print_help() {
     println!(
         "bitnet-tryte v{} — Zero-Dependency Pure-Rust 1.58-Bit BitNet Inference Engine",
@@ -158,7 +165,7 @@ fn cmd_run_gguf(args: &[String]) {
     let mut kv_mode = KvQuantMode::F32;
     let mut steps = 64usize;
     let mut sampler = SamplerConfig::default();
-    let mut threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let mut threads = default_threads();
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -203,7 +210,7 @@ fn cmd_run_gguf(args: &[String]) {
         model.cfg.vocab_size
     );
     println!(
-        "  Memory   : loaded in {:.1} ms | T-MAC weights: {:.1} MB | {} embd: {:.1} MB",
+        "  Memory   : loaded in {:.1} ms | Layer weights: {:.1} MB | {} embd: {:.1} MB",
         load_ms,
         model.tmac_weight_bytes() as f64 / (1024.0 * 1024.0),
         model.head_mode_name(),
@@ -276,7 +283,7 @@ fn cmd_chat(args: &[String]) {
     let mut system = "You are a helpful, concise AI assistant.".to_string();
     let mut max_tokens = 256usize;
     let mut sampler = SamplerConfig { temperature: 0.6, top_k: 40, top_p: 0.9, repeat_penalty: 1.1, seed: 42 };
-    let mut threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let mut threads = default_threads();
     let mut q8_head = false;
     let mut kv_mode = KvQuantMode::F32;
     let mut i = 1;
@@ -405,7 +412,7 @@ fn cmd_serve(args: &[String]) {
     let mut port: u16 = 8080;
     let mut q8_head = false;
     let mut kv_mode = KvQuantMode::F32;
-    let mut threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let mut threads = default_threads();
     let mut default_system = "You are a helpful, concise AI assistant.".to_string();
     let mut i = 1;
     while i < args.len() {
@@ -555,7 +562,7 @@ fn cmd_bench(args: &[String]) {
     let mut rows = 512usize;
     let mut cols = 512usize;
     let mut iters = 200usize;
-    let mut threads = std::thread::available_parallelism().map(|n| n.get().min(8)).unwrap_or(4);
+    let mut threads = default_threads();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {

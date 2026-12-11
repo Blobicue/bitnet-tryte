@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "If you use bitnet-tryte in research or software, please cite it as below."
 type: software
 title: "bitnet-tryte: Zero-Dependency Pure-Rust 1.58-Bit BitNet & Universal GGUF Inference Engine"
-version: 0.5.0
+version: 0.6.0
 doi: "10.5281/zenodo.25087354"
 date-released: 2026-12-11
 license: MIT
@@ -10,10 +10,12 @@ repository-code: "https://github.com/Blobicue/bitnet-tryte"
 url: "https://blobicue.github.io/bitnet-tryte/"
 abstract: >-
   Zero-dependency pure-Rust 1.58-bit balanced-ternary BitNet and universal GGUF
-  (I2_S, TQ1_0, TQ2_0, Q4_0, Q8_0) LLM engine running Microsoft BitNet-b1.58-2B-4T
-  at 114.1 tok/s batched prefill and 35.86 tok/s decode in 829.6 MB RAM via fused
-  QKV/FFN T-MAC SIMD (ARM64 NEON, x86_64 AVX2, WASM simd128), browser WebGPU WGSL
-  ternary compute shaders, Q8 KV cache, OpenAI HTTP/SSE server, and Tryte-VM parity.
+  (I2_S, TQ1_0, TQ2_0, Q4_K, Q6_K, Q4_0, Q8_0) LLM engine running Microsoft
+  BitNet-b1.58-2B-4T at 146-166 tok/s batched prefill and 62.6-67.6 tok/s decode
+  in 829.6 MB RAM (plus real Llama-3.2-1B-Instruct Q4_K_M at 101 tok/s prefill /
+  41.7-63.5 tok/s decode) via lock-free Spin-Then-Park T-MAC SIMD, precomputed
+  RoPE tables, NEON RMSNorm/GQA, browser WebGPU WGSL + WASM simd128, Q8 KV cache,
+  OpenAI HTTP/SSE server, and Tryte-VM parity.
 authors:
   - family-names: "Cruise"
     given-names: "Owen"

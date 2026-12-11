@@ -46,6 +46,7 @@ pub struct BpeTokenizer {
     pub bos_id: u32,
     pub eos_id: u32,
     pub eot_id: Option<u32>,
+    pub add_bos_default: bool,
     pub is_gpt2_style: bool,
     /// Recognized special/control tokens (e.g. `<|begin_of_text|>`, `<|start_header_id|>`, `<|eot_id|>`).
     pub special_tokens: Vec<(String, u32)>,
@@ -96,7 +97,21 @@ impl BpeTokenizer {
         let eot_id = token_to_id
             .get("<|eot_id|>")
             .copied()
-            .or_else(|| token_to_id.get("<|im_end|>").copied());
+            .or_else(|| {
+                let im_end = token_to_id.get("<|im_end|>").copied();
+                if im_end.is_some() && im_end != Some(eos_id) {
+                    im_end
+                } else {
+                    token_to_id.get("<|endoftext|>").copied().filter(|&id| id != eos_id).or(im_end)
+                }
+            });
+        let has_chatml_only = token_to_id.contains_key("<|im_start|>")
+            && token_to_id.contains_key("<|im_end|>")
+            && !token_to_id.contains_key("<|start_header_id|>");
+        let add_bos_default = match gguf.metadata.get("tokenizer.ggml.add_bos_token") {
+            Some(crate::gguf::GgufValue::Bool(b)) => *b,
+            _ => !has_chatml_only,
+        };
         let model_kind = gguf
             .metadata
             .get("tokenizer.ggml.model")
@@ -122,6 +137,7 @@ impl BpeTokenizer {
             bos_id,
             eos_id,
             eot_id,
+            add_bos_default,
             is_gpt2_style,
             special_tokens,
             byte_to_unicode,
@@ -170,6 +186,7 @@ impl BpeTokenizer {
             bos_id: 0,
             eos_id: 1,
             eot_id: None,
+            add_bos_default: true,
             is_gpt2_style: true,
             special_tokens: Vec::new(),
             byte_to_unicode,
@@ -204,6 +221,8 @@ impl BpeTokenizer {
         let has_llama3_headers = self.token_to_id.contains_key("<|start_header_id|>")
             && self.token_to_id.contains_key("<|end_header_id|>")
             && self.token_to_id.contains_key("<|eot_id|>");
+        let has_chatml_headers = self.token_to_id.contains_key("<|im_start|>")
+            && self.token_to_id.contains_key("<|im_end|>");
 
         let mut s = String::new();
         if has_llama3_headers {
@@ -222,6 +241,22 @@ impl BpeTokenizer {
             s.push_str("<|start_header_id|>user<|end_header_id|>\n\n");
             s.push_str(user_msg);
             s.push_str("<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n");
+        } else if has_chatml_headers {
+            if !system.is_empty() {
+                s.push_str("<|im_start|>system\n");
+                s.push_str(system);
+                s.push_str("<|im_end|>\n");
+            }
+            for (u, a) in history {
+                s.push_str("<|im_start|>user\n");
+                s.push_str(u);
+                s.push_str("<|im_end|>\n<|im_start|>assistant\n");
+                s.push_str(a);
+                s.push_str("<|im_end|>\n");
+            }
+            s.push_str("<|im_start|>user\n");
+            s.push_str(user_msg);
+            s.push_str("<|im_end|>\n<|im_start|>assistant\n");
         } else {
             if !system.is_empty() {
                 s.push_str(system);
@@ -404,7 +439,7 @@ impl BpeTokenizer {
     /// Encode UTF-8 text into token IDs, handling `<|...|>` special tokens and exact byte-level BPE.
     pub fn encode(&self, text: &str, add_bos: bool) -> Vec<u32> {
         let mut out = Vec::new();
-        if add_bos {
+        if add_bos && self.add_bos_default {
             out.push(self.bos_id);
         }
         if text.is_empty() {

@@ -47,12 +47,105 @@ pub struct GgufLayer {
     pub wq: LinearLayer,
     pub wk: LinearLayer,
     pub wv: LinearLayer,
+    pub q_bias: Option<Vec<f32>>,
+    pub k_bias: Option<Vec<f32>>,
+    pub v_bias: Option<Vec<f32>>,
     pub wo: LinearLayer,
     pub ffn_norm: Vec<f32>,
     pub ffn_sub_norm: Option<Vec<f32>>,
     pub w_gate: LinearLayer,
     pub w_up: LinearLayer,
     pub w_down: LinearLayer,
+}
+
+/// Precomputed RoPE `(cos, sin)` lookup table (eliminates ~48,000 `powf`/`sin_cos` calls per token
+/// and natively applies Llama-3.2 `rope_freqs.weight` frequency scaling when present).
+pub struct RopeCache {
+    head_dim: usize,
+    half: usize,
+    max_pos: usize,
+    inv_freqs: Vec<f32>,
+    cos: Vec<f32>,
+    sin: Vec<f32>,
+}
+
+impl RopeCache {
+    pub fn new(head_dim: usize, theta: f32, rope_freqs: Option<&[f32]>, max_pos: usize) -> Self {
+        let half = head_dim / 2;
+        let mut inv_freqs = Vec::with_capacity(half);
+        for i in 0..half {
+            let base = 1.0f32 / theta.powf((2 * i) as f32 / (head_dim as f32));
+            let scale = rope_freqs.and_then(|f| f.get(i).copied()).unwrap_or(1.0);
+            inv_freqs.push(base / scale);
+        }
+        let mut cos = vec![0.0f32; max_pos * half];
+        let mut sin = vec![0.0f32; max_pos * half];
+        for p in 0..max_pos {
+            let pf = p as f32;
+            let row = p * half;
+            for i in 0..half {
+                let (s, c) = (pf * inv_freqs[i]).sin_cos();
+                sin[row + i] = s;
+                cos[row + i] = c;
+            }
+        }
+        Self { head_dim, half, max_pos, inv_freqs, cos, sin }
+    }
+
+    #[inline]
+    pub fn apply(&self, vec: &mut [f32], n_heads: usize, pos: usize, neox: bool) {
+        let half = self.half;
+        let hd = self.head_dim;
+        if pos < self.max_pos {
+            let row = pos * half;
+            let cos_r = &self.cos[row..row + half];
+            let sin_r = &self.sin[row..row + half];
+            if neox {
+                for h in 0..n_heads {
+                    let base = h * hd;
+                    for i in 0..half {
+                        let v0 = vec[base + i];
+                        let v1 = vec[base + half + i];
+                        let c = cos_r[i];
+                        let s = sin_r[i];
+                        vec[base + i] = v0 * c - v1 * s;
+                        vec[base + half + i] = v0 * s + v1 * c;
+                    }
+                }
+            } else {
+                for h in 0..n_heads {
+                    let base = h * hd;
+                    for i in 0..half {
+                        let v0 = vec[base + 2 * i];
+                        let v1 = vec[base + 2 * i + 1];
+                        let c = cos_r[i];
+                        let s = sin_r[i];
+                        vec[base + 2 * i] = v0 * c - v1 * s;
+                        vec[base + 2 * i + 1] = v0 * s + v1 * c;
+                    }
+                }
+            }
+        } else {
+            let p = pos as f32;
+            for h in 0..n_heads {
+                let base = h * hd;
+                for i in 0..half {
+                    let (s, c) = (p * self.inv_freqs[i]).sin_cos();
+                    if neox {
+                        let v0 = vec[base + i];
+                        let v1 = vec[base + half + i];
+                        vec[base + i] = v0 * c - v1 * s;
+                        vec[base + half + i] = v0 * s + v1 * c;
+                    } else {
+                        let v0 = vec[base + 2 * i];
+                        let v1 = vec[base + 2 * i + 1];
+                        vec[base + 2 * i] = v0 * c - v1 * s;
+                        vec[base + 2 * i + 1] = v0 * s + v1 * c;
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub struct GgufBitnetModel {
@@ -65,6 +158,8 @@ pub struct GgufBitnetModel {
     pub output_norm: Vec<f32>,
     /// Optional untied `output.weight`; if `None`, ties directly to `token_embd`.
     pub lm_head: Option<LinearLayer>,
+    /// Precomputed RoPE `(cos, sin)` lookup table (`0..4096`).
+    pub rope: RopeCache,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -256,11 +351,7 @@ impl GgufKvCache {
             KvLayerStorage::F32 { k, v } => {
                 for t in 0..seq_len {
                     let kt = &k[t][kv_off..kv_off + head_dim];
-                    let mut dot = 0.0f32;
-                    for i in 0..head_dim {
-                        dot += q_head[i] * kt[i];
-                    }
-                    let s = dot * inv_sqrt_hd;
+                    let s = dot_f32_fast(q_head, kt) * inv_sqrt_hd;
                     scores[t] = s;
                     if s > max_s {
                         max_s = s;
@@ -275,23 +366,46 @@ impl GgufKvCache {
                 for t in 0..seq_len {
                     let vt = &v[t][kv_off..kv_off + head_dim];
                     let w = scores[t] * inv_sum;
-                    for i in 0..head_dim {
-                        attn_head[i] += w * vt[i];
-                    }
+                    axpy_f32_fast(attn_head, vt, w);
                 }
             }
             KvLayerStorage::Q8 { k_q, k_s, v_q, v_s } => {
-                for t in 0..seq_len {
-                    let kt = &k_q[t][kv_off..kv_off + head_dim];
-                    let ks = k_s[t][kv_h];
-                    let mut dot = 0.0f32;
-                    for i in 0..head_dim {
-                        dot += q_head[i] * (kt[i] as f32);
+                // Quantize query head once into `i8` so Q·K uses ARM64 NEON `vdotq_s32` (SDOT)!
+                if head_dim <= 256 && head_dim % 16 == 0 {
+                    let mut amax = 0.0f32;
+                    for &qv in q_head {
+                        amax = amax.max(qv.abs());
                     }
-                    let s = dot * ks * inv_sqrt_hd;
-                    scores[t] = s;
-                    if s > max_s {
-                        max_s = s;
+                    let q_scale = amax / 127.0;
+                    let inv_q = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+                    let mut q_q8 = [0i8; 256];
+                    for i in 0..head_dim {
+                        q_q8[i] = (q_head[i] * inv_q).round().clamp(-127.0, 127.0) as i8;
+                    }
+                    let q_slice = &q_q8[..head_dim];
+                    let q_factor = q_scale * inv_sqrt_hd;
+                    for t in 0..seq_len {
+                        let kt = &k_q[t][kv_off..kv_off + head_dim];
+                        let idot = dot_i8_fast(q_slice, kt);
+                        let s = (idot as f32) * k_s[t][kv_h] * q_factor;
+                        scores[t] = s;
+                        if s > max_s {
+                            max_s = s;
+                        }
+                    }
+                } else {
+                    for t in 0..seq_len {
+                        let kt = &k_q[t][kv_off..kv_off + head_dim];
+                        let ks = k_s[t][kv_h];
+                        let mut dot = 0.0f32;
+                        for i in 0..head_dim {
+                            dot += q_head[i] * (kt[i] as f32);
+                        }
+                        let s = dot * ks * inv_sqrt_hd;
+                        scores[t] = s;
+                        if s > max_s {
+                            max_s = s;
+                        }
                     }
                 }
                 let mut sum_e = 0.0f32;
@@ -303,9 +417,7 @@ impl GgufKvCache {
                 for t in 0..seq_len {
                     let vt = &v_q[t][kv_off..kv_off + head_dim];
                     let w = scores[t] * inv_sum * v_s[t][kv_h];
-                    for i in 0..head_dim {
-                        attn_head[i] += w * (vt[i] as f32);
-                    }
+                    axpy_i8_f32_fast(attn_head, vt, w);
                 }
             }
         }
@@ -459,42 +571,186 @@ pub fn sample_token(
 }
 
 #[inline]
-fn rms_norm_weighted(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
-    let ss: f32 = x.iter().map(|&v| v * v).sum::<f32>() / (x.len() as f32);
-    let inv = 1.0f32 / (ss + eps).sqrt();
-    for i in 0..x.len() {
-        out[i] = x[i] * inv * w[i];
+fn dot_f32_fast(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len();
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let mut acc0 = vdupq_n_f32(0.0);
+        let mut acc1 = vdupq_n_f32(0.0);
+        let ap = a.as_ptr();
+        let bp = b.as_ptr();
+        let mut i = 0usize;
+        while i + 8 <= n {
+            acc0 = vfmaq_f32(acc0, vld1q_f32(ap.add(i)), vld1q_f32(bp.add(i)));
+            acc1 = vfmaq_f32(acc1, vld1q_f32(ap.add(i + 4)), vld1q_f32(bp.add(i + 4)));
+            i += 8;
+        }
+        while i + 4 <= n {
+            acc0 = vfmaq_f32(acc0, vld1q_f32(ap.add(i)), vld1q_f32(bp.add(i)));
+            i += 4;
+        }
+        let mut sum = vaddvq_f32(vaddq_f32(acc0, acc1));
+        while i < n {
+            sum += *ap.add(i) * *bp.add(i);
+            i += 1;
+        }
+        return sum;
+    }
+    #[allow(unreachable_code)]
+    {
+        let mut dot = 0.0f32;
+        for i in 0..n {
+            dot += a[i] * b[i];
+        }
+        dot
     }
 }
 
 #[inline]
-fn apply_rope(
-    vec: &mut [f32],
-    n_heads: usize,
-    head_dim: usize,
-    pos: usize,
-    theta: f32,
-    neox: bool,
-) {
-    let half = head_dim / 2;
-    let p = pos as f32;
-    for h in 0..n_heads {
-        let base = h * head_dim;
-        for i in 0..half {
-            let freq = 1.0f32 / theta.powf((2 * i) as f32 / (head_dim as f32));
-            let angle = p * freq;
-            let (s, c) = angle.sin_cos();
-            if neox {
-                let v0 = vec[base + i];
-                let v1 = vec[base + half + i];
-                vec[base + i] = v0 * c - v1 * s;
-                vec[base + half + i] = v0 * s + v1 * c;
-            } else {
-                let v0 = vec[base + 2 * i];
-                let v1 = vec[base + 2 * i + 1];
-                vec[base + 2 * i] = v0 * c - v1 * s;
-                vec[base + 2 * i + 1] = v0 * s + v1 * c;
-            }
+fn axpy_f32_fast(dst: &mut [f32], src: &[f32], w: f32) {
+    let n = dst.len();
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let vw = vdupq_n_f32(w);
+        let dp = dst.as_mut_ptr();
+        let sp = src.as_ptr();
+        let mut i = 0usize;
+        while i + 8 <= n {
+            let d0 = vfmaq_f32(vld1q_f32(dp.add(i)), vw, vld1q_f32(sp.add(i)));
+            let d1 = vfmaq_f32(vld1q_f32(dp.add(i + 4)), vw, vld1q_f32(sp.add(i + 4)));
+            vst1q_f32(dp.add(i), d0);
+            vst1q_f32(dp.add(i + 4), d1);
+            i += 8;
+        }
+        while i + 4 <= n {
+            let d0 = vfmaq_f32(vld1q_f32(dp.add(i)), vw, vld1q_f32(sp.add(i)));
+            vst1q_f32(dp.add(i), d0);
+            i += 4;
+        }
+        while i < n {
+            *dp.add(i) += w * *sp.add(i);
+            i += 1;
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
+    {
+        for i in 0..n {
+            dst[i] += w * src[i];
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn dot_i8_neon_dotprod(a: &[i8], b: &[i8]) -> i32 {
+    use std::arch::aarch64::*;
+    let n = a.len();
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let mut acc0 = vdupq_n_s32(0);
+    let mut acc1 = vdupq_n_s32(0);
+    let mut i = 0usize;
+    while i + 32 <= n {
+        acc0 = vdotq_s32(acc0, vld1q_s8(ap.add(i)), vld1q_s8(bp.add(i)));
+        acc1 = vdotq_s32(acc1, vld1q_s8(ap.add(i + 16)), vld1q_s8(bp.add(i + 16)));
+        i += 32;
+    }
+    while i + 16 <= n {
+        acc0 = vdotq_s32(acc0, vld1q_s8(ap.add(i)), vld1q_s8(bp.add(i)));
+        i += 16;
+    }
+    vaddvq_s32(vaddq_s32(acc0, acc1))
+}
+
+#[inline]
+fn dot_i8_fast(a: &[i8], b: &[i8]) -> i32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            return unsafe { dot_i8_neon_dotprod(a, b) };
+        }
+    }
+    let mut sum = 0i32;
+    for i in 0..a.len() {
+        sum += (a[i] as i32) * (b[i] as i32);
+    }
+    sum
+}
+
+#[inline]
+fn axpy_i8_f32_fast(dst: &mut [f32], src: &[i8], w: f32) {
+    let n = dst.len();
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let vw = vdupq_n_f32(w);
+        let dp = dst.as_mut_ptr();
+        let sp = src.as_ptr();
+        let mut i = 0usize;
+        while i + 8 <= n {
+            let s8 = vld1_s8(sp.add(i));
+            let s16 = vmovl_s8(s8);
+            let f0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(s16)));
+            let f1 = vcvtq_f32_s32(vmovl_high_s16(s16));
+            vst1q_f32(dp.add(i), vfmaq_f32(vld1q_f32(dp.add(i)), vw, f0));
+            vst1q_f32(dp.add(i + 4), vfmaq_f32(vld1q_f32(dp.add(i + 4)), vw, f1));
+            i += 8;
+        }
+        while i < n {
+            *dp.add(i) += w * (*sp.add(i) as f32);
+            i += 1;
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
+    {
+        for i in 0..n {
+            dst[i] += w * (src[i] as f32);
+        }
+    }
+}
+
+#[inline]
+fn rms_norm_weighted(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
+    let n = x.len();
+    let ss = dot_f32_fast(x, x) / (n as f32);
+    let inv = 1.0f32 / (ss + eps).sqrt();
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let vinv = vdupq_n_f32(inv);
+        let xp = x.as_ptr();
+        let wp = w.as_ptr();
+        let op = out.as_mut_ptr();
+        let mut i = 0usize;
+        while i + 8 <= n {
+            let y0 = vmulq_f32(vmulq_f32(vld1q_f32(xp.add(i)), vinv), vld1q_f32(wp.add(i)));
+            let y1 = vmulq_f32(
+                vmulq_f32(vld1q_f32(xp.add(i + 4)), vinv),
+                vld1q_f32(wp.add(i + 4)),
+            );
+            vst1q_f32(op.add(i), y0);
+            vst1q_f32(op.add(i + 4), y1);
+            i += 8;
+        }
+        while i + 4 <= n {
+            let y0 = vmulq_f32(vmulq_f32(vld1q_f32(xp.add(i)), vinv), vld1q_f32(wp.add(i)));
+            vst1q_f32(op.add(i), y0);
+            i += 4;
+        }
+        while i < n {
+            *op.add(i) = *xp.add(i) * inv * *wp.add(i);
+            i += 1;
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
+    {
+        for i in 0..n {
+            out[i] = x[i] * inv * w[i];
         }
     }
 }
@@ -560,13 +816,15 @@ impl GgufBitnetModel {
         let rope_theta = get_f32("rope.freq_base", 500_000.0);
         let is_bitnet = arch.contains("bitnet");
         let use_relu2 = is_bitnet;
-        let neox_rope = is_bitnet;
+        let neox_rope = is_bitnet || arch == "qwen2" || arch == "qwen2moe";
+        let rope_freqs = gguf.read_tensor_f32("rope_freqs.weight").ok();
+        let rope = RopeCache::new(d_model / n_heads, rope_theta, rope_freqs.as_deref(), 4096);
 
         // Parallel layer compilation across available cores (cuts 30-layer 2B load time ~6x!)
         let load_layer = |l: usize| -> io::Result<GgufLayer> {
             let pfx = format!("blk.{l}");
             // Note: TQ1_0, TQ2_0, and Microsoft bitnet.cpp I2_S load into 1.58-bit T-MAC;
-            // Q4_0 and Q8_0 (Llama-3 / Qwen / Phi / Mistral) load into native SDOT/AVX2 kernels!
+            // Q4_0, Q4_K, Q6_K, and Q8_0 (Llama-3 / Qwen / Phi / Mistral) load into native SDOT/AVX2 kernels!
             let load_mat = |name: &str| -> io::Result<LinearLayer> {
                 LinearLayer::from_gguf_tensor(gguf, name, is_bitnet)
             };
@@ -576,6 +834,9 @@ impl GgufBitnetModel {
                 wq: load_mat(&format!("{pfx}.attn_q.weight"))?,
                 wk: load_mat(&format!("{pfx}.attn_k.weight"))?,
                 wv: load_mat(&format!("{pfx}.attn_v.weight"))?,
+                q_bias: gguf.read_tensor_f32(&format!("{pfx}.attn_q.bias")).ok(),
+                k_bias: gguf.read_tensor_f32(&format!("{pfx}.attn_k.bias")).ok(),
+                v_bias: gguf.read_tensor_f32(&format!("{pfx}.attn_v.bias")).ok(),
                 wo: load_mat(&format!("{pfx}.attn_output.weight"))?,
                 ffn_norm: gguf.read_tensor_f32(&format!("{pfx}.ffn_norm.weight"))?,
                 ffn_sub_norm: gguf.read_tensor_f32(&format!("{pfx}.ffn_sub_norm.weight")).ok(),
@@ -659,6 +920,7 @@ impl GgufBitnetModel {
             layers,
             output_norm,
             lm_head,
+            rope,
         })
     }
 
@@ -820,15 +1082,27 @@ impl GgufBitnetModel {
             }
             pool.linear_gemm_batched_triple(&blk.wq, &blk.wk, &blk.wv, &xn, &mut q, &mut k, &mut v, batch);
 
-            // Apply RoPE & append all B tokens to KV cache in causal order
+            // Apply optional Q/K/V biases (Qwen2/Qwen2.5) + RoPE & append all B tokens to KV cache
             for b in 0..batch {
+                let q_b = &mut q[b * d..(b + 1) * d];
+                let k_b = &mut k[b * kv_dim..(b + 1) * kv_dim];
+                let v_b = &mut v[b * kv_dim..(b + 1) * kv_dim];
+                if let Some(qb) = &blk.q_bias {
+                    for i in 0..d { q_b[i] += qb[i]; }
+                }
+                if let Some(kb) = &blk.k_bias {
+                    for i in 0..kv_dim { k_b[i] += kb[i]; }
+                }
+                if let Some(vb) = &blk.v_bias {
+                    for i in 0..kv_dim { v_b[i] += vb[i]; }
+                }
                 let pos = base_pos + b;
-                apply_rope(&mut q[b * d..(b + 1) * d], self.cfg.n_heads, head_dim, pos, self.cfg.rope_theta, self.cfg.neox_rope);
-                apply_rope(&mut k[b * kv_dim..(b + 1) * kv_dim], self.cfg.n_kv_heads, head_dim, pos, self.cfg.rope_theta, self.cfg.neox_rope);
+                self.rope.apply(q_b, self.cfg.n_heads, pos, self.cfg.neox_rope);
+                self.rope.apply(k_b, self.cfg.n_kv_heads, pos, self.cfg.neox_rope);
                 cache.push_kv(
                     li,
-                    &k[b * kv_dim..(b + 1) * kv_dim],
-                    &v[b * kv_dim..(b + 1) * kv_dim],
+                    k_b,
+                    v_b,
                     self.cfg.n_kv_heads,
                     head_dim,
                 );
@@ -966,9 +1240,18 @@ impl GgufBitnetModel {
         for (li, blk) in self.layers.iter().enumerate() {
             rms_norm_weighted(&sc.x, &blk.attn_norm, self.cfg.rms_eps, &mut sc.xn);
             pool.linear_gemv_triple(&blk.wq, &blk.wk, &blk.wv, &sc.xn, &mut sc.q, &mut sc.k, &mut sc.v);
+            if let Some(qb) = &blk.q_bias {
+                for i in 0..d { sc.q[i] += qb[i]; }
+            }
+            if let Some(kb) = &blk.k_bias {
+                for i in 0..kv_dim { sc.k[i] += kb[i]; }
+            }
+            if let Some(vb) = &blk.v_bias {
+                for i in 0..kv_dim { sc.v[i] += vb[i]; }
+            }
 
-            apply_rope(&mut sc.q, self.cfg.n_heads, head_dim, pos, self.cfg.rope_theta, self.cfg.neox_rope);
-            apply_rope(&mut sc.k, self.cfg.n_kv_heads, head_dim, pos, self.cfg.rope_theta, self.cfg.neox_rope);
+            self.rope.apply(&mut sc.q, self.cfg.n_heads, pos, self.cfg.neox_rope);
+            self.rope.apply(&mut sc.k, self.cfg.n_kv_heads, pos, self.cfg.neox_rope);
 
             cache.push_kv(li, &sc.k[..kv_dim], &sc.v[..kv_dim], self.cfg.n_kv_heads, head_dim);
 
@@ -1258,6 +1541,75 @@ mod tests {
         assert!(!model.cfg.neox_rope);
         assert_eq!(model.layers[0].wq.kind_name(), "Q4_0 SDOT");
         assert_eq!(model.layers[0].wo.kind_name(), "Q8_0 SDOT");
+
+        let ids = model.tokenizer.encode("Tryte BitNet 1.58", true);
+        let pool = TmacPool::new(2);
+        let mut sc = ForwardScratch::new(&model.cfg);
+        let mut cache = GgufKvCache::new(1);
+        model.prefill_incremental(&ids, &mut cache, &mut sc, &pool);
+        assert!(sc.logits.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn gguf_qwen2_q4_k_q6_k_and_qkv_biases_end_to_end() {
+        let tok = BpeTokenizer::demo_bpe();
+        let d_model = 256usize;
+        let n_heads = 4usize;
+        let n_kv_heads = 2usize;
+        let kv_dim = 128usize;
+        let d_ff = 512usize;
+        let vocab_size = tok.vocab.len();
+
+        let mut w = GgufWriter::new();
+        w.add_kv("general.architecture", GgufValue::Str("qwen2".into()));
+        w.add_kv("general.name", GgufValue::Str("qwen2-q4km-test".into()));
+        w.add_kv("qwen2.block_count", GgufValue::U32(1));
+        w.add_kv("qwen2.embedding_length", GgufValue::U32(d_model as u32));
+        w.add_kv("qwen2.attention.head_count", GgufValue::U32(n_heads as u32));
+        w.add_kv("qwen2.attention.head_count_kv", GgufValue::U32(n_kv_heads as u32));
+        w.add_kv("qwen2.feed_forward_length", GgufValue::U32(d_ff as u32));
+        w.add_kv("tokenizer.ggml.model", GgufValue::Str("gpt2".into()));
+        w.add_kv("tokenizer.ggml.bos_token_id", GgufValue::U32(tok.bos_id));
+        w.add_kv("tokenizer.ggml.eos_token_id", GgufValue::U32(tok.eos_id));
+        w.add_kv("tokenizer.ggml.tokens", GgufValue::Array(8, tok.vocab.iter().cloned().map(GgufValue::Str).collect()));
+        w.add_kv("tokenizer.ggml.merges", GgufValue::Array(8, tok.merges_as_strings().into_iter().map(GgufValue::Str).collect()));
+
+        let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let emb = synthetic_fp32_weights(vocab_size, d_model, 0.2, 60);
+        w.add_tensor("token_embd.weight", vec![d_model as u64, vocab_size as u64], GgmlType::Q6_K, crate::gguf::quantize_row_q6_k(&emb));
+        let ones = vec![1.0f32; d_model];
+        let q_bias = vec![0.05f32; d_model];
+        let kv_bias = vec![-0.02f32; kv_dim];
+        w.add_tensor("blk.0.attn_norm.weight", vec![d_model as u64], GgmlType::F32, f32_bytes(&ones));
+        w.add_tensor("blk.0.ffn_norm.weight", vec![d_model as u64], GgmlType::F32, f32_bytes(&ones));
+        w.add_tensor("output_norm.weight", vec![d_model as u64], GgmlType::F32, f32_bytes(&ones));
+        w.add_tensor("blk.0.attn_q.bias", vec![d_model as u64], GgmlType::F32, f32_bytes(&q_bias));
+        w.add_tensor("blk.0.attn_k.bias", vec![kv_dim as u64], GgmlType::F32, f32_bytes(&kv_bias));
+        w.add_tensor("blk.0.attn_v.bias", vec![kv_dim as u64], GgmlType::F32, f32_bytes(&kv_bias));
+
+        let add_q4k = |w: &mut GgufWriter, name: &str, rows: usize, cols: usize, seed: u64| {
+            let wf = synthetic_fp32_weights(rows, cols, 0.1, seed);
+            w.add_tensor(name, vec![cols as u64, rows as u64], GgmlType::Q4_K, crate::gguf::quantize_row_q4_k(&wf));
+        };
+        let add_q6k = |w: &mut GgufWriter, name: &str, rows: usize, cols: usize, seed: u64| {
+            let wf = synthetic_fp32_weights(rows, cols, 0.1, seed);
+            w.add_tensor(name, vec![cols as u64, rows as u64], GgmlType::Q6_K, crate::gguf::quantize_row_q6_k(&wf));
+        };
+        add_q4k(&mut w, "blk.0.attn_q.weight", d_model, d_model, 11);
+        add_q4k(&mut w, "blk.0.attn_k.weight", kv_dim, d_model, 12);
+        add_q6k(&mut w, "blk.0.attn_v.weight", kv_dim, d_model, 13);
+        add_q4k(&mut w, "blk.0.attn_output.weight", d_model, d_model, 14);
+        add_q4k(&mut w, "blk.0.ffn_gate.weight", d_ff, d_model, 15);
+        add_q4k(&mut w, "blk.0.ffn_up.weight", d_ff, d_model, 16);
+        add_q6k(&mut w, "blk.0.ffn_down.weight", d_model, d_ff, 17);
+
+        let gguf = GgufFile::parse(&w.to_bytes()).unwrap();
+        let model = GgufBitnetModel::from_gguf(&gguf).unwrap();
+        assert!(!model.cfg.use_relu2);
+        assert!(model.cfg.neox_rope, "Qwen2 must use NeoX split-half RoPE");
+        assert_eq!(model.layers[0].wq.kind_name(), "Q4_K SDOT");
+        assert_eq!(model.layers[0].wv.kind_name(), "Q6_K SDOT");
+        assert!(model.layers[0].q_bias.is_some());
 
         let ids = model.tokenizer.encode("Tryte BitNet 1.58", true);
         let pool = TmacPool::new(2);
