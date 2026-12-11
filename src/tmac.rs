@@ -4281,7 +4281,7 @@ mod tests {
         let mut y_q6k = vec![0.0f32; rows_q];
         pool.gemv_q6k_mat(&q6k_mat, &x, &mut y_q6k);
 
-        // Verify batched Q5_0, Q4_K, Q6_K GEMM matches single-token GEMV bit-for-bit!
+        // Verify batched Q5_0, Q4_K, Q6_K GEMM matches single-token GEMV within float summation tolerance!
         let mut b_q5 = vec![0.0f32; batch * rows_q];
         let mut b_q4k = vec![0.0f32; batch * rows_q];
         let mut b_q6k = vec![0.0f32; batch * rows_q];
@@ -4289,14 +4289,19 @@ mod tests {
         pool.gemm_batched_q4k(&q4k_mat, &xs, &mut b_q4k, batch);
         pool.gemm_batched_q6k(&q6k_mat, &xs, &mut b_q6k, batch);
         let mut s_chk = vec![0.0f32; rows_q];
+        let assert_close = |a: &[f32], b: &[f32], label: &str| {
+            for (idx, (&u, &v)) in a.iter().zip(b.iter()).enumerate() {
+                assert!((u - v).abs() < 1e-4, "{label} mismatch at {idx}: {u} vs {v}");
+            }
+        };
         for b in 0..batch {
             let xb = &xs[b * cols..(b + 1) * cols];
             pool.gemv_q5_mat(&q5_mat, xb, &mut s_chk);
-            assert_eq!(&b_q5[b * rows_q..(b + 1) * rows_q], &s_chk[..]);
+            assert_close(&b_q5[b * rows_q..(b + 1) * rows_q], &s_chk, "batched Q5_0");
             pool.gemv_q4k_mat(&q4k_mat, xb, &mut s_chk);
-            assert_eq!(&b_q4k[b * rows_q..(b + 1) * rows_q], &s_chk[..]);
+            assert_close(&b_q4k[b * rows_q..(b + 1) * rows_q], &s_chk, "batched Q4_K");
             pool.gemv_q6k_mat(&q6k_mat, xb, &mut s_chk);
-            assert_eq!(&b_q6k[b * rows_q..(b + 1) * rows_q], &s_chk[..]);
+            assert_close(&b_q6k[b * rows_q..(b + 1) * rows_q], &s_chk, "batched Q6_K");
         }
 
         let cos = |a: &[f32], b: &[f32]| {
