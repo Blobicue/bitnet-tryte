@@ -1,5 +1,7 @@
-// Zero-dependency Web Worker for bitnet-tryte WASM simd128 streaming LLM chat & IndexedDB cache.
+// Zero-dependency Web Worker for bitnet-tryte Full-Model WebGPU WGSL + WASM simd128 LLM chat & IndexedDB cache (v0.9.0).
 'use strict';
+
+importScripts('./webgpu_llm.js');
 
 const PRESETS = {
   'smollm2-135m': {
@@ -20,6 +22,9 @@ const td = new TextDecoder();
 const te = new TextEncoder();
 
 let wasm = null;
+let gpuProbe = null;
+let gpuEngine = null;
+let activeBackend = 'wasm';
 let abortRequested = false;
 let generating = false;
 
@@ -60,7 +65,7 @@ async function idbPut(key, bytes) {
       tx.onerror = () => reject(tx.error);
     });
   } catch (_) {
-    // Ignore storage quota errors cleanly; model still runs in RAM.
+    // Ignore storage quota errors cleanly; model still runs in RAM/VRAM.
   }
 }
 
@@ -107,6 +112,15 @@ function withWasmBytes(uint8, fn) {
   }
 }
 
+function unloadAll() {
+  if (gpuEngine) {
+    gpuEngine.destroy();
+    gpuEngine = null;
+  }
+  activeBackend = 'wasm';
+  if (wasm) wasm.wasm_unload_model();
+}
+
 async function initWasm() {
   if (wasm) return;
   const resp = await fetch('./bitnet_tryte.wasm');
@@ -123,8 +137,68 @@ async function initWasm() {
   wasm = inst.exports;
   wasm.wasm_info();
   const info = readResultJson();
+  gpuProbe = await self.WebGpuLlmEngine.probe();
   const cachedKeys = await idbKeys();
-  self.postMessage({ type: 'ready', info, cachedKeys });
+  self.postMessage({
+    type: 'ready',
+    info,
+    cachedKeys,
+    webgpu: {
+      available: gpuProbe.available,
+      adapterName: gpuProbe.adapterName || '',
+      reason: gpuProbe.reason || '',
+    },
+  });
+}
+
+async function maybePromoteToWebGpu(enginePref, reloadWasmFn) {
+  const wantGpu = (enginePref === 'webgpu') || (enginePref !== 'wasm' && gpuProbe && gpuProbe.available);
+  if (!wantGpu) {
+    activeBackend = 'wasm';
+    return { backend: 'wasm', vramBytes: 0, fallbackReason: '' };
+  }
+  if (!gpuProbe || !gpuProbe.available) {
+    if (enginePref === 'webgpu') {
+      throw new Error('WebGPU requested but unavailable: ' + ((gpuProbe && gpuProbe.reason) || 'no adapter'));
+    }
+    activeBackend = 'wasm';
+    return { backend: 'wasm', vramBytes: 0, fallbackReason: (gpuProbe && gpuProbe.reason) || '' };
+  }
+  try {
+    gpuEngine = new self.WebGpuLlmEngine(gpuProbe.device, gpuProbe.adapterName);
+    const gpuStats = await gpuEngine.loadFromWasm(wasm, readResultJson, (li, total) => {
+      if (li === 0 || li + 1 === total || li % 3 === 0) {
+        self.postMessage({
+          type: 'progress',
+          stage: 'uploading_gpu',
+          loaded: li + 1,
+          total,
+          pct: Math.min(100, (100 * (li + 1)) / Math.max(total, 1)),
+        });
+      }
+    });
+    activeBackend = 'webgpu';
+    return {
+      backend: 'webgpu',
+      vramBytes: gpuStats.vramBytes,
+      maxSeq: gpuStats.maxSeq,
+      adapterName: gpuProbe.adapterName,
+      fallbackReason: '',
+    };
+  } catch (err) {
+    const reason = String(err && err.message ? err.message : err);
+    if (gpuEngine) {
+      gpuEngine.destroy();
+      gpuEngine = null;
+    }
+    if (enginePref === 'webgpu') {
+      throw err;
+    }
+    // Automatic graceful fallback to WASM simd128
+    if (reloadWasmFn) reloadWasmFn();
+    activeBackend = 'wasm';
+    return { backend: 'wasm', vramBytes: 0, fallbackReason: reason };
+  }
 }
 
 async function fetchWithProgress(url, fallbackBytes) {
@@ -174,12 +248,12 @@ async function fetchWithProgress(url, fallbackBytes) {
   return merged;
 }
 
-async function loadPreset(id) {
+async function loadPreset(id, enginePref) {
   const preset = PRESETS[id];
   if (!preset) throw new Error('Unknown preset: ' + id);
   abortRequested = true;
   await initWasm();
-  wasm.wasm_unload_model();
+  unloadAll();
 
   let bytes = await idbGet(id);
   let fromCache = true;
@@ -192,28 +266,54 @@ async function loadPreset(id) {
   }
   self.postMessage({ type: 'progress', stage: 'compiling', loaded: bytes.byteLength, total: bytes.byteLength, pct: 100 });
   const t0 = performance.now();
-  withWasmBytes(bytes, (p, n) => wasm.wasm_load_gguf_bytes(p, n));
-  const res = readResultJson();
-  const loadMs = performance.now() - t0;
+  const loadIntoWasm = () => {
+    withWasmBytes(bytes, (p, n) => wasm.wasm_load_gguf_bytes(p, n));
+    return readResultJson();
+  };
+  const res = loadIntoWasm();
   if (res.error) throw new Error(res.error);
+  const backendInfo = await maybePromoteToWebGpu(enginePref || 'auto', loadIntoWasm);
+  const loadMs = performance.now() - t0;
   const cachedKeys = await idbKeys();
-  self.postMessage({ type: 'loaded', id, label: preset.name, model: res, loadMs, fromCache, cachedKeys });
+  self.postMessage({
+    type: 'loaded',
+    id,
+    label: preset.name,
+    model: res,
+    loadMs,
+    fromCache,
+    cachedKeys,
+    ...backendInfo,
+  });
 }
 
-async function loadDemo() {
+async function loadDemo(enginePref) {
   abortRequested = true;
   await initWasm();
-  wasm.wasm_unload_model();
+  unloadAll();
   const t0 = performance.now();
-  wasm.wasm_load_demo_gguf();
-  const res = readResultJson();
-  const loadMs = performance.now() - t0;
+  const loadIntoWasm = () => {
+    wasm.wasm_load_demo_gguf();
+    return readResultJson();
+  };
+  const res = loadIntoWasm();
   if (res.error) throw new Error(res.error);
+  const backendInfo = await maybePromoteToWebGpu(enginePref || 'auto', loadIntoWasm);
+  const loadMs = performance.now() - t0;
   const cachedKeys = await idbKeys();
-  self.postMessage({ type: 'loaded', id: 'demo-tq1', label: 'Built-In TQ1_0 BitNet Demo', model: res, loadMs, fromCache: true, cachedKeys });
+  self.postMessage({
+    type: 'loaded',
+    id: 'demo-tq1',
+    label: 'Built-In TQ1_0 BitNet Demo',
+    model: res,
+    loadMs,
+    fromCache: true,
+    cachedKeys,
+    ...backendInfo,
+  });
 }
 
-async function loadLocalFile(name, fileSize, headerBytes, fullBytes) {
+async function loadLocalFile(name, fileSize, headerBytes, fullBytes, enginePref) {
   await initWasm();
   const t0 = performance.now();
   withWasmBytes(new Uint8Array(headerBytes), (p, n) => wasm.wasm_inspect_gguf_header(p, n));
@@ -224,19 +324,184 @@ async function loadLocalFile(name, fileSize, headerBytes, fullBytes) {
 
   if (fullBytes) {
     abortRequested = true;
-    wasm.wasm_unload_model();
+    unloadAll();
+    const fullU8 = new Uint8Array(fullBytes);
     self.postMessage({ type: 'progress', stage: 'compiling', loaded: fileSize, total: fileSize, pct: 100 });
     const tl = performance.now();
-    withWasmBytes(new Uint8Array(fullBytes), (p, n) => wasm.wasm_load_gguf_bytes(p, n));
-    const res = readResultJson();
-    const loadMs = performance.now() - tl;
+    const loadIntoWasm = () => {
+      withWasmBytes(fullU8, (p, n) => wasm.wasm_load_gguf_bytes(p, n));
+      return readResultJson();
+    };
+    const res = loadIntoWasm();
     if (res.error) throw new Error(res.error);
+    const backendInfo = await maybePromoteToWebGpu(enginePref || 'auto', loadIntoWasm);
+    const loadMs = performance.now() - tl;
     const cachedKeys = await idbKeys();
-    self.postMessage({ type: 'loaded', id: 'local', label: name, model: res, loadMs, fromCache: true, cachedKeys });
+    self.postMessage({
+      type: 'loaded',
+      id: 'local',
+      label: name,
+      model: res,
+      loadMs,
+      fromCache: true,
+      cachedKeys,
+      ...backendInfo,
+    });
   }
 }
 
-function startChat(msg) {
+async function startChatWebGpu(msg, payloadBytes) {
+  const nIds = withWasmBytes(payloadBytes, (p, n) => wasm.wasm_tok_encode_turns(p, n));
+  if (!nIds) {
+    generating = false;
+    self.postMessage({ type: 'error', error: 'Tokenizer not loaded' });
+    return;
+  }
+  const idPtr = wasm.wasm_gpu_u32_ptr();
+  const promptIds = Array.from(new Uint32Array(wasm.memory.buffer, idPtr, nIds));
+  const temp = Math.max(0.0, msg.temp ?? 0.2);
+  const maxTokens = Math.min(512, Math.max(1, msg.maxTokens || 128));
+  let rng = BigInt(Math.max(1, msg.seed || 42));
+
+  const tPre = performance.now();
+  const pre = await gpuEngine.prefillIncremental(promptIds);
+  const prefillMs = performance.now() - tPre;
+  const recent = promptIds.slice();
+  let pos = promptIds.length;
+
+  let sampled = self.sampleTokenJs(pre.logits, recent, temp, 40, 0.9, 1.1, rng);
+  rng = sampled.rng;
+  let nextTok = sampled.token;
+  wasm.wasm_tok_decode_one(nextTok);
+  let dec = readResultJson();
+
+  const kvBytes = gpuEngine.kvBytesActive();
+  self.postMessage({
+    type: 'prefill',
+    prompt_tokens: promptIds.length,
+    kv_reused: pre.reused,
+    new_prefill: pre.newPrefill,
+    kv_bytes: kvBytes,
+    done: !!dec.stop,
+    prefillMs,
+    backend: 'webgpu',
+  });
+  if (dec.stop) {
+    generating = false;
+    self.postMessage({ type: 'done', generated: 0, decodeMs: 0, decodeTps: 0, kvBytes, stopped: false, backend: 'webgpu' });
+    return;
+  }
+
+  const tDec = performance.now();
+  let generated = 0;
+  let lastKv = kvBytes;
+
+  while (!abortRequested && generated < maxTokens) {
+    if (dec.stop) break;
+    recent.push(nextTok);
+    generated += 1;
+    const decodeMs = performance.now() - tDec;
+    const decodeTps = generated > 1 ? ((generated - 1) / Math.max(decodeMs / 1000, 1e-6)) : 0;
+    lastKv = gpuEngine.kvBytesActive();
+    self.postMessage({
+      type: 'token',
+      token: dec.token,
+      generated,
+      decodeTps,
+      kvBytes: lastKv,
+      backend: 'webgpu',
+    });
+
+    if (generated >= maxTokens || pos >= gpuEngine.maxSeq) break;
+
+    const logits = await gpuEngine.forwardTokenLogits(nextTok, pos);
+    pos += 1;
+    sampled = self.sampleTokenJs(logits, recent, temp, 40, 0.9, 1.1, rng);
+    rng = sampled.rng;
+    nextTok = sampled.token;
+    wasm.wasm_tok_decode_one(nextTok);
+    dec = readResultJson();
+    // Yield a macrotask so `stop` messages interrupt immediately
+    await new Promise((r) => setTimeout(r, 0));
+  }
+
+  generating = false;
+  const decodeMs = performance.now() - tDec;
+  const decodeTps = generated > 1
+    ? ((generated - 1) / Math.max(decodeMs / 1000, 1e-6))
+    : (generated / Math.max(decodeMs / 1000, 1e-6));
+  self.postMessage({
+    type: 'done',
+    generated,
+    decodeMs,
+    decodeTps,
+    kvBytes: gpuEngine.kvBytesActive(),
+    stopped: abortRequested,
+    backend: 'webgpu',
+  });
+}
+
+function startChatWasm(msg, payloadBytes) {
+  const tPre = performance.now();
+  withWasmBytes(payloadBytes, (p, n) =>
+    wasm.wasm_chat_begin_turns(p, n, msg.maxTokens || 128, msg.temp ?? 0.2, msg.seed || 42)
+  );
+  const pre = readResultJson();
+  const prefillMs = performance.now() - tPre;
+  if (pre.error) {
+    generating = false;
+    self.postMessage({ type: 'error', error: pre.error });
+    return;
+  }
+  self.postMessage({ type: 'prefill', ...pre, prefillMs, backend: 'wasm' });
+  if (pre.done) {
+    generating = false;
+    self.postMessage({ type: 'done', generated: 0, decodeMs: 0, decodeTps: 0, kvBytes: pre.kv_bytes, stopped: false, backend: 'wasm' });
+    return;
+  }
+
+  const tDec = performance.now();
+  let generated = 0;
+  let lastKv = pre.kv_bytes;
+
+  function stepOnce() {
+    if (abortRequested) {
+      generating = false;
+      const decodeMs = performance.now() - tDec;
+      const decodeTps = generated > 1 ? ((generated - 1) / Math.max(decodeMs / 1000, 1e-6)) : (generated / Math.max(decodeMs / 1000, 1e-6));
+      self.postMessage({ type: 'done', generated, decodeMs, decodeTps, kvBytes: lastKv, stopped: true, backend: 'wasm' });
+      return;
+    }
+    wasm.wasm_chat_step();
+    const st = readResultJson();
+    if (st.error) {
+      generating = false;
+      self.postMessage({ type: 'error', error: st.error });
+      return;
+    }
+    if (st.done) {
+      generating = false;
+      const decodeMs = performance.now() - tDec;
+      const decodeTps = generated > 1 ? ((generated - 1) / Math.max(decodeMs / 1000, 1e-6)) : (generated / Math.max(decodeMs / 1000, 1e-6));
+      self.postMessage({ type: 'done', generated, decodeMs, decodeTps, kvBytes: st.kv_bytes || lastKv, stopped: false, backend: 'wasm' });
+      return;
+    }
+    generated = st.generated || (generated + 1);
+    lastKv = st.kv_bytes || lastKv;
+    const decodeMs = performance.now() - tDec;
+    const decodeTps = generated > 1 ? ((generated - 1) / Math.max(decodeMs / 1000, 1e-6)) : 0;
+    self.postMessage({ type: 'token', token: st.token, generated, decodeTps, kvBytes: lastKv, backend: 'wasm' });
+    if (st.finished_after) {
+      generating = false;
+      self.postMessage({ type: 'done', generated, decodeMs, decodeTps, kvBytes: lastKv, stopped: false, backend: 'wasm' });
+      return;
+    }
+    setTimeout(stepOnce, 0);
+  }
+  setTimeout(stepOnce, 0);
+}
+
+async function startChat(msg) {
   if (!wasm) {
     self.postMessage({ type: 'error', error: 'WASM not initialized' });
     return;
@@ -251,63 +516,11 @@ function startChat(msg) {
   const payload = msg.rawPrompt ? (msg.user || '') : parts.join('\x1e');
   const payloadBytes = te.encode(payload);
 
-  const tPre = performance.now();
-  withWasmBytes(payloadBytes, (p, n) =>
-    wasm.wasm_chat_begin_turns(p, n, msg.maxTokens || 128, msg.temp ?? 0.2, msg.seed || 42)
-  );
-  const pre = readResultJson();
-  const prefillMs = performance.now() - tPre;
-  if (pre.error) {
-    generating = false;
-    self.postMessage({ type: 'error', error: pre.error });
-    return;
+  if (activeBackend === 'webgpu' && gpuEngine) {
+    await startChatWebGpu(msg, payloadBytes);
+  } else {
+    startChatWasm(msg, payloadBytes);
   }
-  self.postMessage({ type: 'prefill', ...pre, prefillMs });
-  if (pre.done) {
-    generating = false;
-    self.postMessage({ type: 'done', generated: 0, decodeMs: 0, decodeTps: 0, kvBytes: pre.kv_bytes, stopped: false });
-    return;
-  }
-
-  const tDec = performance.now();
-  let generated = 0;
-  let lastKv = pre.kv_bytes;
-
-  function stepOnce() {
-    if (abortRequested) {
-      generating = false;
-      const decodeMs = performance.now() - tDec;
-      const decodeTps = generated > 1 ? ((generated - 1) / Math.max(decodeMs / 1000, 1e-6)) : (generated / Math.max(decodeMs / 1000, 1e-6));
-      self.postMessage({ type: 'done', generated, decodeMs, decodeTps, kvBytes: lastKv, stopped: true });
-      return;
-    }
-    wasm.wasm_chat_step();
-    const st = readResultJson();
-    if (st.error) {
-      generating = false;
-      self.postMessage({ type: 'error', error: st.error });
-      return;
-    }
-    if (st.done) {
-      generating = false;
-      const decodeMs = performance.now() - tDec;
-      const decodeTps = generated > 1 ? ((generated - 1) / Math.max(decodeMs / 1000, 1e-6)) : (generated / Math.max(decodeMs / 1000, 1e-6));
-      self.postMessage({ type: 'done', generated, decodeMs, decodeTps, kvBytes: st.kv_bytes || lastKv, stopped: false });
-      return;
-    }
-    generated = st.generated || (generated + 1);
-    lastKv = st.kv_bytes || lastKv;
-    const decodeMs = performance.now() - tDec;
-    const decodeTps = generated > 1 ? ((generated - 1) / Math.max(decodeMs / 1000, 1e-6)) : 0;
-    self.postMessage({ type: 'token', token: st.token, generated, decodeTps, kvBytes: lastKv });
-    if (st.finished_after) {
-      generating = false;
-      self.postMessage({ type: 'done', generated, decodeMs, decodeTps, kvBytes: lastKv, stopped: false });
-      return;
-    }
-    setTimeout(stepOnce, 0);
-  }
-  setTimeout(stepOnce, 0);
 }
 
 self.onmessage = async (ev) => {
@@ -316,17 +529,18 @@ self.onmessage = async (ev) => {
     if (msg.type === 'init') {
       await initWasm();
     } else if (msg.type === 'load_preset') {
-      await loadPreset(msg.id);
+      await loadPreset(msg.id, msg.engine);
     } else if (msg.type === 'load_demo') {
-      await loadDemo();
+      await loadDemo(msg.engine);
     } else if (msg.type === 'load_file') {
-      await loadLocalFile(msg.name, msg.fileSize, msg.headerBytes, msg.fullBytes);
+      await loadLocalFile(msg.name, msg.fileSize, msg.headerBytes, msg.fullBytes, msg.engine);
     } else if (msg.type === 'chat') {
-      if (!generating) startChat(msg);
+      if (!generating) await startChat(msg);
     } else if (msg.type === 'stop') {
       abortRequested = true;
     } else if (msg.type === 'reset') {
       abortRequested = true;
+      if (gpuEngine) gpuEngine.resetKv();
       if (wasm) wasm.wasm_chat_reset();
       self.postMessage({ type: 'reset_ok' });
     } else if (msg.type === 'clear_cache') {

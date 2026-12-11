@@ -10,6 +10,7 @@ use crate::json::json_escape;
 use crate::kernel::{gemv_f32_dense, gemv_i8_dense};
 use crate::quantize::{quantize_absmean, synthetic_fp32_weights};
 use crate::tmac::{gemv_tmac, TmacMatrix, TmacPool};
+use crate::tokenizer::BpeTokenizer;
 use crate::transformer::verify_trytevm_parity;
 use std::cell::RefCell;
 
@@ -52,6 +53,9 @@ thread_local! {
     static RESULT_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static BENCH_STATE: RefCell<Option<BenchState>> = const { RefCell::new(None) };
     static MODEL_STATE: RefCell<Option<LoadedModelState>> = const { RefCell::new(None) };
+    static GPU_TOKENIZER: RefCell<Option<BpeTokenizer>> = const { RefCell::new(None) };
+    static GPU_U32_BUF: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    static GPU_F32_BUF: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
 }
 
 fn set_result(s: String) -> usize {
@@ -426,6 +430,19 @@ pub extern "C" fn wasm_unload_model() {
     MODEL_STATE.with(|cell| {
         *cell.borrow_mut() = None;
     });
+    GPU_TOKENIZER.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+    GPU_U32_BUF.with(|b| {
+        let mut v = b.borrow_mut();
+        v.clear();
+        v.shrink_to_fit();
+    });
+    GPU_F32_BUF.with(|b| {
+        let mut v = b.borrow_mut();
+        v.clear();
+        v.shrink_to_fit();
+    });
 }
 
 /// Clear the active KV cache and reset streaming chat state.
@@ -574,4 +591,307 @@ pub extern "C" fn wasm_chat_step() -> usize {
             st.cache.byte_size(),
         ))
     })
+}
+
+// ============================================================================
+// WebGPU Full-Model Transformer Staging & Tokenizer C-ABI Exports (v0.9.0)
+// ============================================================================
+
+#[no_mangle]
+pub extern "C" fn wasm_gpu_u32_ptr() -> *const u32 {
+    GPU_U32_BUF.with(|b| b.borrow().as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_gpu_u32_len() -> usize {
+    GPU_U32_BUF.with(|b| b.borrow().len())
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_gpu_f32_ptr() -> *const f32 {
+    GPU_F32_BUF.with(|b| b.borrow().as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_gpu_f32_len() -> usize {
+    GPU_F32_BUF.with(|b| b.borrow().len())
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_gpu_model_meta() -> usize {
+    MODEL_STATE.with(|cell| {
+        let guard = cell.borrow();
+        let st = match guard.as_ref() {
+            Some(s) => s,
+            None => return set_result(r#"{"error":"no GGUF model loaded"}"#.into()),
+        };
+        let m = &st.model;
+        let c = &m.cfg;
+        let has_untied = m.lm_head.is_some();
+        let has_attn_sub = m.layers.first().is_some_and(|l| l.attn_sub_norm.is_some());
+        let has_ffn_sub = m.layers.first().is_some_and(|l| l.ffn_sub_norm.is_some());
+        let has_qkv_bias = m.layers.first().is_some_and(|l| {
+            l.q_bias.is_some() || l.k_bias.is_some() || l.v_bias.is_some()
+        });
+        set_result(format!(
+            "{{\"arch\":{},\"name\":{},\"n_layers\":{},\"d_model\":{},\"n_heads\":{},\"n_kv_heads\":{},\"d_ff\":{},\"vocab_size\":{},\"rms_eps\":{:.10e},\"use_relu2\":{},\"neox_rope\":{},\"has_untied_lm_head\":{has_untied},\"has_attn_sub_norm\":{has_attn_sub},\"has_ffn_sub_norm\":{has_ffn_sub},\"has_qkv_bias\":{has_qkv_bias}}}",
+            json_escape(&c.arch),
+            json_escape(&m.model_name),
+            c.n_layers,
+            c.d_model,
+            c.n_heads,
+            c.n_kv_heads,
+            c.d_ff,
+            c.vocab_size,
+            c.rms_eps,
+            c.use_relu2,
+            c.neox_rope,
+        ))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_gpu_stage_inv_freqs() -> usize {
+    MODEL_STATE.with(|cell| {
+        let guard = cell.borrow();
+        let st = match guard.as_ref() {
+            Some(s) => s,
+            None => return 0,
+        };
+        let freqs = st.model.rope.inv_freqs();
+        GPU_F32_BUF.with(|b| {
+            let mut v = b.borrow_mut();
+            v.clear();
+            v.extend_from_slice(freqs);
+            v.len()
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_gpu_stage_output_norm() -> usize {
+    MODEL_STATE.with(|cell| {
+        let guard = cell.borrow();
+        let st = match guard.as_ref() {
+            Some(s) => s,
+            None => return 0,
+        };
+        GPU_F32_BUF.with(|b| {
+            let mut v = b.borrow_mut();
+            v.clear();
+            v.extend_from_slice(&st.model.output_norm);
+            v.len()
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_gpu_stage_embed_chunk(row_start: usize, row_end: usize) -> usize {
+    MODEL_STATE.with(|cell| {
+        let guard = cell.borrow();
+        let st = match guard.as_ref() {
+            Some(s) => s,
+            None => return set_result(r#"{"error":"no GGUF model loaded"}"#.into()),
+        };
+        let (nr, cp, qs_len, sc_len) = GPU_U32_BUF.with(|ub| {
+            GPU_F32_BUF.with(|fb| {
+                let mut qs = ub.borrow_mut();
+                let mut sc = fb.borrow_mut();
+                let (nr, cp) = st.model.token_embd.export_q8_32_range(
+                    st.model.cfg.vocab_size,
+                    st.model.cfg.d_model,
+                    row_start,
+                    row_end,
+                    &mut qs,
+                    &mut sc,
+                );
+                (nr, cp, qs.len(), sc.len())
+            })
+        });
+        set_result(format!(
+            "{{\"rows\":{nr},\"cols\":{cp},\"qs_words\":{qs_len},\"scales_len\":{sc_len}}}"
+        ))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_gpu_stage_lm_head_chunk(row_start: usize, row_end: usize) -> usize {
+    MODEL_STATE.with(|cell| {
+        let guard = cell.borrow();
+        let st = match guard.as_ref() {
+            Some(s) => s,
+            None => return set_result(r#"{"error":"no GGUF model loaded"}"#.into()),
+        };
+        let (nr, cp, qs_len, sc_len) = GPU_U32_BUF.with(|ub| {
+            GPU_F32_BUF.with(|fb| {
+                let mut qs = ub.borrow_mut();
+                let mut sc = fb.borrow_mut();
+                let (nr, cp) = match &st.model.lm_head {
+                    Some(h) => h.export_q8_32_range(row_start, row_end, &mut qs, &mut sc),
+                    None => st.model.token_embd.export_q8_32_range(
+                        st.model.cfg.vocab_size,
+                        st.model.cfg.d_model,
+                        row_start,
+                        row_end,
+                        &mut qs,
+                        &mut sc,
+                    ),
+                };
+                (nr, cp, qs.len(), sc.len())
+            })
+        });
+        set_result(format!(
+            "{{\"rows\":{nr},\"cols\":{cp},\"qs_words\":{qs_len},\"scales_len\":{sc_len}}}"
+        ))
+    })
+}
+
+/// Stage layer `layer_idx` linear matrix `mat_id` (`0=wq, 1=wk, 2=wv, 3=wo, 4=w_gate, 5=w_up, 6=w_down`)
+/// into `GPU_U32_BUF` (`qs`) and `GPU_F32_BUF` (`scales`).
+#[no_mangle]
+pub extern "C" fn wasm_gpu_stage_layer_matrix(layer_idx: usize, mat_id: u32) -> usize {
+    MODEL_STATE.with(|cell| {
+        let guard = cell.borrow();
+        let st = match guard.as_ref() {
+            Some(s) => s,
+            None => return set_result(r#"{"error":"no GGUF model loaded"}"#.into()),
+        };
+        let layer = match st.model.layers.get(layer_idx) {
+            Some(l) => l,
+            None => return set_result(r#"{"error":"layer out of range"}"#.into()),
+        };
+        let mat = match mat_id {
+            0 => &layer.wq,
+            1 => &layer.wk,
+            2 => &layer.wv,
+            3 => &layer.wo,
+            4 => &layer.w_gate,
+            5 => &layer.w_up,
+            6 => &layer.w_down,
+            _ => return set_result(r#"{"error":"invalid mat_id"}"#.into()),
+        };
+        let (nr, cp, qs_len, sc_len) = GPU_U32_BUF.with(|ub| {
+            GPU_F32_BUF.with(|fb| {
+                let mut qs = ub.borrow_mut();
+                let mut sc = fb.borrow_mut();
+                let (nr, cp) = mat.export_q8_32_range(0, mat.rows(), &mut qs, &mut sc);
+                (nr, cp, qs.len(), sc.len())
+            })
+        });
+        set_result(format!(
+            "{{\"rows\":{nr},\"cols\":{cp},\"qs_words\":{qs_len},\"scales_len\":{sc_len}}}"
+        ))
+    })
+}
+
+/// Stage layer `layer_idx` 1D norm/bias vector `vec_id`
+/// (`0=attn_norm, 1=attn_sub_norm, 2=q_bias, 3=k_bias, 4=v_bias, 5=ffn_norm, 6=ffn_sub_norm`)
+/// into `GPU_F32_BUF`, returning its length (`0` if absent).
+#[no_mangle]
+pub extern "C" fn wasm_gpu_stage_layer_vec(layer_idx: usize, vec_id: u32) -> usize {
+    MODEL_STATE.with(|cell| {
+        let guard = cell.borrow();
+        let st = match guard.as_ref() {
+            Some(s) => s,
+            None => return 0,
+        };
+        let layer = match st.model.layers.get(layer_idx) {
+            Some(l) => l,
+            None => return 0,
+        };
+        let opt_slice: Option<&[f32]> = match vec_id {
+            0 => Some(&layer.attn_norm),
+            1 => layer.attn_sub_norm.as_deref(),
+            2 => layer.q_bias.as_deref(),
+            3 => layer.k_bias.as_deref(),
+            4 => layer.v_bias.as_deref(),
+            5 => Some(&layer.ffn_norm),
+            6 => layer.ffn_sub_norm.as_deref(),
+            _ => None,
+        };
+        GPU_F32_BUF.with(|fb| {
+            let mut v = fb.borrow_mut();
+            v.clear();
+            if let Some(sl) = opt_slice {
+                v.extend_from_slice(sl);
+            }
+            v.len()
+        })
+    })
+}
+
+/// After WebGPU finishes uploading all weight buffers to VRAM, detach the tokenizer and free
+/// all CPU weight arrays in WASM linear memory so the tab never duplicates model RAM + VRAM.
+#[no_mangle]
+pub extern "C" fn wasm_gpu_drop_cpu_weights() -> usize {
+    let detached = MODEL_STATE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        guard.take().map(|st| st.model.tokenizer)
+    });
+    if let Some(tok) = detached {
+        GPU_TOKENIZER.with(|t| *t.borrow_mut() = Some(tok));
+    }
+    GPU_U32_BUF.with(|b| {
+        let mut v = b.borrow_mut();
+        v.clear();
+        v.shrink_to_fit();
+    });
+    GPU_F32_BUF.with(|b| {
+        let mut v = b.borrow_mut();
+        v.clear();
+        v.shrink_to_fit();
+    });
+    set_result(r#"{"ok":true}"#.into())
+}
+
+fn with_active_tokenizer<R>(mut f: impl FnMut(&BpeTokenizer) -> R) -> Option<R> {
+    let from_gpu = GPU_TOKENIZER.with(|cell| cell.borrow().as_ref().map(&mut f));
+    if from_gpu.is_some() {
+        return from_gpu;
+    }
+    MODEL_STATE.with(|cell| cell.borrow().as_ref().map(|st| f(&st.model.tokenizer)))
+}
+
+/// Encode `\x1e`/`\x1f`-delimited chat turns (or a raw prompt) into `GPU_U32_BUF`, returning token count.
+#[no_mangle]
+pub unsafe extern "C" fn wasm_tok_encode_turns(payload_ptr: *const u8, payload_len: usize) -> usize {
+    let raw = std::slice::from_raw_parts(payload_ptr, payload_len);
+    let text = String::from_utf8_lossy(raw);
+    let ids = with_active_tokenizer(|tok| {
+        if text.contains('\x1e') {
+            let parts: Vec<&str> = text.split('\x1e').collect();
+            let system = parts.first().copied().unwrap_or("");
+            let user_msg = parts.last().copied().unwrap_or("");
+            let mut history = Vec::new();
+            for pair in &parts[1..parts.len().saturating_sub(1)] {
+                if let Some((u, a)) = pair.split_once('\x1f') {
+                    history.push((u.to_string(), a.to_string()));
+                }
+            }
+            let full_prompt = tok.format_chat_prompt(system, &history, user_msg);
+            tok.encode(&full_prompt, true)
+        } else {
+            tok.encode(&text, true)
+        }
+    });
+    match ids {
+        Some(v) => GPU_U32_BUF.with(|b| {
+            let mut dst = b.borrow_mut();
+            *dst = v;
+            dst.len()
+        }),
+        None => 0,
+    }
+}
+
+/// Decode a single token ID and report whether it is an EOS/stop token (`RESULT_BUF` JSON).
+#[no_mangle]
+pub extern "C" fn wasm_tok_decode_one(tok_id: u32) -> usize {
+    match with_active_tokenizer(|tok| (tok.decode_token(tok_id), tok.is_stop_token(tok_id))) {
+        Some((piece, stop)) => set_result(format!(
+            "{{\"token\":{},\"stop\":{stop}}}",
+            json_escape(&piece)
+        )),
+        None => set_result(r#"{"error":"no tokenizer loaded"}"#.into()),
+    }
 }

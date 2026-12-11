@@ -310,6 +310,39 @@ impl Q8EmbeddingTable {
             }
         }
     }
+
+    /// Export rows `[row_start..row_end]` into uniform GPU `Q8_32` (`32`-element blocks, zero loss!).
+    pub fn export_q8_32_range(
+        &self,
+        row_start: usize,
+        row_end: usize,
+        dst_qs: &mut Vec<u32>,
+        dst_scales: &mut Vec<f32>,
+    ) -> (usize, usize) {
+        let r0 = row_start.min(self.rows);
+        let r1 = row_end.min(self.rows).max(r0);
+        let n_rows = r1 - r0;
+        let bpr32 = self.cols.div_ceil(Q32_BLOCK);
+        dst_qs.clear();
+        dst_scales.clear();
+        dst_qs.reserve(n_rows * bpr32 * 8);
+        dst_scales.reserve(n_rows * bpr32);
+        let mut q = [0i8; 32];
+        for r in r0..r1 {
+            let q_row = &self.quants[r * self.cols_padded..(r + 1) * self.cols_padded];
+            let s_row = &self.scales[r * self.blocks_per_row..(r + 1) * self.blocks_per_row];
+            for b32 in 0..bpr32 {
+                let c0 = b32 * 32;
+                let sc = s_row[b32 / 2];
+                for i in 0..32 {
+                    q[i] = if c0 + i < self.cols { q_row[c0 + i] } else { 0 };
+                }
+                dst_scales.push(sc);
+                pack_i8_block32(&q, dst_qs);
+            }
+        }
+        (n_rows, bpr32 * Q32_BLOCK)
+    }
 }
 
 struct Q8InputVec {
@@ -2273,6 +2306,266 @@ impl LinearLayer {
             Self::Q8(_) => "Q8_0 SDOT",
         }
     }
+
+    pub fn rows(&self) -> usize {
+        match self {
+            Self::Tmac(m) => m.rows,
+            Self::Q4(m) => m.rows,
+            Self::Q5(m) => m.rows,
+            Self::Q4K(m) => m.rows,
+            Self::Q6K(m) => m.rows,
+            Self::Q8(m) => m.rows,
+        }
+    }
+
+    pub fn cols(&self) -> usize {
+        match self {
+            Self::Tmac(m) => m.cols,
+            Self::Q4(m) => m.cols,
+            Self::Q5(m) => m.cols,
+            Self::Q4K(m) => m.cols,
+            Self::Q6K(m) => m.cols,
+            Self::Q8(m) => m.cols,
+        }
+    }
+
+    /// Export rows `[row_start..row_end]` of ANY linear layer format into uniform GPU `Q8_32`
+    /// (`dst_qs`: 4 signed `i8` packed little-endian per `u32`; `dst_scales`: 1 `f32` per 32 cols).
+    /// Returns `(exported_rows, cols_padded_to_32)`.
+    pub fn export_q8_32_range(
+        &self,
+        row_start: usize,
+        row_end: usize,
+        dst_qs: &mut Vec<u32>,
+        dst_scales: &mut Vec<f32>,
+    ) -> (usize, usize) {
+        let rows = self.rows();
+        let cols = self.cols();
+        let r0 = row_start.min(rows);
+        let r1 = row_end.min(rows).max(r0);
+        let n_rows = r1 - r0;
+        let bpr = cols.div_ceil(Q32_BLOCK);
+        let cols_pad = bpr * Q32_BLOCK;
+        dst_qs.clear();
+        dst_scales.clear();
+        dst_qs.reserve(n_rows * bpr * 8);
+        dst_scales.reserve(n_rows * bpr);
+
+        match self {
+            Self::Tmac(m) => {
+                let mut q = [0i8; 32];
+                let sbpr = cols / QK_K;
+                for r in r0..r1 {
+                    let tile = r / TILE_ROWS;
+                    let r_local = r % TILE_ROWS;
+                    let tile_off = tile * m.quads * TILE_ROWS;
+                    for b in 0..bpr {
+                        let c_base = b * 32;
+                        for k in 0..8 {
+                            let quad_idx = (c_base + k * 4) / 4;
+                            let byte = if quad_idx < m.quads {
+                                m.data[tile_off + quad_idx * TILE_ROWS + r_local]
+                            } else {
+                                pack_quad_tl1(0, 0, 0, 0)
+                            };
+                            let lo = byte & 0x0F;
+                            let hi = byte >> 4;
+                            let c0 = c_base + k * 4;
+                            q[k * 4] = if c0 < cols { (lo % 3) as i8 - 1 } else { 0 };
+                            q[k * 4 + 1] = if c0 + 1 < cols { (lo / 3) as i8 - 1 } else { 0 };
+                            q[k * 4 + 2] = if c0 + 2 < cols { (hi % 3) as i8 - 1 } else { 0 };
+                            q[k * 4 + 3] = if c0 + 3 < cols { (hi / 3) as i8 - 1 } else { 0 };
+                        }
+                        let sc = match m.uniform_scale {
+                            Some(g) => g,
+                            None => m.block_scales[r * sbpr + (b / 8)],
+                        };
+                        dst_scales.push(sc);
+                        pack_i8_block32(&q, dst_qs);
+                    }
+                }
+            }
+            Self::Q4(m) => {
+                let mut q = [0i8; 32];
+                for r in r0..r1 {
+                    let q_row = &m.qs[r * bpr * 16..(r + 1) * bpr * 16];
+                    let s_row = &m.scales[r * bpr..(r + 1) * bpr];
+                    for b in 0..bpr {
+                        let qb = &q_row[b * 16..(b + 1) * 16];
+                        for j in 0..16 {
+                            q[j] = ((qb[j] & 0x0F) as i8) - 8;
+                            q[j + 16] = ((qb[j] >> 4) as i8) - 8;
+                        }
+                        dst_scales.push(s_row[b]);
+                        pack_i8_block32(&q, dst_qs);
+                    }
+                }
+            }
+            Self::Q5(m) => {
+                let lut = f16_lut();
+                let mut q = [0i8; 32];
+                for r in r0..r1 {
+                    let row_raw = &m.raw[r * bpr * 22..(r + 1) * bpr * 22];
+                    for b in 0..bpr {
+                        let raw = &row_raw[b * 22..(b + 1) * 22];
+                        let d = lut[u16::from_le_bytes([raw[0], raw[1]]) as usize];
+                        let qh = u32::from_le_bytes([raw[2], raw[3], raw[4], raw[5]]);
+                        let qs = &raw[6..22];
+                        for j in 0..16 {
+                            let xh0 = (((qh >> j) & 1) << 4) as u8;
+                            let xh1 = (((qh >> (j + 16)) & 1) << 4) as u8;
+                            q[j] = (((qs[j] & 0x0F) | xh0) as i8) - 16;
+                            q[j + 16] = (((qs[j] >> 4) | xh1) as i8) - 16;
+                        }
+                        dst_scales.push(d);
+                        pack_i8_block32(&q, dst_qs);
+                    }
+                }
+            }
+            Self::Q8(m) => {
+                let mut q = [0i8; 32];
+                for r in r0..r1 {
+                    let q_row = &m.qs[r * cols..(r + 1) * cols];
+                    let s_row = &m.scales[r * bpr..(r + 1) * bpr];
+                    for b in 0..bpr {
+                        q.copy_from_slice(&q_row[b * 32..(b + 1) * 32]);
+                        dst_scales.push(s_row[b]);
+                        pack_i8_block32(&q, dst_qs);
+                    }
+                }
+            }
+            Self::Q4K(m) => {
+                let lut = f16_lut();
+                let sbpr = m.super_blocks_per_row;
+                let mut fbuf1 = [0.0f32; 32];
+                let mut fbuf2 = [0.0f32; 32];
+                for r in r0..r1 {
+                    let row_raw = &m.raw[r * sbpr * 144..(r + 1) * sbpr * 144];
+                    for sb in 0..sbpr {
+                        let raw = &row_raw[sb * 144..(sb + 1) * 144];
+                        let d = lut[u16::from_le_bytes([raw[0], raw[1]]) as usize];
+                        let dmin = lut[u16::from_le_bytes([raw[2], raw[3]]) as usize];
+                        let scales = &raw[4..16];
+                        let qs = &raw[16..144];
+                        for chunk in 0..4 {
+                            let is = chunk * 2;
+                            let (sc1, m1) = get_scale_min_k4(is, scales);
+                            let (sc2, m2) = get_scale_min_k4(is + 1, scales);
+                            let d1 = d * (sc1 as f32);
+                            let min1 = dmin * (m1 as f32);
+                            let d2 = d * (sc2 as f32);
+                            let min2 = dmin * (m2 as f32);
+                            let qb = &qs[chunk * 32..(chunk + 1) * 32];
+                            for l in 0..32 {
+                                fbuf1[l] = d1 * ((qb[l] & 0x0F) as f32) - min1;
+                                fbuf2[l] = d2 * ((qb[l] >> 4) as f32) - min2;
+                            }
+                            quantize_f32_block32_into(&fbuf1, dst_qs, dst_scales);
+                            quantize_f32_block32_into(&fbuf2, dst_qs, dst_scales);
+                        }
+                    }
+                }
+            }
+            Self::Q6K(m) => {
+                let lut = f16_lut();
+                let sbpr = m.super_blocks_per_row;
+                let mut q_buf = [0i8; 256];
+                let mut fbuf = [0.0f32; 32];
+                for r in r0..r1 {
+                    let row_raw = &m.raw[r * sbpr * 210..(r + 1) * sbpr * 210];
+                    for sb in 0..sbpr {
+                        let raw = &row_raw[sb * 210..(sb + 1) * 210];
+                        let ql = &raw[0..128];
+                        let qh = &raw[128..192];
+                        let scales = &raw[192..208];
+                        let d = lut[u16::from_le_bytes([raw[208], raw[209]]) as usize];
+                        for half in 0..2 {
+                            let n = half * 128;
+                            let ql_h = &ql[half * 64..(half + 1) * 64];
+                            let qh_h = &qh[half * 32..(half + 1) * 32];
+                            for l in 0..32 {
+                                q_buf[n + l] = (((ql_h[l] & 0x0F) | (((qh_h[l]) & 3) << 4)) as i8) - 32;
+                                q_buf[n + l + 32] = (((ql_h[l + 32] & 0x0F) | (((qh_h[l] >> 2) & 3) << 4)) as i8) - 32;
+                                q_buf[n + l + 64] = (((ql_h[l] >> 4) | (((qh_h[l] >> 4) & 3) << 4)) as i8) - 32;
+                                q_buf[n + l + 96] = (((ql_h[l + 32] >> 4) | (((qh_h[l] >> 6) & 3) << 4)) as i8) - 32;
+                            }
+                        }
+                        for b32 in 0..8 {
+                            let sc_lo = d * ((scales[b32 * 2] as i8) as f32);
+                            let sc_hi = d * ((scales[b32 * 2 + 1] as i8) as f32);
+                            let off = b32 * 32;
+                            for i in 0..16 {
+                                fbuf[i] = (q_buf[off + i] as f32) * sc_lo;
+                                fbuf[i + 16] = (q_buf[off + 16 + i] as f32) * sc_hi;
+                            }
+                            quantize_f32_block32_into(&fbuf, dst_qs, dst_scales);
+                        }
+                    }
+                }
+            }
+        }
+        (n_rows, cols_pad)
+    }
+}
+
+#[inline]
+fn pack_i8_block32(vals: &[i8; 32], dst_u32: &mut Vec<u32>) {
+    for w in 0..8 {
+        let b0 = vals[w * 4] as u8 as u32;
+        let b1 = vals[w * 4 + 1] as u8 as u32;
+        let b2 = vals[w * 4 + 2] as u8 as u32;
+        let b3 = vals[w * 4 + 3] as u8 as u32;
+        dst_u32.push(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+    }
+}
+
+#[inline]
+fn quantize_f32_block32_into(vals: &[f32; 32], dst_u32: &mut Vec<u32>, dst_scales: &mut Vec<f32>) {
+    let mut amax = 0.0f32;
+    for &v in vals {
+        amax = amax.max(v.abs());
+    }
+    let scale = amax / 127.0;
+    let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+    dst_scales.push(scale);
+    let mut q = [0i8; 32];
+    for i in 0..32 {
+        q[i] = (vals[i] * inv).round().clamp(-127.0, 127.0) as i8;
+    }
+    pack_i8_block32(&q, dst_u32);
+}
+
+/// Export rows `[row_start..row_end]` of an `F16` embedding matrix into uniform GPU `Q8_32`.
+pub fn export_f16_q8_32_range(
+    f16_bits: &[u16],
+    rows: usize,
+    cols: usize,
+    row_start: usize,
+    row_end: usize,
+    dst_qs: &mut Vec<u32>,
+    dst_scales: &mut Vec<f32>,
+) -> (usize, usize) {
+    let lut = f16_lut();
+    let r0 = row_start.min(rows);
+    let r1 = row_end.min(rows).max(r0);
+    let n_rows = r1 - r0;
+    let bpr = cols.div_ceil(Q32_BLOCK);
+    dst_qs.clear();
+    dst_scales.clear();
+    dst_qs.reserve(n_rows * bpr * 8);
+    dst_scales.reserve(n_rows * bpr);
+    let mut fbuf = [0.0f32; 32];
+    for r in r0..r1 {
+        let row = &f16_bits[r * cols..(r + 1) * cols];
+        for b in 0..bpr {
+            let c0 = b * 32;
+            for i in 0..32 {
+                fbuf[i] = if c0 + i < cols { lut[row[c0 + i] as usize] } else { 0.0 };
+            }
+            quantize_f32_block32_into(&fbuf, dst_qs, dst_scales);
+        }
+    }
+    (n_rows, bpr * Q32_BLOCK)
 }
 
 pub const TILE_ROWS: usize = 32;
@@ -4314,5 +4607,90 @@ mod tests {
         assert!(cos(&y_fp, &y_q4k) > 0.996, "Q4_K GEMV cosine too low: {}", cos(&y_fp, &y_q4k));
         assert!(cos(&y_fp, &y_q6k) > 0.9995, "Q6_K GEMV cosine too low: {}", cos(&y_fp, &y_q6k));
         assert!(cos(&y_fp, &y_q8) > 0.9995, "Q8_0 GEMV cosine too low: {}", cos(&y_fp, &y_q8));
+    }
+
+    #[test]
+    fn export_q8_32_matches_all_six_quant_formats() {
+        let rows = 64usize;
+        let cols = 512usize;
+        let x = synthetic_fp32_weights(1, cols, 1.0, 4242);
+        let w_f32 = synthetic_fp32_weights(rows, cols, 0.2, 1337);
+        let (tm, _) = quantize_absmean(&w_f32, rows, cols);
+
+        let eval_q8_32 = |qs: &[u32], scales: &[f32], n_rows: usize, c_pad: usize| -> Vec<f32> {
+            let bpr = c_pad / 32;
+            let mut out = vec![0.0f32; n_rows];
+            for r in 0..n_rows {
+                let mut sum = 0.0f32;
+                for b in 0..bpr {
+                    let sc = scales[r * bpr + b];
+                    let w_base = (r * bpr + b) * 8;
+                    let mut bsum = 0.0f32;
+                    for w in 0..8 {
+                        let word = qs[w_base + w];
+                        let q0 = ((word as i32) << 24) >> 24;
+                        let q1 = ((word as i32) << 16) >> 24;
+                        let q2 = ((word as i32) << 8) >> 24;
+                        let q3 = (word as i32) >> 24;
+                        let c0 = b * 32 + w * 4;
+                        bsum += (q0 as f32) * x[c0]
+                            + (q1 as f32) * x[c0 + 1]
+                            + (q2 as f32) * x[c0 + 2]
+                            + (q3 as f32) * x[c0 + 3];
+                    }
+                    sum += bsum * sc;
+                }
+                out[r] = sum;
+            }
+            out
+        };
+        let cos = |a: &[f32], b: &[f32]| -> f64 {
+            let (mut d, mut n1, mut n2) = (0.0f64, 0.0f64, 0.0f64);
+            for (u, v) in a.iter().zip(b.iter()) {
+                d += (*u as f64) * (*v as f64);
+                n1 += (*u as f64).powi(2);
+                n2 += (*v as f64).powi(2);
+            }
+            d / (n1.sqrt() * n2.sqrt())
+        };
+
+        let pool = TmacPool::new(2);
+        let layers: [(&str, LinearLayer); 6] = [
+            ("Tmac", LinearLayer::Tmac(TmacMatrix::from_ternary(&tm))),
+            ("Q4_0", LinearLayer::Q4(Q4Matrix::from_q4_0_bytes(&crate::gguf::quantize_row_q4_0(&w_f32), rows, cols))),
+            ("Q5_0", LinearLayer::Q5(Q5Matrix::from_q5_0_bytes(&crate::gguf::quantize_row_q5_0(&w_f32), rows, cols))),
+            ("Q4_K", LinearLayer::Q4K(Q4KMatrix::from_q4_k_bytes(&crate::gguf::quantize_row_q4_k(&w_f32), rows, cols))),
+            ("Q6_K", LinearLayer::Q6K(Q6KMatrix::from_q6_k_bytes(&crate::gguf::quantize_row_q6_k(&w_f32), rows, cols))),
+            ("Q8_0", LinearLayer::Q8(Q8Matrix::from_q8_0_bytes(&crate::gguf::quantize_row_q8_0(&w_f32), rows, cols))),
+        ];
+        let mut qs = Vec::new();
+        let mut scales = Vec::new();
+        for (name, layer) in &layers {
+            let mut y_cpu = vec![0.0f32; rows];
+            match layer {
+                LinearLayer::Tmac(m) => pool.gemv(m, &x, &mut y_cpu),
+                LinearLayer::Q4(m) => pool.gemv_q4_mat(m, &x, &mut y_cpu),
+                LinearLayer::Q5(m) => pool.gemv_q5_mat(m, &x, &mut y_cpu),
+                LinearLayer::Q4K(m) => pool.gemv_q4k_mat(m, &x, &mut y_cpu),
+                LinearLayer::Q6K(m) => pool.gemv_q6k_mat(m, &x, &mut y_cpu),
+                LinearLayer::Q8(m) => pool.gemv_q8_mat(m, &x, &mut y_cpu),
+            }
+            let (nr, cp) = layer.export_q8_32_range(0, rows, &mut qs, &mut scales);
+            assert_eq!((nr, cp), (rows, cols));
+            let y_gpu = eval_q8_32(&qs, &scales, nr, cp);
+            let c = cos(&y_cpu, &y_gpu);
+            assert!(c > 0.9995, "Q8_32 GPU export parity failed for {name}: cos={c}");
+        }
+        // Verify chunked row export (e.g. split lm_head halves) matches full export
+        let f16_w: Vec<u16> = w_f32.iter().map(|&v| crate::gguf::f32_to_f16(v)).collect();
+        let q8_emb = Q8EmbeddingTable::from_f16_bits(&f16_w, rows, cols);
+        let mut y_emb = vec![0.0f32; rows];
+        pool.gemv_q8(&q8_emb, &x, &mut y_emb);
+        let (nr1, cp1) = q8_emb.export_q8_32_range(0, 32, &mut qs, &mut scales);
+        let y_g1 = eval_q8_32(&qs, &scales, nr1, cp1);
+        let (nr2, cp2) = q8_emb.export_q8_32_range(32, 64, &mut qs, &mut scales);
+        let y_g2 = eval_q8_32(&qs, &scales, nr2, cp2);
+        let y_cat: Vec<f32> = y_g1.into_iter().chain(y_g2).collect();
+        assert!(cos(&y_emb, &y_cat) > 0.9998, "Chunked Q8EmbeddingTable export mismatch");
     }
 }

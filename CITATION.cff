@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "If you use bitnet-tryte in research or software, please cite it as below."
 type: software
 title: "bitnet-tryte: Zero-Dependency Pure-Rust 1.58-Bit BitNet & Universal GGUF Inference Engine"
-version: 0.8.0
+version: 0.9.0
 doi: "10.5281/zenodo.25087354"
 date-released: 2026-12-11
 license: MIT
@@ -10,11 +10,11 @@ repository-code: "https://github.com/Blobicue/bitnet-tryte"
 url: "https://blobicue.github.io/bitnet-tryte/"
 abstract: >-
   Zero-dependency pure-Rust 1.58-bit balanced-ternary BitNet and universal GGUF
-  (I2_S, TQ1_0, TQ2_0, Q4_K, Q6_K, Q5_0, Q4_0, Q8_0) LLM engine with Ollama-style
-  one-command model presets (pull/run/serve), constrained RFC-8259 JSON mode
-  (response_format: json_object), triple-arch SIMD (ARM64 NEON, x86_64 AVX2, WASM
-  simd128), batched K-quant prefill, browser Web Worker LLM chat, WebGPU WGSL
-  ternary shaders, embedded dark-mode Web Chat workbench, and Tryte-VM parity.
+  (I2_S, TQ1_0, TQ2_0, Q4_K, Q6_K, Q5_0, Q4_0, Q8_0) LLM engine with full-model
+  browser WebGPU WGSL compute shaders (78.3 tok/s on SmolLM2-135M) and automatic
+  WASM simd128 fallback, Ollama-style one-command model presets (pull/run/serve),
+  constrained RFC-8259 JSON mode, triple-arch SIMD (ARM64 NEON, x86_64 AVX2, WASM
+  simd128), batched K-quant prefill, embedded Web Chat workbench, and Tryte-VM parity.
 authors:
   - family-names: "Cruise"
     given-names: "Owen"

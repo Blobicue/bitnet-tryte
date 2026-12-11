@@ -1,0 +1,1043 @@
+// Zero-dependency WebGPU WGSL Full-Model Transformer Engine for bitnet-tryte (v0.9.0)
+// Runs full causal Transformers (BitNet TQ1_0/I2_S, Q4_K_M, Q5_0, Q6_K, Q4_0, Q8_0)
+// directly on the browser GPU via 7 compact WGSL compute shaders + unified Q8_32 weights.
+'use strict';
+
+(function (globalScope) {
+  const WGSL_EMBED_Q8 = /* wgsl */ `
+struct EmbedCfg {
+  cols: u32,
+  bpr: u32,
+  _p0: u32,
+  _p1: u32,
+};
+struct StepParams {
+  row_local: u32,
+  pos: u32,
+  seq_len: u32,
+  _pad: u32,
+};
+@group(0) @binding(0) var<storage, read> qs: array<u32>;
+@group(0) @binding(1) var<storage, read> scales: array<f32>;
+@group(0) @binding(2) var<storage, read_write> out_x: array<f32>;
+@group(0) @binding(3) var<uniform> cfg: EmbedCfg;
+@group(0) @binding(4) var<uniform> step: StepParams;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let col = gid.x;
+  if (col >= cfg.cols) { return; }
+  let blk = col >> 5u;
+  let in_blk = col & 31u;
+  let word_idx = (step.row_local * cfg.bpr + blk) * 8u + (in_blk >> 2u);
+  let byte_lane = in_blk & 3u;
+  let shift = 24u - byte_lane * 8u;
+  let q = (bitcast<i32>(qs[word_idx]) << shift) >> 24u;
+  let sc = scales[step.row_local * cfg.bpr + blk];
+  out_x[col] = f32(q) * sc;
+}
+`;
+
+  const WGSL_RMSNORM = /* wgsl */ `
+struct NormCfg {
+  n: u32,
+  eps: f32,
+  _p0: u32,
+  _p1: u32,
+};
+@group(0) @binding(0) var<storage, read> x_in: array<f32>;
+@group(0) @binding(1) var<storage, read> weight: array<f32>;
+@group(0) @binding(2) var<storage, read_write> x_out: array<f32>;
+@group(0) @binding(3) var<uniform> cfg: NormCfg;
+
+var<workgroup> sdata: array<f32, 128>;
+
+@compute @workgroup_size(128)
+fn main(@builtin(local_invocation_id) lid_v: vec3<u32>) {
+  let lid = lid_v.x;
+  var sum_sq: f32 = 0.0;
+  var i = lid;
+  while (i < cfg.n) {
+    let v = x_in[i];
+    sum_sq += v * v;
+    i += 128u;
+  }
+  sdata[lid] = sum_sq;
+  workgroupBarrier();
+
+  var stride = 64u;
+  while (stride > 0u) {
+    if (lid < stride) {
+      sdata[lid] += sdata[lid + stride];
+    }
+    workgroupBarrier();
+    stride = stride >> 1u;
+  }
+
+  let inv_rms = inverseSqrt(sdata[0] / f32(cfg.n) + cfg.eps);
+  i = lid;
+  while (i < cfg.n) {
+    x_out[i] = x_in[i] * inv_rms * weight[i];
+    i += 128u;
+  }
+}
+`;
+
+  const WGSL_MATVEC_Q8 = /* wgsl */ `
+struct MatCfg {
+  rows: u32,
+  cols: u32,
+  bpr: u32,
+  out_offset: u32,
+  has_bias: u32,
+  _p0: u32,
+  _p1: u32,
+  _p2: u32,
+};
+@group(0) @binding(0) var<storage, read> qs: array<u32>;
+@group(0) @binding(1) var<storage, read> scales: array<f32>;
+@group(0) @binding(2) var<storage, read> x_in: array<f32>;
+@group(0) @binding(3) var<storage, read> bias: array<f32>;
+@group(0) @binding(4) var<storage, read_write> out_y: array<f32>;
+@group(0) @binding(5) var<uniform> cfg: MatCfg;
+
+var<workgroup> sdata: array<f32, 64>;
+
+@compute @workgroup_size(64)
+fn main(
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(local_invocation_id) lid_v: vec3<u32>
+) {
+  let r = wid.x;
+  let lid = lid_v.x;
+  var acc: f32 = 0.0;
+  if (r < cfg.rows) {
+    let words_per_row = cfg.bpr * 8u;
+    let row_blk_base = r * cfg.bpr;
+    let row_word_base = row_blk_base * 8u;
+    var w = lid;
+    while (w < words_per_row) {
+      let blk = w >> 3u;
+      let sc = scales[row_blk_base + blk];
+      let word = bitcast<i32>(qs[row_word_base + w]);
+      let q0 = f32((word << 24u) >> 24u);
+      let q1 = f32((word << 16u) >> 24u);
+      let q2 = f32((word << 8u) >> 24u);
+      let q3 = f32(word >> 24u);
+      let c0 = w << 2u;
+      let xv = vec4<f32>(x_in[c0], x_in[c0 + 1u], x_in[c0 + 2u], x_in[c0 + 3u]);
+      acc += dot(vec4<f32>(q0, q1, q2, q3), xv) * sc;
+      w += 64u;
+    }
+  }
+  sdata[lid] = acc;
+  workgroupBarrier();
+
+  var stride = 32u;
+  while (stride > 0u) {
+    if (lid < stride) {
+      sdata[lid] += sdata[lid + stride];
+    }
+    workgroupBarrier();
+    stride = stride >> 1u;
+  }
+
+  if (lid == 0u && r < cfg.rows) {
+    var total = sdata[0];
+    if (cfg.has_bias != 0u) {
+      total += bias[r];
+    }
+    out_y[cfg.out_offset + r] = total;
+  }
+}
+`;
+
+  const WGSL_ROPE_KV = /* wgsl */ `
+struct RopeCfg {
+  n_heads: u32,
+  n_kv_heads: u32,
+  head_dim: u32,
+  neox: u32,
+};
+struct StepParams {
+  row_local: u32,
+  pos: u32,
+  seq_len: u32,
+  _pad: u32,
+};
+@group(0) @binding(0) var<storage, read_write> q_buf: array<f32>;
+@group(0) @binding(1) var<storage, read> k_buf: array<f32>;
+@group(0) @binding(2) var<storage, read> v_buf: array<f32>;
+@group(0) @binding(3) var<storage, read_write> k_cache: array<f32>;
+@group(0) @binding(4) var<storage, read_write> v_cache: array<f32>;
+@group(0) @binding(5) var<storage, read> inv_freqs: array<f32>;
+@group(0) @binding(6) var<uniform> cfg: RopeCfg;
+@group(0) @binding(7) var<uniform> step: StepParams;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let half = cfg.head_dim >> 1u;
+  let q_pairs = cfg.n_heads * half;
+  let kv_pairs = cfg.n_kv_heads * half;
+  let idx = gid.x;
+  if (idx >= q_pairs + kv_pairs) { return; }
+
+  if (idx < q_pairs) {
+    let h = idx / half;
+    let i = idx % half;
+    let angle = f32(step.pos) * inv_freqs[i];
+    let c = cos(angle);
+    let s = sin(angle);
+    let base = h * cfg.head_dim;
+    var i0: u32;
+    var i1: u32;
+    if (cfg.neox != 0u) {
+      i0 = base + i;
+      i1 = base + half + i;
+    } else {
+      i0 = base + 2u * i;
+      i1 = i0 + 1u;
+    }
+    let v0 = q_buf[i0];
+    let v1 = q_buf[i1];
+    q_buf[i0] = v0 * c - v1 * s;
+    q_buf[i1] = v0 * s + v1 * c;
+  } else {
+    let rem = idx - q_pairs;
+    let kh = rem / half;
+    let i = rem % half;
+    let angle = f32(step.pos) * inv_freqs[i];
+    let c = cos(angle);
+    let s = sin(angle);
+    let base = kh * cfg.head_dim;
+    var i0: u32;
+    var i1: u32;
+    if (cfg.neox != 0u) {
+      i0 = base + i;
+      i1 = base + half + i;
+    } else {
+      i0 = base + 2u * i;
+      i1 = i0 + 1u;
+    }
+    let k0 = k_buf[i0];
+    let k1 = k_buf[i1];
+    let kv_dim = cfg.n_kv_heads * cfg.head_dim;
+    let dst_base = step.pos * kv_dim;
+    k_cache[dst_base + i0] = k0 * c - k1 * s;
+    k_cache[dst_base + i1] = k0 * s + k1 * c;
+    v_cache[dst_base + i0] = v_buf[i0];
+    v_cache[dst_base + i1] = v_buf[i1];
+  }
+}
+`;
+
+  const WGSL_GQA_ATTN = /* wgsl */ `
+struct AttnCfg {
+  n_heads: u32,
+  n_kv_heads: u32,
+  head_dim: u32,
+  max_seq: u32,
+};
+struct StepParams {
+  row_local: u32,
+  pos: u32,
+  seq_len: u32,
+  _pad: u32,
+};
+@group(0) @binding(0) var<storage, read> q_buf: array<f32>;
+@group(0) @binding(1) var<storage, read> k_cache: array<f32>;
+@group(0) @binding(2) var<storage, read> v_cache: array<f32>;
+@group(0) @binding(3) var<storage, read_write> scores: array<f32>;
+@group(0) @binding(4) var<storage, read_write> attn_out: array<f32>;
+@group(0) @binding(5) var<uniform> cfg: AttnCfg;
+@group(0) @binding(6) var<uniform> step: StepParams;
+
+var<workgroup> sdata: array<f32, 64>;
+
+@compute @workgroup_size(64)
+fn main(
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(local_invocation_id) lid_v: vec3<u32>
+) {
+  let h = wid.x;
+  let lid = lid_v.x;
+  let seq_len = step.seq_len;
+  let hd = cfg.head_dim;
+  let kv_group = cfg.n_heads / cfg.n_kv_heads;
+  let kv_h = h / kv_group;
+  let kv_dim = cfg.n_kv_heads * hd;
+  let q_off = h * hd;
+  let kv_off = kv_h * hd;
+  let score_base = h * cfg.max_seq;
+  let inv_sqrt_hd = inverseSqrt(f32(hd));
+
+  // Phase 1: Q·K^T / sqrt(hd) and max score across 0..seq_len
+  var local_max: f32 = -1e30;
+  var t = lid;
+  while (t < seq_len) {
+    let k_base = t * kv_dim + kv_off;
+    var dot_v: f32 = 0.0;
+    var d = 0u;
+    while (d < hd) {
+      dot_v += q_buf[q_off + d] * k_cache[k_base + d];
+      d += 1u;
+    }
+    let sc = dot_v * inv_sqrt_hd;
+    scores[score_base + t] = sc;
+    local_max = max(local_max, sc);
+    t += 64u;
+  }
+  sdata[lid] = local_max;
+  workgroupBarrier();
+
+  var stride = 32u;
+  while (stride > 0u) {
+    if (lid < stride) {
+      sdata[lid] = max(sdata[lid], sdata[lid + stride]);
+    }
+    workgroupBarrier();
+    stride = stride >> 1u;
+  }
+  let max_s = sdata[0];
+
+  // Phase 2: exp(s - max) and sum
+  var local_sum: f32 = 0.0;
+  t = lid;
+  while (t < seq_len) {
+    let e = exp(scores[score_base + t] - max_s);
+    scores[score_base + t] = e;
+    local_sum += e;
+    t += 64u;
+  }
+  sdata[lid] = local_sum;
+  workgroupBarrier();
+
+  stride = 32u;
+  while (stride > 0u) {
+    if (lid < stride) {
+      sdata[lid] += sdata[lid + stride];
+    }
+    workgroupBarrier();
+    stride = stride >> 1u;
+  }
+  let inv_sum = 1.0 / max(sdata[0], 1e-20);
+
+  // Phase 3: Weighted sum of V
+  var d = lid;
+  while (d < hd) {
+    var acc: f32 = 0.0;
+    var ti = 0u;
+    while (ti < seq_len) {
+      let w = scores[score_base + ti] * inv_sum;
+      acc += w * v_cache[ti * kv_dim + kv_off + d];
+      ti += 1u;
+    }
+    attn_out[q_off + d] = acc;
+    d += 64u;
+  }
+}
+`;
+
+  const WGSL_FFN_ACT_MUL = /* wgsl */ `
+struct ActCfg {
+  n: u32,
+  use_relu2: u32,
+  _p0: u32,
+  _p1: u32,
+};
+@group(0) @binding(0) var<storage, read_write> gate: array<f32>;
+@group(0) @binding(1) var<storage, read> up: array<f32>;
+@group(0) @binding(2) var<uniform> cfg: ActCfg;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= cfg.n) { return; }
+  let g = gate[i];
+  var act: f32;
+  if (cfg.use_relu2 != 0u) {
+    let r = max(g, 0.0);
+    act = r * r;
+  } else {
+    act = g / (1.0 + exp(-g));
+  }
+  gate[i] = act * up[i];
+}
+`;
+
+  const WGSL_VEC_ADD = /* wgsl */ `
+struct AddCfg {
+  n: u32,
+  _p0: u32,
+  _p1: u32,
+  _p2: u32,
+};
+@group(0) @binding(0) var<storage, read_write> x_buf: array<f32>;
+@group(0) @binding(1) var<storage, read> y_buf: array<f32>;
+@group(0) @binding(2) var<uniform> cfg: AddCfg;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= cfg.n) { return; }
+  x_buf[i] = x_buf[i] + y_buf[i];
+}
+`;
+
+  // Exact same sampling algorithm as Rust `sample_token` (repeat penalty, greedy / top-k / top-p).
+  function sampleTokenJs(logits, recent, temp, topK, topP, repeatPenalty, rngState) {
+    const n = logits.length;
+    const penSet = new Set();
+    const start = Math.max(0, recent.length - 64);
+    for (let i = start; i < recent.length; i++) {
+      penSet.add(recent[i]);
+    }
+    if (temp <= 1e-6) {
+      let bestId = 0;
+      let bestVal = -Infinity;
+      for (let i = 0; i < n; i++) {
+        let v = logits[i];
+        if (repeatPenalty !== 1.0 && penSet.has(i)) {
+          v = v > 0 ? v / repeatPenalty : v * repeatPenalty;
+        }
+        if (v > bestVal) {
+          bestVal = v;
+          bestId = i;
+        }
+      }
+      return { token: bestId, rng: rngState };
+    }
+
+    // Find top-K candidates cleanly without sorting full 150k vocab
+    const k = Math.max(1, Math.min(topK || 40, n));
+    const topIds = new Int32Array(k);
+    const topVals = new Float32Array(k);
+    topVals.fill(-Infinity);
+    let minPos = 0;
+    let minVal = -Infinity;
+    for (let i = 0; i < n; i++) {
+      let v = logits[i];
+      if (repeatPenalty !== 1.0 && penSet.has(i)) {
+        v = v > 0 ? v / repeatPenalty : v * repeatPenalty;
+      }
+      if (v > minVal) {
+        topIds[minPos] = i;
+        topVals[minPos] = v;
+        minPos = 0;
+        minVal = topVals[0];
+        for (let j = 1; j < k; j++) {
+          if (topVals[j] < minVal) {
+            minVal = topVals[j];
+            minPos = j;
+          }
+        }
+      }
+    }
+
+    // Sort top-K descending
+    const pairs = [];
+    for (let j = 0; j < k; j++) {
+      if (topVals[j] > -Infinity) pairs.push([topIds[j], topVals[j]]);
+    }
+    pairs.sort((a, b) => b[1] - a[1]);
+    const maxV = pairs[0][1];
+    const invT = 1.0 / temp;
+    let sumP = 0.0;
+    for (let j = 0; j < pairs.length; j++) {
+      const p = Math.exp((pairs[j][1] - maxV) * invT);
+      pairs[j][1] = p;
+      sumP += p;
+    }
+    // Nucleus (top-p) truncation
+    let cum = 0.0;
+    let cut = pairs.length;
+    const pLim = topP || 0.9;
+    for (let j = 0; j < pairs.length; j++) {
+      pairs[j][1] /= sumP;
+      cum += pairs[j][1];
+      if (cum >= pLim) {
+        cut = j + 1;
+        break;
+      }
+    }
+    let norm = 0.0;
+    for (let j = 0; j < cut; j++) norm += pairs[j][1];
+
+    // xorshift64* (BigInt so it matches Rust u64 cleanly)
+    let x = BigInt(rngState || 42);
+    x ^= x >> 12n;
+    x ^= (x << 25n) & 0xffffffffffffffffn;
+    x ^= x >> 27n;
+    const u = Number(((x * 2685821657736338717n) & 0xffffffffffffffffn) >> 11n) / 9007199254740992.0;
+
+    let acc = 0.0;
+    let chosen = pairs[0][0];
+    for (let j = 0; j < cut; j++) {
+      acc += pairs[j][1] / norm;
+      if (u <= acc) {
+        chosen = pairs[j][0];
+        break;
+      }
+    }
+    return { token: chosen, rng: x };
+  }
+
+  class WebGpuLlmEngine {
+    constructor(device, adapterInfo) {
+      this.device = device;
+      this.adapterInfo = adapterInfo || 'WebGPU';
+      this.buffers = [];
+      this.meta = null;
+      this.maxSeq = 1024;
+      this.cachedTokens = [];
+      this.vramBytes = 0;
+      this.pipelines = null;
+    }
+
+    static async probe() {
+      if (typeof navigator === 'undefined' || !navigator.gpu) {
+        return { available: false, reason: 'navigator.gpu unavailable in Worker' };
+      }
+      try {
+        const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+        if (!adapter) {
+          return { available: false, reason: 'No WebGPU adapter found' };
+        }
+        const maxBuf = Math.min(adapter.limits.maxBufferSize || 268435456, 1073741824);
+        const maxBind = Math.min(adapter.limits.maxStorageBufferBindingSize || 134217728, 536870912);
+        const device = await adapter.requestDevice({
+          requiredLimits: {
+            maxBufferSize: maxBuf,
+            maxStorageBufferBindingSize: maxBind,
+          },
+        });
+        let name = 'WebGPU GPU';
+        try {
+          const info = adapter.info || (adapter.requestAdapterInfo ? await adapter.requestAdapterInfo() : null);
+          if (info) {
+            const parts = [info.vendor, info.architecture, info.description].filter(Boolean);
+            if (parts.length) name = parts.join(' ');
+          }
+        } catch (_) {}
+        return { available: true, device, adapterName: name, maxStorageBinding: maxBind };
+      } catch (err) {
+        return { available: false, reason: String(err && err.message ? err.message : err) };
+      }
+    }
+
+    _trackBuffer(buf) {
+      this.buffers.push(buf);
+      this.vramBytes += buf.size;
+      return buf;
+    }
+
+    _makeStorageBuffer(byteLength, usage) {
+      const aligned = Math.max(16, (byteLength + 3) & ~3);
+      return this._trackBuffer(this.device.createBuffer({
+        size: aligned,
+        usage: usage || (GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST),
+      }));
+    }
+
+    _uploadTypedArray(typedArr, usage) {
+      const byteLen = Math.max(16, (typedArr.byteLength + 3) & ~3);
+      const buf = this._trackBuffer(this.device.createBuffer({
+        size: byteLen,
+        usage: usage || (GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST),
+      }));
+      this.device.queue.writeBuffer(buf, 0, typedArr.buffer, typedArr.byteOffset, typedArr.byteLength);
+      return buf;
+    }
+
+    _makeUniformU32(u32List) {
+      const arr = new Uint32Array(u32List);
+      return this._uploadTypedArray(arr, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+    }
+
+    _makeUniformMixed(u32AndF32) {
+      const ab = new ArrayBuffer(16);
+      const u32 = new Uint32Array(ab);
+      const f32 = new Float32Array(ab);
+      u32[0] = u32AndF32.u0 >>> 0;
+      f32[1] = u32AndF32.f1;
+      u32[2] = (u32AndF32.u2 || 0) >>> 0;
+      u32[3] = (u32AndF32.u3 || 0) >>> 0;
+      return this._uploadTypedArray(u32, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+    }
+
+    async _initPipelines() {
+      if (this.pipelines) return;
+      const d = this.device;
+      d.pushErrorScope('validation');
+      const mk = (code) => d.createComputePipeline({
+        layout: 'auto',
+        compute: { module: d.createShaderModule({ code }), entryPoint: 'main' },
+      });
+      this.pipelines = {
+        embed: mk(WGSL_EMBED_Q8),
+        rmsnorm: mk(WGSL_RMSNORM),
+        matvec: mk(WGSL_MATVEC_Q8),
+        ropeKv: mk(WGSL_ROPE_KV),
+        gqa: mk(WGSL_GQA_ATTN),
+        ffnAct: mk(WGSL_FFN_ACT_MUL),
+        vecAdd: mk(WGSL_VEC_ADD),
+      };
+      const err = await d.popErrorScope();
+      if (err) {
+        throw new Error('WGSL pipeline validation error: ' + err.message);
+      }
+    }
+
+    _uploadStagedQ8Matrix(wasm, readJsonFn, extraMeta) {
+      const info = readJsonFn();
+      if (info.error) throw new Error(info.error);
+      const qsPtr = wasm.wasm_gpu_u32_ptr();
+      const qsLen = wasm.wasm_gpu_u32_len();
+      const scPtr = wasm.wasm_gpu_f32_ptr();
+      const scLen = wasm.wasm_gpu_f32_len();
+      const qsView = new Uint32Array(wasm.memory.buffer, qsPtr, qsLen);
+      const scView = new Float32Array(wasm.memory.buffer, scPtr, scLen);
+      const qsBuf = this._uploadTypedArray(qsView);
+      const scBuf = this._uploadTypedArray(scView);
+      return {
+        rows: info.rows,
+        cols: info.cols,
+        bpr: info.cols / 32,
+        qsBuf,
+        scBuf,
+        ...(extraMeta || {}),
+      };
+    }
+
+    _uploadStagedF32Vec(wasm, len) {
+      if (!len) return null;
+      const ptr = wasm.wasm_gpu_f32_ptr();
+      const view = new Float32Array(wasm.memory.buffer, ptr, len);
+      return this._uploadTypedArray(view);
+    }
+
+    _buildMatvecBindGroup(mat, xBuf, biasBuf, outBuf, outOffset) {
+      const cfgBuf = this._makeUniformU32([
+        mat.rows, mat.cols, mat.bpr, outOffset || 0,
+        biasBuf ? 1 : 0, 0, 0, 0,
+      ]);
+      const bg = this.device.createBindGroup({
+        layout: this.pipelines.matvec.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: mat.qsBuf } },
+          { binding: 1, resource: { buffer: mat.scBuf } },
+          { binding: 2, resource: { buffer: xBuf } },
+          { binding: 3, resource: { buffer: biasBuf || this.zeroBiasBuf } },
+          { binding: 4, resource: { buffer: outBuf } },
+          { binding: 5, resource: { buffer: cfgBuf } },
+        ],
+      });
+      return { bg, rows: mat.rows };
+    }
+
+    _buildRmsNormBindGroup(xInBuf, wBuf, xOutBuf, n, eps) {
+      const cfgBuf = this._makeUniformMixed({ u0: n, f1: eps });
+      return this.device.createBindGroup({
+        layout: this.pipelines.rmsnorm.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: xInBuf } },
+          { binding: 1, resource: { buffer: wBuf } },
+          { binding: 2, resource: { buffer: xOutBuf } },
+          { binding: 3, resource: { buffer: cfgBuf } },
+        ],
+      });
+    }
+
+    async loadFromWasm(wasm, readJsonFn, onProgress) {
+      this.destroy();
+      await this._initPipelines();
+
+      wasm.wasm_gpu_model_meta();
+      const meta = readJsonFn();
+      if (meta.error) throw new Error(meta.error);
+      this.meta = meta;
+      const { n_layers, d_model, n_heads, n_kv_heads, d_ff, vocab_size, rms_eps, use_relu2, neox_rope } = meta;
+      const head_dim = d_model / n_heads;
+      const kv_dim = n_kv_heads * head_dim;
+      const d_pad = Math.ceil(d_model / 32) * 32;
+      const dff_pad = Math.ceil(d_ff / 32) * 32;
+      this.maxSeq = n_layers >= 24 ? 1024 : 2048;
+
+      const d = this.device;
+      d.pushErrorScope('validation');
+
+      // Reusable dummy bias buffer (16 bytes) and step uniform buffer (16 bytes)
+      this.zeroBiasBuf = this._uploadTypedArray(new Float32Array(4));
+      this.stepUniformBuf = this._trackBuffer(d.createBuffer({
+        size: 16,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      }));
+
+      // Reusable activation scratch buffers
+      const rw = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
+      this.xBuf = this._makeStorageBuffer(d_pad * 4, rw);
+      this.xnBuf = this._makeStorageBuffer(d_pad * 4, rw);
+      this.qBuf = this._makeStorageBuffer(d_pad * 4, rw);
+      this.kBuf = this._makeStorageBuffer(Math.max(kv_dim, 32) * 4, rw);
+      this.vBuf = this._makeStorageBuffer(Math.max(kv_dim, 32) * 4, rw);
+      this.attnBuf = this._makeStorageBuffer(d_pad * 4, rw);
+      this.attnNBuf = this._makeStorageBuffer(d_pad * 4, rw);
+      this.projBuf = this._makeStorageBuffer(d_pad * 4, rw);
+      this.gateBuf = this._makeStorageBuffer(dff_pad * 4, rw);
+      this.upBuf = this._makeStorageBuffer(dff_pad * 4, rw);
+      this.ffNBuf = this._makeStorageBuffer(dff_pad * 4, rw);
+      this.scoresBuf = this._makeStorageBuffer(n_heads * this.maxSeq * 4, rw);
+      this.logitsBuf = this._makeStorageBuffer(vocab_size * 4, rw);
+      this.logitsReadBuf = this._trackBuffer(d.createBuffer({
+        size: vocab_size * 4,
+        usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+      }));
+
+      // Upload RoPE inv_freqs and output_norm
+      const invLen = wasm.wasm_gpu_stage_inv_freqs();
+      this.invFreqsBuf = this._uploadStagedF32Vec(wasm, invLen);
+      const onLen = wasm.wasm_gpu_stage_output_norm();
+      const outNormBuf = this._uploadStagedF32Vec(wasm, onLen);
+      this.outNormBg = this._buildRmsNormBindGroup(this.xBuf, outNormBuf, this.xnBuf, d_model, rms_eps);
+
+      // Shared configs for RoPE, GQA, FFN activation, residual add
+      const ropeCfgBuf = this._makeUniformU32([n_heads, n_kv_heads, head_dim, neox_rope ? 1 : 0]);
+      const attnCfgBuf = this._makeUniformU32([n_heads, n_kv_heads, head_dim, this.maxSeq]);
+      const actCfgBuf = this._makeUniformU32([d_ff, use_relu2 ? 1 : 0, 0, 0]);
+      const addCfgBuf = this._makeUniformU32([d_model, 0, 0, 0]);
+
+      this.ffnActBg = d.createBindGroup({
+        layout: this.pipelines.ffnAct.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: this.gateBuf } },
+          { binding: 1, resource: { buffer: this.upBuf } },
+          { binding: 2, resource: { buffer: actCfgBuf } },
+        ],
+      });
+      this.vecAddBg = d.createBindGroup({
+        layout: this.pipelines.vecAdd.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: this.xBuf } },
+          { binding: 1, resource: { buffer: this.projBuf } },
+          { binding: 2, resource: { buffer: addCfgBuf } },
+        ],
+      });
+
+      // Chunked token_embd upload (strictly <= 48 MiB and <= 32768 rows per chunk -> safe on EVERY GPU!)
+      const maxChunkBytes = 48 * 1024 * 1024;
+      const chunkRows = Math.max(1024, Math.min(32768, Math.floor(maxChunkBytes / Math.max(d_pad, 1))));
+      this.embedChunks = [];
+      for (let r0 = 0; r0 < vocab_size; r0 += chunkRows) {
+        const r1 = Math.min(vocab_size, r0 + chunkRows);
+        wasm.wasm_gpu_stage_embed_chunk(r0, r1);
+        const mat = this._uploadStagedQ8Matrix(wasm, readJsonFn, { rowStart: r0 });
+        const embCfg = this._makeUniformU32([d_model, mat.bpr, 0, 0]);
+        const embedBg = d.createBindGroup({
+          layout: this.pipelines.embed.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: mat.qsBuf } },
+            { binding: 1, resource: { buffer: mat.scBuf } },
+            { binding: 2, resource: { buffer: this.xBuf } },
+            { binding: 3, resource: { buffer: embCfg } },
+            { binding: 4, resource: { buffer: this.stepUniformBuf } },
+          ],
+        });
+        this.embedChunks.push({ mat, rowStart: r0, rows: mat.rows, embedBg });
+      }
+
+      // lm_head: reuse embedChunks when tied (0 extra VRAM!), else upload untied chunks
+      this.lmHeadOps = [];
+      if (!meta.has_untied_lm_head) {
+        for (const ch of this.embedChunks) {
+          this.lmHeadOps.push(this._buildMatvecBindGroup(ch.mat, this.xnBuf, null, this.logitsBuf, ch.rowStart));
+        }
+      } else {
+        for (let r0 = 0; r0 < vocab_size; r0 += chunkRows) {
+          const r1 = Math.min(vocab_size, r0 + chunkRows);
+          wasm.wasm_gpu_stage_lm_head_chunk(r0, r1);
+          const mat = this._uploadStagedQ8Matrix(wasm, readJsonFn, { rowStart: r0 });
+          this.lmHeadOps.push(this._buildMatvecBindGroup(mat, this.xnBuf, null, this.logitsBuf, r0));
+        }
+      }
+
+      // Upload all transformer layers + allocate per-layer GPU KV caches + pre-build every BindGroup!
+      this.layers = [];
+      const kvLayerBytes = this.maxSeq * kv_dim * 4;
+      for (let li = 0; li < n_layers; li++) {
+        if (onProgress) onProgress(li, n_layers);
+
+        const attnNormBuf = this._uploadStagedF32Vec(wasm, wasm.wasm_gpu_stage_layer_vec(li, 0));
+        const attnSubBuf = this._uploadStagedF32Vec(wasm, wasm.wasm_gpu_stage_layer_vec(li, 1));
+        const qBiasBuf = this._uploadStagedF32Vec(wasm, wasm.wasm_gpu_stage_layer_vec(li, 2));
+        const kBiasBuf = this._uploadStagedF32Vec(wasm, wasm.wasm_gpu_stage_layer_vec(li, 3));
+        const vBiasBuf = this._uploadStagedF32Vec(wasm, wasm.wasm_gpu_stage_layer_vec(li, 4));
+        const ffnNormBuf = this._uploadStagedF32Vec(wasm, wasm.wasm_gpu_stage_layer_vec(li, 5));
+        const ffnSubBuf = this._uploadStagedF32Vec(wasm, wasm.wasm_gpu_stage_layer_vec(li, 6));
+
+        const stageMat = (matId) => {
+          wasm.wasm_gpu_stage_layer_matrix(li, matId);
+          return this._uploadStagedQ8Matrix(wasm, readJsonFn);
+        };
+        const wq = stageMat(0);
+        const wk = stageMat(1);
+        const wv = stageMat(2);
+        const wo = stageMat(3);
+        const wGate = stageMat(4);
+        const wUp = stageMat(5);
+        const wDown = stageMat(6);
+
+        const kCache = this._makeStorageBuffer(kvLayerBytes, rw);
+        const vCache = this._makeStorageBuffer(kvLayerBytes, rw);
+
+        const attnNormBg = this._buildRmsNormBindGroup(this.xBuf, attnNormBuf, this.xnBuf, d_model, rms_eps);
+        const qOp = this._buildMatvecBindGroup(wq, this.xnBuf, qBiasBuf, this.qBuf, 0);
+        const kOp = this._buildMatvecBindGroup(wk, this.xnBuf, kBiasBuf, this.kBuf, 0);
+        const vOp = this._buildMatvecBindGroup(wv, this.xnBuf, vBiasBuf, this.vBuf, 0);
+
+        const ropeKvBg = d.createBindGroup({
+          layout: this.pipelines.ropeKv.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: this.qBuf } },
+            { binding: 1, resource: { buffer: this.kBuf } },
+            { binding: 2, resource: { buffer: this.vBuf } },
+            { binding: 3, resource: { buffer: kCache } },
+            { binding: 4, resource: { buffer: vCache } },
+            { binding: 5, resource: { buffer: this.invFreqsBuf } },
+            { binding: 6, resource: { buffer: ropeCfgBuf } },
+            { binding: 7, resource: { buffer: this.stepUniformBuf } },
+          ],
+        });
+        const gqaBg = d.createBindGroup({
+          layout: this.pipelines.gqa.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: this.qBuf } },
+            { binding: 1, resource: { buffer: kCache } },
+            { binding: 2, resource: { buffer: vCache } },
+            { binding: 3, resource: { buffer: this.scoresBuf } },
+            { binding: 4, resource: { buffer: this.attnBuf } },
+            { binding: 5, resource: { buffer: attnCfgBuf } },
+            { binding: 6, resource: { buffer: this.stepUniformBuf } },
+          ],
+        });
+
+        let attnSubBg = null;
+        let oOp;
+        if (attnSubBuf) {
+          attnSubBg = this._buildRmsNormBindGroup(this.attnBuf, attnSubBuf, this.attnNBuf, d_model, rms_eps);
+          oOp = this._buildMatvecBindGroup(wo, this.attnNBuf, null, this.projBuf, 0);
+        } else {
+          oOp = this._buildMatvecBindGroup(wo, this.attnBuf, null, this.projBuf, 0);
+        }
+
+        const ffnNormBg = this._buildRmsNormBindGroup(this.xBuf, ffnNormBuf, this.xnBuf, d_model, rms_eps);
+        const gateOp = this._buildMatvecBindGroup(wGate, this.xnBuf, null, this.gateBuf, 0);
+        const upOp = this._buildMatvecBindGroup(wUp, this.xnBuf, null, this.upBuf, 0);
+
+        let ffnSubBg = null;
+        let downOp;
+        if (ffnSubBuf) {
+          ffnSubBg = this._buildRmsNormBindGroup(this.gateBuf, ffnSubBuf, this.ffNBuf, d_ff, rms_eps);
+          downOp = this._buildMatvecBindGroup(wDown, this.ffNBuf, null, this.projBuf, 0);
+        } else {
+          downOp = this._buildMatvecBindGroup(wDown, this.gateBuf, null, this.projBuf, 0);
+        }
+
+        this.layers.push({
+          attnNormBg, qOp, kOp, vOp, ropeKvBg, gqaBg, attnSubBg, oOp,
+          ffnNormBg, gateOp, upOp, ffnSubBg, downOp,
+        });
+      }
+
+      const err = await d.popErrorScope();
+      if (err) {
+        this.destroy();
+        throw new Error('WebGPU setup validation error: ' + err.message);
+      }
+
+      // Free duplicate CPU weight arrays inside WASM linear memory (keeps BPE tokenizer!)
+      wasm.wasm_gpu_drop_cpu_weights();
+      this.cachedTokens = [];
+      return { vramBytes: this.vramBytes, maxSeq: this.maxSeq };
+    }
+
+    resetKv() {
+      this.cachedTokens = [];
+    }
+
+    kvBytesActive() {
+      if (!this.meta) return 0;
+      const head_dim = this.meta.d_model / this.meta.n_heads;
+      const kv_dim = this.meta.n_kv_heads * head_dim;
+      return this.cachedTokens.length * this.meta.n_layers * 2 * kv_dim * 4;
+    }
+
+    _submitToken(tokenId, pos, computeLogits) {
+      const m = this.meta;
+      const tid = Math.min(Math.max(0, tokenId | 0), m.vocab_size - 1);
+      let embChunk = this.embedChunks[0];
+      for (let i = 0; i < this.embedChunks.length; i++) {
+        const ch = this.embedChunks[i];
+        if (tid >= ch.rowStart && tid < ch.rowStart + ch.rows) {
+          embChunk = ch;
+          break;
+        }
+      }
+      const rowLocal = tid - embChunk.rowStart;
+      const clampedPos = Math.min(pos, this.maxSeq - 1);
+      const stepArr = new Uint32Array([rowLocal, clampedPos, clampedPos + 1, 0]);
+      this.device.queue.writeBuffer(this.stepUniformBuf, 0, stepArr);
+
+      const enc = this.device.createCommandEncoder();
+      const pass = enc.beginComputePass();
+      const p = this.pipelines;
+      const wgEmbed = Math.ceil(m.d_model / 64);
+      const head_dim = m.d_model / m.n_heads;
+      const wgRope = Math.ceil(((m.n_heads + m.n_kv_heads) * (head_dim / 2)) / 64);
+      const wgFfn = Math.ceil(m.d_ff / 64);
+      const wgAdd = Math.ceil(m.d_model / 64);
+
+      // 1. Embedding lookup
+      pass.setPipeline(p.embed);
+      pass.setBindGroup(0, embChunk.embedBg);
+      pass.dispatchWorkgroups(wgEmbed);
+
+      // 2. All Transformer layers
+      for (let li = 0; li < this.layers.length; li++) {
+        const L = this.layers[li];
+
+        pass.setPipeline(p.rmsnorm);
+        pass.setBindGroup(0, L.attnNormBg);
+        pass.dispatchWorkgroups(1);
+
+        pass.setPipeline(p.matvec);
+        pass.setBindGroup(0, L.qOp.bg);
+        pass.dispatchWorkgroups(L.qOp.rows);
+        pass.setBindGroup(0, L.kOp.bg);
+        pass.dispatchWorkgroups(L.kOp.rows);
+        pass.setBindGroup(0, L.vOp.bg);
+        pass.dispatchWorkgroups(L.vOp.rows);
+
+        pass.setPipeline(p.ropeKv);
+        pass.setBindGroup(0, L.ropeKvBg);
+        pass.dispatchWorkgroups(wgRope);
+
+        pass.setPipeline(p.gqa);
+        pass.setBindGroup(0, L.gqaBg);
+        pass.dispatchWorkgroups(m.n_heads);
+
+        if (L.attnSubBg) {
+          pass.setPipeline(p.rmsnorm);
+          pass.setBindGroup(0, L.attnSubBg);
+          pass.dispatchWorkgroups(1);
+        }
+
+        pass.setPipeline(p.matvec);
+        pass.setBindGroup(0, L.oOp.bg);
+        pass.dispatchWorkgroups(L.oOp.rows);
+
+        pass.setPipeline(p.vecAdd);
+        pass.setBindGroup(0, this.vecAddBg);
+        pass.dispatchWorkgroups(wgAdd);
+
+        pass.setPipeline(p.rmsnorm);
+        pass.setBindGroup(0, L.ffnNormBg);
+        pass.dispatchWorkgroups(1);
+
+        pass.setPipeline(p.matvec);
+        pass.setBindGroup(0, L.gateOp.bg);
+        pass.dispatchWorkgroups(L.gateOp.rows);
+        pass.setBindGroup(0, L.upOp.bg);
+        pass.dispatchWorkgroups(L.upOp.rows);
+
+        pass.setPipeline(p.ffnAct);
+        pass.setBindGroup(0, this.ffnActBg);
+        pass.dispatchWorkgroups(wgFfn);
+
+        if (L.ffnSubBg) {
+          pass.setPipeline(p.rmsnorm);
+          pass.setBindGroup(0, L.ffnSubBg);
+          pass.dispatchWorkgroups(1);
+        }
+
+        pass.setPipeline(p.matvec);
+        pass.setBindGroup(0, L.downOp.bg);
+        pass.dispatchWorkgroups(L.downOp.rows);
+
+        pass.setPipeline(p.vecAdd);
+        pass.setBindGroup(0, this.vecAddBg);
+        pass.dispatchWorkgroups(wgAdd);
+      }
+
+      // 3. Final RMSNorm + chunked lm_head
+      if (computeLogits) {
+        pass.setPipeline(p.rmsnorm);
+        pass.setBindGroup(0, this.outNormBg);
+        pass.dispatchWorkgroups(1);
+
+        pass.setPipeline(p.matvec);
+        for (let ci = 0; ci < this.lmHeadOps.length; ci++) {
+          const op = this.lmHeadOps[ci];
+          pass.setBindGroup(0, op.bg);
+          pass.dispatchWorkgroups(op.rows);
+        }
+      }
+
+      pass.end();
+      if (computeLogits) {
+        enc.copyBufferToBuffer(this.logitsBuf, 0, this.logitsReadBuf, 0, m.vocab_size * 4);
+      }
+      this.device.queue.submit([enc.finish()]);
+    }
+
+    async forwardTokenLogits(tokenId, pos) {
+      this._submitToken(tokenId, pos, true);
+      if (pos === this.cachedTokens.length) {
+        this.cachedTokens.push(tokenId);
+      } else if (pos < this.cachedTokens.length) {
+        this.cachedTokens[pos] = tokenId;
+      }
+      await this.logitsReadBuf.mapAsync(GPUMapMode.READ);
+      const mapped = new Float32Array(this.logitsReadBuf.getMappedRange());
+      const copy = new Float32Array(mapped);
+      this.logitsReadBuf.unmap();
+      return copy;
+    }
+
+    async prefillIncremental(promptIds) {
+      if (!promptIds || promptIds.length === 0) {
+        return { reused: 0, newPrefill: 0, logits: new Float32Array(this.meta.vocab_size) };
+      }
+      const maxReuse = Math.max(0, promptIds.length - 1);
+      let reuse = 0;
+      const lim = Math.min(this.cachedTokens.length, maxReuse);
+      while (reuse < lim && this.cachedTokens[reuse] === promptIds[reuse]) {
+        reuse++;
+      }
+      this.cachedTokens.length = reuse;
+
+      const newCount = promptIds.length - reuse;
+      for (let i = reuse; i < promptIds.length - 1; i++) {
+        this._submitToken(promptIds[i], i, false);
+        this.cachedTokens.push(promptIds[i]);
+      }
+      const lastIdx = promptIds.length - 1;
+      const logits = await this.forwardTokenLogits(promptIds[lastIdx], lastIdx);
+      return { reused: reuse, newPrefill: newCount, logits };
+    }
+
+    destroy() {
+      for (const b of this.buffers) {
+        try { b.destroy(); } catch (_) {}
+      }
+      this.buffers = [];
+      this.layers = [];
+      this.embedChunks = [];
+      this.lmHeadOps = [];
+      this.vramBytes = 0;
+      this.cachedTokens = [];
+    }
+  }
+
+  globalScope.WebGpuLlmEngine = WebGpuLlmEngine;
+  globalScope.sampleTokenJs = sampleTokenJs;
+})(typeof self !== 'undefined' ? self : globalThis);

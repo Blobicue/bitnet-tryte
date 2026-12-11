@@ -146,8 +146,8 @@
       <div class="brand">
         <div class="logo">{-1}</div>
         <div>
-          <h1>bitnet-tryte <span id="ver" style="color:var(--cyan);font-family:var(--mono);font-size:15px;">v0.8.0</span></h1>
-          <div class="subtitle">Zero-Dependency Pure-Rust 1.58-Bit BitNet &amp; Universal GGUF Engine &middot; Running Locally in WASM <code>simd128</code> + WebGPU</div>
+          <h1>bitnet-tryte <span id="ver" style="color:var(--cyan);font-family:var(--mono);font-size:15px;">v0.9.0</span></h1>
+          <div class="subtitle">Zero-Dependency Pure-Rust 1.58-Bit BitNet &amp; Universal GGUF Engine &middot; Full-Model WebGPU WGSL + WASM <code>simd128</code></div>
         </div>
       </div>
       <div class="links">
@@ -175,12 +175,19 @@
       <div class="card">
         <h2>1. Pick a Model (100% Local)</h2>
         <p class="desc">
-          Downloads real quantized GGUF weights from HuggingFace directly to your browser's <strong>IndexedDB cache</strong> and runs inference inside a dedicated <strong>WASM <code>simd128</code> Web Worker</strong> — zero servers, zero API keys, zero crates.
+          Downloads real quantized GGUF weights from HuggingFace directly to your browser's <strong>IndexedDB cache</strong> and runs the <strong>full Transformer on WebGPU WGSL shaders</strong> (with automatic <strong>WASM <code>simd128</code></strong> fallback) inside a dedicated Web Worker — zero servers, zero API keys, zero crates.
         </p>
         <div class="row">
           <select id="preset-select" style="flex:1;min-width:200px;">
             <option value="smollm2-135m">SmolLM2-135M-Instruct Q4_K_M (105 MB — Fast)</option>
             <option value="qwen25-05b">Qwen2.5-0.5B-Instruct Q4_K_M (491 MB — Smart)</option>
+          </select>
+        </div>
+        <div class="row">
+          <select id="engine-select" style="flex:1;min-width:170px;" title="Choose full-model inference backend">
+            <option value="auto">Engine: Auto (WebGPU WGSL &rarr; WASM)</option>
+            <option value="webgpu">Engine: WebGPU WGSL (GPU Only)</option>
+            <option value="wasm">Engine: WASM simd128 (CPU Only)</option>
           </select>
         </div>
         <div class="row">
@@ -219,7 +226,7 @@
           </div>
         </div>
         <div class="chat-box" id="chat-box">
-          <div class="msg sys">Load SmolLM2-135M (105 MB) or Qwen2.5-0.5B (491 MB) on the left to chat 100% locally in WebAssembly simd128.</div>
+          <div class="msg sys">Load SmolLM2-135M (105 MB), Qwen2.5-0.5B (491 MB), or click Demo on the left to run full-model WebGPU WGSL or WASM simd128 chat 100% locally.</div>
         </div>
         <div class="row" style="margin-bottom:4px;">
           <input id="chat-input" type="text" placeholder="Ask anything (e.g. Explain balanced ternary computing in two sentences.)" style="flex:1;min-width:200px;font-family:var(--sans);" disabled />
@@ -370,13 +377,20 @@
         updateCacheLabel(m.cachedKeys);
         $('btn-load-preset').disabled = false;
         $('btn-load-demo').disabled = false;
+        if (m.webgpu && m.webgpu.available) {
+          $('gpu-status').textContent = `Full-Model WGSL Ready (${m.webgpu.adapterName || 'GPU'})`;
+        }
       } else if (m.type === 'progress') {
         $('prog-wrap').style.display = 'block';
         const mbL = (m.loaded / 1048576).toFixed(1);
         const mbT = (m.total / 1048576).toFixed(1);
         const stageText = m.stage === 'downloading'
           ? `Downloading ${mbL} / ${mbT} MB...`
-          : m.stage === 'caching' ? 'Saving to IndexedDB cache...' : 'Compiling weights in WASM simd128...';
+          : m.stage === 'caching'
+            ? 'Saving to IndexedDB cache...'
+            : m.stage === 'uploading_gpu'
+              ? `Uploading Q8_32 layers to WebGPU (${m.loaded}/${m.total})...`
+              : 'Compiling weights in WASM simd128...';
         $('prog-stage').textContent = stageText;
         $('prog-pct').textContent = `${m.pct.toFixed(0)}%`;
         $('prog-fill').style.width = `${m.pct.toFixed(1)}%`;
@@ -395,25 +409,35 @@
         chatHistory = [];
         updateCacheLabel(m.cachedKeys);
         showGgufSummary(m.model.summary, m.model);
-        $('active-model-pill').textContent = `· ${m.label}`;
+        const isGpu = m.backend === 'webgpu';
+        const backendBadge = isGpu ? 'WebGPU WGSL' : 'WASM simd128';
+        $('active-model-pill').textContent = `· ${m.label} [${backendBadge}]`;
         $('chat-input').disabled = false;
         $('btn-chat-send').disabled = false;
         $('chat-box').innerHTML = '';
         const srcTag = m.fromCache ? 'from cache' : 'downloaded + cached';
-        const ramMb = ((m.model.tmac_kb + m.model.emb_kb) / 1024).toFixed(1);
-        appendMsg('sys', `Ready: ${m.label} (${srcTag}, loaded in ${(m.loadMs / 1000).toFixed(2)} s, ${ramMb} MB WASM RAM, Q8 KV).`);
+        const memSummary = isGpu
+          ? `${(m.vramBytes / 1048576).toFixed(1)} MB GPU VRAM, F32 KV`
+          : `${((m.model.tmac_kb + m.model.emb_kb) / 1024).toFixed(1)} MB WASM RAM, Q8 KV`;
+        const fbNote = m.fallbackReason ? ` (WebGPU fallback: ${m.fallbackReason})` : '';
+        appendMsg('sys', `Ready [${backendBadge}]: ${m.label} (${srcTag}, loaded in ${(m.loadMs / 1000).toFixed(2)} s, ${memSummary})${fbNote}.`);
         if (!activeModelIsDemo && !$('chat-input').value) {
           $('chat-input').value = 'Explain balanced ternary computing in two concise sentences.';
+        } else if (activeModelIsDemo && !$('chat-input').value) {
+          $('chat-input').value = 'Tryte BitNet';
         }
       } else if (m.type === 'prefill') {
-        $('chat-telemetry').textContent = `Prefill ${m.new_prefill} tok (reused ${m.kv_reused} KV) in ${m.prefillMs.toFixed(0)} ms... streaming tokens`;
+        const bTag = m.backend === 'webgpu' ? 'WebGPU' : 'WASM';
+        $('chat-telemetry').textContent = `[${bTag}] Prefill ${m.new_prefill} tok (reused ${m.kv_reused} KV) in ${m.prefillMs.toFixed(0)} ms... streaming tokens`;
       } else if (m.type === 'token') {
         activeAssistantText += m.token;
         if (activeAssistantEl) {
           activeAssistantEl.textContent = activeAssistantText;
           $('chat-box').scrollTop = $('chat-box').scrollHeight;
         }
-        $('chat-telemetry').textContent = `Streaming: ${m.generated} tok | ${m.decodeTps.toFixed(1)} tok/s | Q8 KV ${(m.kvBytes / 1024).toFixed(1)} KB`;
+        const bTag = m.backend === 'webgpu' ? 'WebGPU' : 'WASM';
+        const kvLabel = m.backend === 'webgpu' ? 'GPU KV' : 'Q8 KV';
+        $('chat-telemetry').textContent = `[${bTag}] Streaming: ${m.generated} tok | ${m.decodeTps.toFixed(1)} tok/s | ${kvLabel} ${(m.kvBytes / 1024).toFixed(1)} KB`;
       } else if (m.type === 'done') {
         $('btn-chat-send').disabled = false;
         $('btn-chat-stop').style.display = 'none';
@@ -422,7 +446,9 @@
           chatHistory.push([lastUserPrompt, activeAssistantText.trim()]);
         }
         const tag = m.stopped ? ' (stopped)' : '';
-        $('chat-telemetry').textContent = `Done${tag}: ${m.generated} tok in ${(m.decodeMs / 1000).toFixed(2)} s (${m.decodeTps.toFixed(1)} tok/s) | Q8 KV ${(m.kvBytes / 1024).toFixed(1)} KB`;
+        const bTag = m.backend === 'webgpu' ? 'WebGPU' : 'WASM';
+        const kvLabel = m.backend === 'webgpu' ? 'GPU KV' : 'Q8 KV';
+        $('chat-telemetry').textContent = `[${bTag}] Done${tag}: ${m.generated} tok in ${(m.decodeMs / 1000).toFixed(2)} s (${m.decodeTps.toFixed(1)} tok/s) | ${kvLabel} ${(m.kvBytes / 1024).toFixed(1)} KB`;
         activeAssistantEl = null;
       } else if (m.type === 'reset_ok') {
         chatHistory = [];
@@ -447,13 +473,13 @@
     $('btn-load-preset').disabled = true;
     $('btn-load-demo').disabled = true;
     $('btn-chat-send').disabled = true;
-    worker.postMessage({ type: 'load_preset', id: $('preset-select').value });
+    worker.postMessage({ type: 'load_preset', id: $('preset-select').value, engine: $('engine-select').value });
   });
 
   $('btn-load-demo').addEventListener('click', () => {
     $('btn-load-preset').disabled = true;
     $('btn-load-demo').disabled = true;
-    worker.postMessage({ type: 'load_demo' });
+    worker.postMessage({ type: 'load_demo', engine: $('engine-select').value });
   });
 
   $('btn-clear-cache').addEventListener('click', () => worker.postMessage({ type: 'clear_cache' }));
@@ -495,7 +521,7 @@
       fullBuf = await file.arrayBuffer();
       transfers.push(fullBuf);
     }
-    worker.postMessage({ type: 'load_file', name: file.name, fileSize: file.size, headerBytes: headerBuf, fullBytes: fullBuf }, transfers);
+    worker.postMessage({ type: 'load_file', name: file.name, fileSize: file.size, headerBytes: headerBuf, fullBytes: fullBuf, engine: $('engine-select').value }, transfers);
   }
   const dz = $('gguf-drop');
   dz.addEventListener('click', () => $('gguf-file').click());

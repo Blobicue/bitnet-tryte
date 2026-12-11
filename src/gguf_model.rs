@@ -26,6 +26,26 @@ pub enum EmbeddingTable {
     Q8(Q8EmbeddingTable),
 }
 
+impl EmbeddingTable {
+    /// Export rows `[row_start..row_end]` of the embedding table into uniform GPU `Q8_32`.
+    pub fn export_q8_32_range(
+        &self,
+        vocab_size: usize,
+        d_model: usize,
+        row_start: usize,
+        row_end: usize,
+        dst_qs: &mut Vec<u32>,
+        dst_scales: &mut Vec<f32>,
+    ) -> (usize, usize) {
+        match self {
+            EmbeddingTable::F16(bits) => crate::tmac::export_f16_q8_32_range(
+                bits, vocab_size, d_model, row_start, row_end, dst_qs, dst_scales,
+            ),
+            EmbeddingTable::Q8(q) => q.export_q8_32_range(row_start, row_end, dst_qs, dst_scales),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct GgufModelConfig {
     pub arch: String,
@@ -90,6 +110,10 @@ impl RopeCache {
             }
         }
         Self { head_dim, half, max_pos, inv_freqs, cos, sin }
+    }
+
+    pub fn inv_freqs(&self) -> &[f32] {
+        &self.inv_freqs
     }
 
     #[inline]
