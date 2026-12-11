@@ -67,28 +67,94 @@ pub struct GgufBitnetModel {
     pub lm_head: Option<TmacMatrix>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KvQuantMode {
+    #[default]
+    F32,
+    Q8,
+}
+
+impl KvQuantMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            KvQuantMode::F32 => "F32",
+            KvQuantMode::Q8 => "Q8",
+        }
+    }
+}
+
+enum KvLayerStorage {
+    F32 {
+        k: Vec<Vec<f32>>,
+        v: Vec<Vec<f32>>,
+    },
+    Q8 {
+        k_q: Vec<Vec<i8>>,
+        k_s: Vec<Vec<f32>>,
+        v_q: Vec<Vec<i8>>,
+        v_s: Vec<Vec<f32>>,
+    },
+}
+
+fn quantize_kv_per_head(src: &[f32], n_kv_heads: usize, head_dim: usize) -> (Vec<i8>, Vec<f32>) {
+    let mut q = vec![0i8; src.len()];
+    let mut scales = vec![0.0f32; n_kv_heads];
+    for h in 0..n_kv_heads {
+        let off = h * head_dim;
+        let mut amax = 0.0f32;
+        for i in 0..head_dim {
+            amax = amax.max(src[off + i].abs());
+        }
+        scales[h] = amax / 127.0;
+        let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+        for i in 0..head_dim {
+            q[off + i] = (src[off + i] * inv).round().clamp(-127.0, 127.0) as i8;
+        }
+    }
+    (q, scales)
+}
+
 pub struct GgufKvCache {
+    pub mode: KvQuantMode,
     pub tokens: Vec<u32>,
-    pub k: Vec<Vec<Vec<f32>>>, // [layer][pos][kv_dim]
-    pub v: Vec<Vec<Vec<f32>>>,
+    layers: Vec<KvLayerStorage>,
 }
 
 impl GgufKvCache {
     pub fn new(n_layers: usize) -> Self {
-        Self {
-            tokens: Vec::new(),
-            k: vec![Vec::new(); n_layers],
-            v: vec![Vec::new(); n_layers],
-        }
+        Self::new_with_mode(n_layers, KvQuantMode::F32)
+    }
+
+    pub fn new_with_mode(n_layers: usize, mode: KvQuantMode) -> Self {
+        let layers = (0..n_layers)
+            .map(|_| match mode {
+                KvQuantMode::F32 => KvLayerStorage::F32 { k: Vec::new(), v: Vec::new() },
+                KvQuantMode::Q8 => KvLayerStorage::Q8 {
+                    k_q: Vec::new(),
+                    k_s: Vec::new(),
+                    v_q: Vec::new(),
+                    v_s: Vec::new(),
+                },
+            })
+            .collect();
+        Self { mode, tokens: Vec::new(), layers }
     }
 
     pub fn clear(&mut self) {
         self.tokens.clear();
-        for layer in &mut self.k {
-            layer.clear();
-        }
-        for layer in &mut self.v {
-            layer.clear();
+        for layer in &mut self.layers {
+            match layer {
+                KvLayerStorage::F32 { k, v } => {
+                    k.clear();
+                    v.clear();
+                }
+                KvLayerStorage::Q8 { k_q, k_s, v_q, v_s } => {
+                    k_q.clear();
+                    k_s.clear();
+                    v_q.clear();
+                    v_s.clear();
+                }
+            }
         }
     }
 
@@ -97,14 +163,18 @@ impl GgufKvCache {
         if len < self.tokens.len() {
             self.tokens.truncate(len);
         }
-        for layer in &mut self.k {
-            if len < layer.len() {
-                layer.truncate(len);
-            }
-        }
-        for layer in &mut self.v {
-            if len < layer.len() {
-                layer.truncate(len);
+        for layer in &mut self.layers {
+            match layer {
+                KvLayerStorage::F32 { k, v } => {
+                    if len < k.len() { k.truncate(len); }
+                    if len < v.len() { v.truncate(len); }
+                }
+                KvLayerStorage::Q8 { k_q, k_s, v_q, v_s } => {
+                    if len < k_q.len() { k_q.truncate(len); }
+                    if len < k_s.len() { k_s.truncate(len); }
+                    if len < v_q.len() { v_q.truncate(len); }
+                    if len < v_s.len() { v_s.truncate(len); }
+                }
             }
         }
     }
@@ -120,7 +190,125 @@ impl GgufKvCache {
     }
 
     pub fn seq_len(&self) -> usize {
-        self.k.first().map(|v| v.len()).unwrap_or(0)
+        self.layers
+            .first()
+            .map(|l| match l {
+                KvLayerStorage::F32 { k, .. } => k.len(),
+                KvLayerStorage::Q8 { k_q, .. } => k_q.len(),
+            })
+            .unwrap_or(0)
+    }
+
+    /// Approximate active KV cache payload footprint in bytes.
+    pub fn byte_size(&self) -> usize {
+        let mut total = self.tokens.len() * 4;
+        for l in &self.layers {
+            match l {
+                KvLayerStorage::F32 { k, v } => {
+                    total += k.iter().map(|r| r.len() * 4).sum::<usize>();
+                    total += v.iter().map(|r| r.len() * 4).sum::<usize>();
+                }
+                KvLayerStorage::Q8 { k_q, k_s, v_q, v_s } => {
+                    total += k_q.iter().map(|r| r.len()).sum::<usize>();
+                    total += k_s.iter().map(|r| r.len() * 4).sum::<usize>();
+                    total += v_q.iter().map(|r| r.len()).sum::<usize>();
+                    total += v_s.iter().map(|r| r.len() * 4).sum::<usize>();
+                }
+            }
+        }
+        total
+    }
+
+    #[inline]
+    fn push_kv(&mut self, li: usize, k_vec: &[f32], v_vec: &[f32], n_kv_heads: usize, head_dim: usize) {
+        match &mut self.layers[li] {
+            KvLayerStorage::F32 { k, v } => {
+                k.push(k_vec.to_vec());
+                v.push(v_vec.to_vec());
+            }
+            KvLayerStorage::Q8 { k_q, k_s, v_q, v_s } => {
+                let (kq, ks) = quantize_kv_per_head(k_vec, n_kv_heads, head_dim);
+                let (vq, vs) = quantize_kv_per_head(v_vec, n_kv_heads, head_dim);
+                k_q.push(kq);
+                k_s.push(ks);
+                v_q.push(vq);
+                v_s.push(vs);
+            }
+        }
+    }
+
+    #[inline]
+    fn attend_head(
+        &self,
+        li: usize,
+        kv_h: usize,
+        head_dim: usize,
+        seq_len: usize,
+        q_head: &[f32],
+        inv_sqrt_hd: f32,
+        scores: &mut [f32],
+        attn_head: &mut [f32],
+    ) {
+        let kv_off = kv_h * head_dim;
+        attn_head.fill(0.0);
+        let mut max_s = f32::NEG_INFINITY;
+        match &self.layers[li] {
+            KvLayerStorage::F32 { k, v } => {
+                for t in 0..seq_len {
+                    let kt = &k[t][kv_off..kv_off + head_dim];
+                    let mut dot = 0.0f32;
+                    for i in 0..head_dim {
+                        dot += q_head[i] * kt[i];
+                    }
+                    let s = dot * inv_sqrt_hd;
+                    scores[t] = s;
+                    if s > max_s {
+                        max_s = s;
+                    }
+                }
+                let mut sum_e = 0.0f32;
+                for s in &mut scores[..seq_len] {
+                    *s = (*s - max_s).exp();
+                    sum_e += *s;
+                }
+                let inv_sum = 1.0 / sum_e;
+                for t in 0..seq_len {
+                    let vt = &v[t][kv_off..kv_off + head_dim];
+                    let w = scores[t] * inv_sum;
+                    for i in 0..head_dim {
+                        attn_head[i] += w * vt[i];
+                    }
+                }
+            }
+            KvLayerStorage::Q8 { k_q, k_s, v_q, v_s } => {
+                for t in 0..seq_len {
+                    let kt = &k_q[t][kv_off..kv_off + head_dim];
+                    let ks = k_s[t][kv_h];
+                    let mut dot = 0.0f32;
+                    for i in 0..head_dim {
+                        dot += q_head[i] * (kt[i] as f32);
+                    }
+                    let s = dot * ks * inv_sqrt_hd;
+                    scores[t] = s;
+                    if s > max_s {
+                        max_s = s;
+                    }
+                }
+                let mut sum_e = 0.0f32;
+                for s in &mut scores[..seq_len] {
+                    *s = (*s - max_s).exp();
+                    sum_e += *s;
+                }
+                let inv_sum = 1.0 / sum_e;
+                for t in 0..seq_len {
+                    let vt = &v_q[t][kv_off..kv_off + head_dim];
+                    let w = scores[t] * inv_sum * v_s[t][kv_h];
+                    for i in 0..head_dim {
+                        attn_head[i] += w * (vt[i] as f32);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -397,40 +585,51 @@ impl GgufBitnetModel {
             })
         };
 
-        let n_workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .min(n_layers.max(1));
-        let layers: Vec<GgufLayer> = if n_layers <= 2 || n_workers <= 1 {
+        #[cfg(target_arch = "wasm32")]
+        let layers: Vec<GgufLayer> = {
             let mut v = Vec::with_capacity(n_layers);
             for l in 0..n_layers {
                 v.push(load_layer(l)?);
             }
             v
-        } else {
-            let chunk_sz = n_layers.div_ceil(n_workers);
-            let mut results: Vec<io::Result<Vec<GgufLayer>>> = Vec::new();
-            std::thread::scope(|s| {
-                let mut handles = Vec::new();
-                for start in (0..n_layers).step_by(chunk_sz) {
-                    let end = (start + chunk_sz).min(n_layers);
-                    handles.push(s.spawn(move || {
-                        let mut part = Vec::with_capacity(end - start);
-                        for l in start..end {
-                            part.push(load_layer(l)?);
-                        }
-                        Ok::<_, io::Error>(part)
-                    }));
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let layers: Vec<GgufLayer> = {
+            let n_workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .min(n_layers.max(1));
+            if n_layers <= 2 || n_workers <= 1 {
+                let mut v = Vec::with_capacity(n_layers);
+                for l in 0..n_layers {
+                    v.push(load_layer(l)?);
                 }
-                for h in handles {
-                    results.push(h.join().unwrap());
+                v
+            } else {
+                let chunk_sz = n_layers.div_ceil(n_workers);
+                let mut results: Vec<io::Result<Vec<GgufLayer>>> = Vec::new();
+                std::thread::scope(|s| {
+                    let mut handles = Vec::new();
+                    for start in (0..n_layers).step_by(chunk_sz) {
+                        let end = (start + chunk_sz).min(n_layers);
+                        handles.push(s.spawn(move || {
+                            let mut part = Vec::with_capacity(end - start);
+                            for l in start..end {
+                                part.push(load_layer(l)?);
+                            }
+                            Ok::<_, io::Error>(part)
+                        }));
+                    }
+                    for h in handles {
+                        results.push(h.join().unwrap());
+                    }
+                });
+                let mut all = Vec::with_capacity(n_layers);
+                for r in results {
+                    all.extend(r?);
                 }
-            });
-            let mut all = Vec::with_capacity(n_layers);
-            for r in results {
-                all.extend(r?);
+                all
             }
-            all
         };
 
         let output_norm = gguf.read_tensor_f32("output_norm.weight")?;
@@ -510,6 +709,8 @@ impl GgufBitnetModel {
     }
 
     /// Incrementally prefill `prompt_ids` reusing any matching cached prefix in `cache`!
+    /// Automatically uses **Batched T-MAC GEMM Prefill (`B <= 16`)** when `>= 4` new tokens need
+    /// prefilling, amortizing DRAM weight reads and thread barriers across the batch.
     /// Returns `(reused_tokens, newly_prefilled_tokens)` and guarantees `sc.logits` holds the
     /// exact next-token logits after the final prompt token.
     pub fn prefill_incremental(
@@ -522,17 +723,215 @@ impl GgufBitnetModel {
         if prompt_ids.is_empty() {
             return (0, 0);
         }
-        // Always evaluate at least the final prompt token so `sc.logits` is fresh!
         let max_reuse = prompt_ids.len().saturating_sub(1);
         let reuse = cache.common_prefix_len(prompt_ids).min(max_reuse);
         cache.truncate(reuse);
-        let new_count = prompt_ids.len() - reuse;
-        for (offset, &tid) in prompt_ids[reuse..].iter().enumerate() {
-            let pos = reuse + offset;
-            let is_last = pos + 1 == prompt_ids.len();
-            self.forward_token_pooled(tid, pos, cache, sc, pool, is_last);
+        let new_slice = &prompt_ids[reuse..];
+        let new_count = new_slice.len();
+
+        if new_count < 4 {
+            for (offset, &tid) in new_slice.iter().enumerate() {
+                let pos = reuse + offset;
+                let is_last = pos + 1 == prompt_ids.len();
+                self.forward_token_pooled(tid, pos, cache, sc, pool, is_last);
+            }
+        } else {
+            const PREFILL_BATCH: usize = 16;
+            let mut off = 0usize;
+            while off < new_count {
+                let end = (off + PREFILL_BATCH).min(new_count);
+                let is_final_chunk = end == new_count;
+                self.forward_batch_pooled(
+                    &new_slice[off..end],
+                    reuse + off,
+                    cache,
+                    sc,
+                    pool,
+                    is_final_chunk,
+                );
+                off = end;
+            }
         }
         (reuse, new_count)
+    }
+
+    /// Batched causal transformer forward pass for `tokens.len()` consecutive prompt tokens
+    /// starting at `base_pos`. Uses `TmacPool::gemm_batched` so every `TmacMatrix` weight tile
+    /// stays hot in L1d/L2 across all `B` tokens!
+    pub fn forward_batch_pooled(
+        &self,
+        tokens: &[u32],
+        base_pos: usize,
+        cache: &mut GgufKvCache,
+        sc: &mut ForwardScratch,
+        pool: &TmacPool,
+        compute_last_logits: bool,
+    ) {
+        let batch = tokens.len();
+        if batch == 0 {
+            return;
+        }
+        if batch == 1 {
+            self.forward_token_pooled(tokens[0], base_pos, cache, sc, pool, compute_last_logits);
+            return;
+        }
+        let d = self.cfg.d_model;
+        let d_ff = self.cfg.d_ff;
+        let head_dim = d / self.cfg.n_heads;
+        let kv_dim = self.cfg.n_kv_heads * head_dim;
+        let kv_group = self.cfg.n_heads / self.cfg.n_kv_heads;
+        let inv_sqrt_hd = 1.0f32 / (head_dim as f32).sqrt();
+
+        let mut x = vec![0.0f32; batch * d];
+        let mut xn = vec![0.0f32; batch * d];
+        let mut q = vec![0.0f32; batch * d];
+        let mut k = vec![0.0f32; batch * kv_dim];
+        let mut v = vec![0.0f32; batch * kv_dim];
+        let mut attn = vec![0.0f32; batch * d];
+        let mut attn_n = vec![0.0f32; batch * d];
+        let mut proj = vec![0.0f32; batch * d];
+        let mut gate = vec![0.0f32; batch * d_ff];
+        let mut up = vec![0.0f32; batch * d_ff];
+        let mut ff_n = vec![0.0f32; batch * d_ff];
+
+        for (b, &tok) in tokens.iter().enumerate() {
+            let tid = (tok as usize).min(self.cfg.vocab_size - 1);
+            let dst = &mut x[b * d..(b + 1) * d];
+            match &self.token_embd {
+                EmbeddingTable::F16(v_emb) => {
+                    let emb_row = &v_emb[tid * d..(tid + 1) * d];
+                    for i in 0..d {
+                        dst[i] = f16_to_f32(emb_row[i]);
+                    }
+                }
+                EmbeddingTable::Q8(q_emb) => q_emb.dequant_row(tid, dst),
+            }
+            cache.tokens.push(tok);
+        }
+
+        for (li, blk) in self.layers.iter().enumerate() {
+            for b in 0..batch {
+                rms_norm_weighted(
+                    &x[b * d..(b + 1) * d],
+                    &blk.attn_norm,
+                    self.cfg.rms_eps,
+                    &mut xn[b * d..(b + 1) * d],
+                );
+            }
+            pool.gemm_batched(&blk.wq, &xn, &mut q, batch);
+            pool.gemm_batched(&blk.wk, &xn, &mut k, batch);
+            pool.gemm_batched(&blk.wv, &xn, &mut v, batch);
+
+            // Apply RoPE & append all B tokens to KV cache in causal order
+            for b in 0..batch {
+                let pos = base_pos + b;
+                apply_rope(&mut q[b * d..(b + 1) * d], self.cfg.n_heads, head_dim, pos, self.cfg.rope_theta, self.cfg.neox_rope);
+                apply_rope(&mut k[b * kv_dim..(b + 1) * kv_dim], self.cfg.n_kv_heads, head_dim, pos, self.cfg.rope_theta, self.cfg.neox_rope);
+                cache.push_kv(
+                    li,
+                    &k[b * kv_dim..(b + 1) * kv_dim],
+                    &v[b * kv_dim..(b + 1) * kv_dim],
+                    self.cfg.n_kv_heads,
+                    head_dim,
+                );
+            }
+
+            // Causal GQA attention for each token b in the batch over 0..=base_pos+b
+            let total_seq = base_pos + batch;
+            sc.scores.resize(total_seq, 0.0);
+            for b in 0..batch {
+                let seq_len = base_pos + b + 1;
+                let q_b = &q[b * d..(b + 1) * d];
+                let attn_b = &mut attn[b * d..(b + 1) * d];
+                for h in 0..self.cfg.n_heads {
+                    let q_off = h * head_dim;
+                    let kv_h = h / kv_group;
+                    cache.attend_head(
+                        li,
+                        kv_h,
+                        head_dim,
+                        seq_len,
+                        &q_b[q_off..q_off + head_dim],
+                        inv_sqrt_hd,
+                        &mut sc.scores[..seq_len],
+                        &mut attn_b[q_off..q_off + head_dim],
+                    );
+                }
+            }
+
+            if let Some(sub) = &blk.attn_sub_norm {
+                for b in 0..batch {
+                    rms_norm_weighted(
+                        &attn[b * d..(b + 1) * d],
+                        sub,
+                        self.cfg.rms_eps,
+                        &mut attn_n[b * d..(b + 1) * d],
+                    );
+                }
+                pool.gemm_batched(&blk.wo, &attn_n, &mut proj, batch);
+            } else {
+                pool.gemm_batched(&blk.wo, &attn, &mut proj, batch);
+            }
+            for i in 0..batch * d {
+                x[i] += proj[i];
+            }
+
+            for b in 0..batch {
+                rms_norm_weighted(
+                    &x[b * d..(b + 1) * d],
+                    &blk.ffn_norm,
+                    self.cfg.rms_eps,
+                    &mut xn[b * d..(b + 1) * d],
+                );
+            }
+            pool.gemm_batched(&blk.w_gate, &xn, &mut gate, batch);
+            pool.gemm_batched(&blk.w_up, &xn, &mut up, batch);
+            for i in 0..batch * d_ff {
+                let act = if self.cfg.use_relu2 {
+                    let r = gate[i].max(0.0);
+                    r * r
+                } else {
+                    gate[i] / (1.0 + (-gate[i]).exp())
+                };
+                gate[i] = act * up[i];
+            }
+            if let Some(sub) = &blk.ffn_sub_norm {
+                for b in 0..batch {
+                    rms_norm_weighted(
+                        &gate[b * d_ff..(b + 1) * d_ff],
+                        sub,
+                        self.cfg.rms_eps,
+                        &mut ff_n[b * d_ff..(b + 1) * d_ff],
+                    );
+                }
+                pool.gemm_batched(&blk.w_down, &ff_n, &mut proj, batch);
+            } else {
+                pool.gemm_batched(&blk.w_down, &gate, &mut proj, batch);
+            }
+            for i in 0..batch * d {
+                x[i] += proj[i];
+            }
+        }
+
+        // Copy final token hidden state into scratch and compute logits if requested
+        let last_off = (batch - 1) * d;
+        sc.x.copy_from_slice(&x[last_off..last_off + d]);
+        if !compute_last_logits {
+            return;
+        }
+        rms_norm_weighted(&sc.x, &self.output_norm, self.cfg.rms_eps, &mut sc.xn);
+        if let Some(head) = &self.lm_head {
+            pool.gemv(head, &sc.xn, &mut sc.logits);
+        } else {
+            match &self.token_embd {
+                EmbeddingTable::F16(v_emb) => {
+                    pool.gemv_f16(v_emb, self.cfg.vocab_size, d, &sc.xn, &mut sc.logits);
+                }
+                EmbeddingTable::Q8(q_emb) => {
+                    pool.gemv_q8(q_emb, &sc.xn, &mut sc.logits);
+                }
+            }
+        }
     }
 
     /// Zero-allocation single-token forward pass using persistent `TmacPool`.
@@ -576,42 +975,23 @@ impl GgufBitnetModel {
             apply_rope(&mut sc.q, self.cfg.n_heads, head_dim, pos, self.cfg.rope_theta, self.cfg.neox_rope);
             apply_rope(&mut sc.k, self.cfg.n_kv_heads, head_dim, pos, self.cfg.rope_theta, self.cfg.neox_rope);
 
-            cache.k[li].push(sc.k[..kv_dim].to_vec());
-            cache.v[li].push(sc.v[..kv_dim].to_vec());
+            cache.push_kv(li, &sc.k[..kv_dim], &sc.v[..kv_dim], self.cfg.n_kv_heads, head_dim);
 
-            let seq_len = cache.k[li].len();
-            sc.attn.fill(0.0);
+            let seq_len = cache.seq_len();
             sc.scores.resize(seq_len, 0.0);
             for h in 0..self.cfg.n_heads {
                 let q_off = h * head_dim;
                 let kv_h = h / kv_group;
-                let kv_off = kv_h * head_dim;
-                let mut max_s = f32::NEG_INFINITY;
-                for t in 0..seq_len {
-                    let kt = &cache.k[li][t][kv_off..kv_off + head_dim];
-                    let mut dot = 0.0f32;
-                    for i in 0..head_dim {
-                        dot += sc.q[q_off + i] * kt[i];
-                    }
-                    let s = dot * inv_sqrt_hd;
-                    sc.scores[t] = s;
-                    if s > max_s {
-                        max_s = s;
-                    }
-                }
-                let mut sum_e = 0.0f32;
-                for s in &mut sc.scores[..seq_len] {
-                    *s = (*s - max_s).exp();
-                    sum_e += *s;
-                }
-                let inv_sum = 1.0 / sum_e;
-                for t in 0..seq_len {
-                    let vt = &cache.v[li][t][kv_off..kv_off + head_dim];
-                    let w = sc.scores[t] * inv_sum;
-                    for i in 0..head_dim {
-                        sc.attn[q_off + i] += w * vt[i];
-                    }
-                }
+                cache.attend_head(
+                    li,
+                    kv_h,
+                    head_dim,
+                    seq_len,
+                    &sc.q[q_off..q_off + head_dim],
+                    inv_sqrt_hd,
+                    &mut sc.scores[..seq_len],
+                    &mut sc.attn[q_off..q_off + head_dim],
+                );
             }
 
             if let Some(sub) = &blk.attn_sub_norm {
@@ -674,10 +1054,9 @@ impl GgufBitnetModel {
     }
 }
 
-/// Export a genuine `GGML_TYPE_TQ1_0`-quantized BitNet-b1.58 `.gguf` checkpoint (`2` layers,
-/// `d_model = 256`, `n_heads = 4`, `n_kv_heads = 2` [GQA], `d_ff = 512`, real BPE tokenizer)
-/// for end-to-end offline verification and benchmarking.
-pub fn export_demo_bitnet_gguf(path: &Path) -> io::Result<usize> {
+/// Build a genuine `GGML_TYPE_TQ1_0`-quantized BitNet-b1.58 `.gguf` checkpoint in memory
+/// (`2` layers, `d_model = 256`, `n_heads = 4`, `n_kv_heads = 2` [GQA], `d_ff = 512`, BPE tokenizer).
+pub fn build_demo_bitnet_gguf_bytes() -> Vec<u8> {
     let tok = BpeTokenizer::demo_bpe();
     let d_model = 256usize;
     let n_heads = 4usize;
@@ -745,7 +1124,14 @@ pub fn export_demo_bitnet_gguf(path: &Path) -> io::Result<usize> {
         add_tq1(&mut w, format!("{pfx}.ffn_down.weight"), d_model, d_ff, s + 7);
     }
     w.add_tensor("output_norm.weight", vec![d_model as u64], GgmlType::F32, f32_bytes(&ones_d));
-    w.save(path)
+    w.to_bytes()
+}
+
+/// Export the built-in `GGML_TYPE_TQ1_0` BitNet-b1.58 demo `.gguf` checkpoint to disk.
+pub fn export_demo_bitnet_gguf(path: &Path) -> io::Result<usize> {
+    let bytes = build_demo_bitnet_gguf_bytes();
+    std::fs::write(path, &bytes)?;
+    Ok(bytes.len())
 }
 
 #[cfg(test)]
@@ -792,6 +1178,35 @@ mod tests {
         let (reused_fresh, new_fresh) = model.prefill_incremental(&extended, &mut fresh_cache, &mut sc, &pool);
         assert_eq!(reused_fresh, 0);
         assert_eq!(new_fresh, extended.len());
-        assert_eq!(logits_inc, sc.logits, "incremental KV reuse must match fresh prefill bit-for-bit!");
+        assert_eq!(logits_inc, sc.logits, "batched + incremental KV reuse must match fresh prefill bit-for-bit!");
+
+        // Verify batched prefill matches sequential single-token forward_token_pooled bit-for-bit!
+        let mut seq_cache = GgufKvCache::new(model.cfg.n_layers);
+        let mut sc_seq = ForwardScratch::new(&model.cfg);
+        for (pos, &tid) in extended.iter().enumerate() {
+            model.forward_token_pooled(tid, pos, &mut seq_cache, &mut sc_seq, &pool, pos + 1 == extended.len());
+        }
+        assert_eq!(sc.logits, sc_seq.logits, "batched prefill must match sequential single-token prefill bit-for-bit!");
+
+        // Verify Q8 KV cache (--q8-kv) cuts KV RAM >3.5x and preserves cosine similarity > 0.999!
+        let mut q8_cache = GgufKvCache::new_with_mode(model.cfg.n_layers, KvQuantMode::Q8);
+        let mut sc_q8 = ForwardScratch::new(&model.cfg);
+        model.prefill_incremental(&extended, &mut q8_cache, &mut sc_q8, &pool);
+        assert!(
+            q8_cache.byte_size() * 3 < fresh_cache.byte_size(),
+            "Q8 KV should be >3x smaller than F32 KV: {} vs {}",
+            q8_cache.byte_size(),
+            fresh_cache.byte_size()
+        );
+        let mut dot = 0.0f64;
+        let mut n1 = 0.0f64;
+        let mut n2 = 0.0f64;
+        for (a, b) in sc.logits.iter().zip(sc_q8.logits.iter()) {
+            dot += (*a as f64) * (*b as f64);
+            n1 += (*a as f64).powi(2);
+            n2 += (*b as f64).powi(2);
+        }
+        let cos = dot / (n1.sqrt() * n2.sqrt());
+        assert!(cos > 0.999, "Q8 KV logit cosine similarity too low: {cos}");
     }
 }

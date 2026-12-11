@@ -271,10 +271,10 @@
       if (!m) return;
       modelId = m.id;
       const b = m.bitnet_tryte || {};
-      $('hdr-ver').textContent = 'v' + (b.version || '0.3.0');
+      $('hdr-ver').textContent = 'v' + (b.version || '0.4.0');
       $('hdr-model').textContent = `${m.id} · ${b.layers || '?'}L · d=${b.d_model || '?'} · vocab=${b.vocab_size || '?'} · ${b.threads || '?'} threads`;
       $('tel-simd').textContent = b.simd_backend || 'SIMD';
-      $('tel-head').textContent = b.head_mode || 'F16';
+      $('tel-head').textContent = `${b.head_mode || 'F16'} / KV ${b.kv_mode || 'F32'}`;
       $('tel-ram').textContent = `${b.total_mb || '?'} MB`;
       $('tel-kv').textContent = `0 / ${b.kv_len || 0} tok`;
     } catch (e) {

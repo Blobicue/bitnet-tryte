@@ -1,0 +1,381 @@
+//! Zero-dependency WebAssembly `simd128` (`i8x16_swizzle`) C-ABI exports for the browser-native
+//! `bitnet-tryte` app (`docs/index.html`, zero `wasm-bindgen`, zero external crates!).
+
+use crate::gguf::GgufFile;
+use crate::gguf_model::{
+    build_demo_bitnet_gguf_bytes, sample_token, ForwardScratch, GgufBitnetModel, GgufKvCache,
+    KvQuantMode, LoadOptions, SamplerConfig,
+};
+use crate::json::json_escape;
+use crate::kernel::{gemv_f32_dense, gemv_i8_dense};
+use crate::quantize::{quantize_absmean, synthetic_fp32_weights};
+use crate::tmac::{gemv_tmac, TmacMatrix, TmacPool};
+use crate::transformer::verify_trytevm_parity;
+use std::cell::RefCell;
+
+struct BenchState {
+    rows: usize,
+    cols: usize,
+    tmac: TmacMatrix,
+    dq_f32: Vec<f32>,
+    w_i8: Vec<i8>,
+    x_i8: Vec<i8>,
+    scale_i8: f32,
+    x: Vec<f32>,
+    out: Vec<f32>,
+}
+
+struct LoadedModelState {
+    model: GgufBitnetModel,
+    pool: TmacPool,
+    scratch: ForwardScratch,
+    cache: GgufKvCache,
+}
+
+thread_local! {
+    static RESULT_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static BENCH_STATE: RefCell<Option<BenchState>> = const { RefCell::new(None) };
+    static MODEL_STATE: RefCell<Option<LoadedModelState>> = const { RefCell::new(None) };
+}
+
+fn set_result(s: String) -> usize {
+    let bytes = s.into_bytes();
+    let len = bytes.len();
+    RESULT_BUF.with(|b| *b.borrow_mut() = bytes);
+    len
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_result_ptr() -> *const u8 {
+    RESULT_BUF.with(|b| b.borrow().as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_result_len() -> usize {
+    RESULT_BUF.with(|b| b.borrow().len())
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_alloc(len: usize) -> *mut u8 {
+    let mut v = Vec::<u8>::with_capacity(len);
+    let ptr = v.as_mut_ptr();
+    std::mem::forget(v);
+    ptr
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_free(ptr: *mut u8, len: usize) {
+    if !ptr.is_null() && len > 0 {
+        let _ = Vec::from_raw_parts(ptr, 0, len);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_info() -> usize {
+    let simd128 = cfg!(target_feature = "simd128");
+    set_result(format!(
+        "{{\"version\":{},\"simd_backend\":{},\"simd128\":{}}}",
+        json_escape(env!("CARGO_PKG_VERSION")),
+        json_escape(TmacMatrix::simd_backend_name()),
+        simd128
+    ))
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_bench_prepare(rows: usize, cols: usize) -> usize {
+    let w_fp32 = synthetic_fp32_weights(rows, cols, 0.15, 0xB17_158);
+    let (tm, rep) = quantize_absmean(&w_fp32, rows, cols);
+    let tmac = TmacMatrix::from_ternary(&tm);
+    let dq_f32 = tm.dequantize_f32();
+    let mut amax = 0.0f32;
+    for &v in &dq_f32 {
+        amax = amax.max(v.abs());
+    }
+    let scale_i8 = if amax > 0.0 { amax / 127.0 } else { 1.0 };
+    let inv_i8 = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+    let w_i8: Vec<i8> = dq_f32.iter().map(|&v| (v * inv_i8).round().clamp(-127.0, 127.0) as i8).collect();
+    let x = synthetic_fp32_weights(1, cols, 1.0, 999);
+    let mut x_amax = 0.0f32;
+    for &v in &x {
+        x_amax = x_amax.max(v.abs());
+    }
+    let scale_x = if x_amax > 0.0 { x_amax / 127.0 } else { 1.0 };
+    let inv_x = if x_amax > 0.0 { 127.0 / x_amax } else { 0.0 };
+    let x_i8: Vec<i8> = x.iter().map(|&v| (v * inv_x).round().clamp(-127.0, 127.0) as i8).collect();
+    let total_scale_i8 = scale_i8 * scale_x;
+    let mut y_fp = vec![0.0f32; rows];
+    let mut y_tm = vec![0.0f32; rows];
+    gemv_f32_dense(&dq_f32, rows, cols, &x, &mut y_fp);
+    gemv_tmac(&tmac, &x, &mut y_tm);
+
+    let mut dot = 0.0f64;
+    let mut n1 = 0.0f64;
+    let mut n2 = 0.0f64;
+    for i in 0..rows {
+        dot += (y_fp[i] as f64) * (y_tm[i] as f64);
+        n1 += (y_fp[i] as f64).powi(2);
+        n2 += (y_tm[i] as f64).powi(2);
+    }
+    let cos = if n1 > 0.0 && n2 > 0.0 { dot / (n1.sqrt() * n2.sqrt()) } else { 1.0 };
+    let packed_bytes = tmac.packed_bytes();
+    let fp32_bytes = rows * cols * 4;
+
+    BENCH_STATE.with(|cell| {
+        *cell.borrow_mut() = Some(BenchState {
+            rows,
+            cols,
+            tmac,
+            dq_f32,
+            w_i8,
+            x_i8,
+            scale_i8: total_scale_i8,
+            x,
+            out: vec![0.0f32; rows],
+        });
+    });
+
+    set_result(format!(
+        "{{\"rows\":{rows},\"cols\":{cols},\"cosine\":{cos:.6},\"sparsity\":{:.4},\"packed_bytes\":{packed_bytes},\"fp32_bytes\":{fp32_bytes}}}",
+        rep.sparsity
+    ))
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_bench_run_tmac(iters: usize) -> f32 {
+    BENCH_STATE.with(|cell| {
+        let mut b = cell.borrow_mut();
+        let st = match b.as_mut() { Some(s) => s, None => return 0.0 };
+        for _ in 0..iters {
+            gemv_tmac(&st.tmac, &st.x, &mut st.out);
+        }
+        st.out.first().copied().unwrap_or(0.0)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_bench_run_i8(iters: usize) -> f32 {
+    BENCH_STATE.with(|cell| {
+        let mut b = cell.borrow_mut();
+        let st = match b.as_mut() { Some(s) => s, None => return 0.0 };
+        for _ in 0..iters {
+            gemv_i8_dense(&st.w_i8, st.rows, st.cols, &st.x_i8, st.scale_i8, &mut st.out);
+        }
+        st.out.first().copied().unwrap_or(0.0)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_bench_run_f32(iters: usize) -> f32 {
+    BENCH_STATE.with(|cell| {
+        let mut b = cell.borrow_mut();
+        let st = match b.as_mut() { Some(s) => s, None => return 0.0 };
+        for _ in 0..iters {
+            gemv_f32_dense(&st.dq_f32, st.rows, st.cols, &st.x, &mut st.out);
+        }
+        st.out.first().copied().unwrap_or(0.0)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_verify_trytevm() -> usize {
+    let rep = verify_trytevm_parity();
+    let toks: Vec<String> = rep
+        .output_tokens
+        .iter()
+        .map(|row| format!("[{}]", row.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",")))
+        .collect();
+    set_result(format!(
+        "{{\"roundtrip_ok\":{},\"total_weights\":{},\"packed_trytes\":{},\"zero_weights\":{},\"core_ops\":{},\"wq_flip_broken_coords\":{},\"cm_mlp_correct\":{},\"cm_mlp_total\":{},\"output_tokens\":[{}]}}",
+        rep.roundtrip_ok,
+        rep.total_weights,
+        rep.packed_trytes.len(),
+        rep.zero_weights,
+        rep.core_ops,
+        rep.wq_flip_broken_coords,
+        rep.cm_mlp_correct,
+        rep.cm_mlp_total,
+        toks.join(",")
+    ))
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_quantize_preview(rows: usize, cols: usize, seed: u32) -> usize {
+    let r = rows.clamp(4, 64);
+    let c = cols.clamp(4, 64);
+    let w = synthetic_fp32_weights(r, c, 0.12, seed as u64 + 1);
+    let (tm, rep) = quantize_absmean(&w, r, c);
+    let trits = tm.to_trits();
+    let byte5_bytes = tm.byte5_data.len();
+    let tryte6_bytes = tm.tryte6_data.len() * 2;
+    let trits_json: String = trits.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(",");
+    set_result(format!(
+        "{{\"rows\":{r},\"cols\":{c},\"gamma\":{:.6},\"zero_count\":{},\"sparsity\":{:.4},\"cosine_sim\":{:.5},\"rmse\":{:.5},\"fp32_bytes\":{},\"byte5_bytes\":{byte5_bytes},\"tryte6_bytes\":{tryte6_bytes},\"trits\":[{trits_json}]}}",
+        rep.gamma, rep.zero_count, rep.sparsity, rep.cosine_sim, rep.rmse, rep.fp32_bytes
+    ))
+}
+
+fn gguf_summary_json(gguf: &GgufFile) -> String {
+    let arch = gguf.metadata.get("general.architecture").and_then(|v| v.as_str()).unwrap_or("unknown");
+    let name = gguf.metadata.get("general.name").and_then(|v| v.as_str()).unwrap_or("(unnamed)");
+    let vocab_len = gguf
+        .metadata
+        .get("tokenizer.ggml.tokens")
+        .and_then(|v| v.as_str_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let mut total_elems = 0u64;
+    let mut total_bytes = 0u64;
+    let mut preview = Vec::new();
+    for (idx, t) in gguf.tensors.iter().enumerate() {
+        let el = t.n_elements() as u64;
+        let bz = t.byte_size().unwrap_or(0) as u64;
+        total_elems += el;
+        total_bytes += bz;
+        if idx < 24 {
+            let dims_s = t.dims.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("x");
+            preview.push(format!(
+                "{{\"name\":{},\"dtype\":{},\"dims\":{},\"bytes\":{bz}}}",
+                json_escape(&t.name),
+                json_escape(&format!("{:?}", t.dtype)),
+                json_escape(&dims_s)
+            ));
+        }
+    }
+    format!(
+        "{{\"version\":{},\"arch\":{},\"name\":{},\"kv_count\":{},\"vocab_size\":{},\"tensor_count\":{},\"total_elements\":{total_elems},\"total_tensor_bytes\":{total_bytes},\"tensors\":[{}]}}",
+        gguf.version,
+        json_escape(arch),
+        json_escape(name),
+        gguf.metadata.len(),
+        vocab_len,
+        gguf.tensors.len(),
+        preview.join(",")
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_inspect_gguf_header(ptr: *const u8, len: usize) -> usize {
+    let slice = std::slice::from_raw_parts(ptr, len);
+    match GgufFile::parse_header_only(slice) {
+        Ok(g) => set_result(gguf_summary_json(&g)),
+        Err(e) => set_result(format!("{{\"error\":{}}}", json_escape(&e.to_string()))),
+    }
+}
+
+fn load_model_from_gguf(gguf: &GgufFile) -> Result<String, String> {
+    let summary = gguf_summary_json(gguf);
+    let model = GgufBitnetModel::from_gguf_with_options(gguf, LoadOptions { q8_head: true })
+        .map_err(|e| e.to_string())?;
+    let tmac_kb = model.tmac_weight_bytes() as f64 / 1024.0;
+    let emb_kb = model.embedding_bytes() as f64 / 1024.0;
+    let cfg_json = format!(
+        "{{\"loaded\":true,\"arch\":{},\"name\":{},\"layers\":{},\"d_model\":{},\"heads\":{},\"kv_heads\":{},\"d_ff\":{},\"vocab_size\":{},\"tmac_kb\":{tmac_kb:.1},\"emb_kb\":{emb_kb:.1},\"summary\":{summary}}}",
+        json_escape(&model.cfg.arch),
+        json_escape(&model.model_name),
+        model.cfg.n_layers,
+        model.cfg.d_model,
+        model.cfg.n_heads,
+        model.cfg.n_kv_heads,
+        model.cfg.d_ff,
+        model.cfg.vocab_size,
+    );
+    let scratch = ForwardScratch::new(&model.cfg);
+    let cache = GgufKvCache::new_with_mode(model.cfg.n_layers, KvQuantMode::Q8);
+    let pool = TmacPool::new(1);
+    MODEL_STATE.with(|cell| {
+        *cell.borrow_mut() = Some(LoadedModelState { model, pool, scratch, cache });
+    });
+    Ok(cfg_json)
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_load_demo_gguf() -> usize {
+    let bytes = build_demo_bitnet_gguf_bytes();
+    let res = GgufFile::parse(&bytes)
+        .map_err(|e| e.to_string())
+        .and_then(|g| load_model_from_gguf(&g));
+    match res {
+        Ok(j) => set_result(j),
+        Err(e) => set_result(format!("{{\"error\":{}}}", json_escape(&e))),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_load_gguf_bytes(ptr: *const u8, len: usize) -> usize {
+    let slice = std::slice::from_raw_parts(ptr, len);
+    let res = GgufFile::parse(slice)
+        .map_err(|e| e.to_string())
+        .and_then(|g| load_model_from_gguf(&g));
+    match res {
+        Ok(j) => set_result(j),
+        Err(e) => set_result(format!("{{\"error\":{}}}", json_escape(&e))),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_generate_gguf(
+    prompt_ptr: *const u8,
+    prompt_len: usize,
+    steps: usize,
+    temp: f32,
+) -> usize {
+    let prompt_bytes = std::slice::from_raw_parts(prompt_ptr, prompt_len);
+    let prompt = String::from_utf8_lossy(prompt_bytes);
+    MODEL_STATE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let st = match guard.as_mut() {
+            Some(s) => s,
+            None => return set_result(r#"{"error":"no GGUF model loaded"}"#.into()),
+        };
+        let prompt_ids = st.model.tokenizer.encode(&prompt, true);
+        let (reused, new_pre) = st.model.prefill_incremental(
+            &prompt_ids,
+            &mut st.cache,
+            &mut st.scratch,
+            &st.pool,
+        );
+        let sampler = SamplerConfig {
+            temperature: temp.max(0.0),
+            top_k: 40,
+            top_p: 0.9,
+            repeat_penalty: 1.1,
+            seed: 42,
+        };
+        let mut rng = sampler.seed;
+        let mut recent = prompt_ids.clone();
+        let mut pos = prompt_ids.len();
+        let mut next_tok = sample_token(&st.scratch.logits, &recent, &sampler, &mut rng);
+        let mut text = String::new();
+        let mut out_ids = Vec::new();
+        let n_steps = steps.clamp(1, 256);
+        for s in 0..n_steps {
+            if st.model.tokenizer.is_stop_token(next_tok) {
+                break;
+            }
+            out_ids.push(next_tok);
+            recent.push(next_tok);
+            text.push_str(&st.model.tokenizer.decode_token(next_tok));
+            if s + 1 >= n_steps {
+                break;
+            }
+            st.model.forward_token_pooled(
+                next_tok,
+                pos,
+                &mut st.cache,
+                &mut st.scratch,
+                &st.pool,
+                true,
+            );
+            pos += 1;
+            let ws = recent.len().saturating_sub(64);
+            next_tok = sample_token(&st.scratch.logits, &recent[ws..], &sampler, &mut rng);
+        }
+        set_result(format!(
+            "{{\"prompt_tokens\":{},\"kv_reused\":{reused},\"new_prefill\":{new_pre},\"generated_tokens\":{},\"kv_bytes\":{},\"text\":{}}}",
+            prompt_ids.len(),
+            out_ids.len(),
+            st.cache.byte_size(),
+            json_escape(&text),
+        ))
+    })
+}

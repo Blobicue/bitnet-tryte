@@ -721,6 +721,13 @@ impl GgufFile {
         Ok(Self { version, alignment, metadata, tensors, data_offset, raw_data })
     }
 
+    /// Parse ONLY the GGUF v2/v3 metadata + tensor descriptors from a leading header slice
+    /// (allowing multi-GB `.gguf` inspection in WASM from just the first few MB!).
+    pub fn parse_header_only(buf: &[u8]) -> io::Result<Self> {
+        let (version, alignment, metadata, tensors, data_offset) = Self::parse_header(buf)?;
+        Ok(Self { version, alignment, metadata, tensors, data_offset, raw_data: Vec::new() })
+    }
+
     pub fn tensor_info(&self, name: &str) -> Option<&GgufTensorInfo> {
         self.tensors.iter().find(|t| t.name == name)
     }

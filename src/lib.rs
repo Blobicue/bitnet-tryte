@@ -8,8 +8,11 @@ pub mod gguf_model;
 pub mod json;
 pub mod kernel;
 pub mod quantize;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod server;
 pub mod ternary;
 pub mod tmac;
 pub mod tokenizer;
 pub mod transformer;
+#[cfg(target_arch = "wasm32")]
+pub mod wasm_api;

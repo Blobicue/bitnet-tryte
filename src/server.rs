@@ -9,7 +9,9 @@
 //! - `POST /v1/completions`       — OpenAI Legacy Completions (`stream: true|false`)
 //! - `POST /v1/reset`             — Clear KV cache cleanly
 
-use crate::gguf_model::{sample_token, ForwardScratch, GgufBitnetModel, GgufKvCache, SamplerConfig};
+use crate::gguf_model::{
+    sample_token, ForwardScratch, GgufBitnetModel, GgufKvCache, KvQuantMode, SamplerConfig,
+};
 use crate::json::{json_escape, parse_json, JsonValue};
 use crate::tmac::{TmacMatrix, TmacPool};
 use std::io::{self, Read, Write};
@@ -24,6 +26,7 @@ pub struct ServerConfig {
     pub host: String,
     pub port: u16,
     pub threads: usize,
+    pub kv_mode: KvQuantMode,
     pub default_system: String,
     pub load_ms: f64,
 }
@@ -37,6 +40,7 @@ struct EngineState {
 struct SharedServer {
     model: GgufBitnetModel,
     model_id: String,
+    kv_mode: KvQuantMode,
     default_system: String,
     threads: usize,
     load_ms: f64,
@@ -264,7 +268,7 @@ fn handle_models_json(srv: &SharedServer) -> String {
     let total_mb = tmac_mb + emb_mb;
     let kv = srv.kv_len.load(Ordering::Relaxed);
     format!(
-        "{{\"object\":\"list\",\"data\":[{{\"id\":{},\"object\":\"model\",\"created\":{},\"owned_by\":\"bitnet-tryte\",\"bitnet_tryte\":{{\"version\":{},\"arch\":{},\"layers\":{},\"d_model\":{},\"d_ff\":{},\"heads\":{},\"kv_heads\":{},\"vocab_size\":{},\"simd_backend\":{},\"head_mode\":{},\"threads\":{},\"tmac_mb\":{:.1},\"embd_mb\":{:.1},\"total_mb\":{:.1},\"load_ms\":{:.1},\"kv_len\":{}}}}} ]}}",
+        "{{\"object\":\"list\",\"data\":[{{\"id\":{},\"object\":\"model\",\"created\":{},\"owned_by\":\"bitnet-tryte\",\"bitnet_tryte\":{{\"version\":{},\"arch\":{},\"layers\":{},\"d_model\":{},\"d_ff\":{},\"heads\":{},\"kv_heads\":{},\"vocab_size\":{},\"simd_backend\":{},\"head_mode\":{},\"kv_mode\":{},\"threads\":{},\"tmac_mb\":{:.1},\"embd_mb\":{:.1},\"total_mb\":{:.1},\"load_ms\":{:.1},\"kv_len\":{}}}}} ]}}",
         json_escape(&srv.model_id),
         unix_ts(),
         json_escape(env!("CARGO_PKG_VERSION")),
@@ -277,6 +281,7 @@ fn handle_models_json(srv: &SharedServer) -> String {
         srv.model.cfg.vocab_size,
         json_escape(TmacMatrix::simd_backend_name()),
         json_escape(srv.model.head_mode_name()),
+        json_escape(srv.kv_mode.as_str()),
         srv.threads,
         tmac_mb,
         emb_mb,
@@ -588,16 +593,17 @@ pub fn run_server(model: GgufBitnetModel, cfg: ServerConfig) -> io::Result<()> {
     println!("  Web UI   : http://{addr}/");
     println!("  OpenAI   : http://{addr}/v1/chat/completions  (SSE streaming & non-streaming)");
     println!("  Model    : {model_id} ({}, {} layers, d={}, vocab={})", model.cfg.arch, model.cfg.n_layers, model.cfg.d_model, model.cfg.vocab_size);
-    println!("  Backend  : {} ({} threads) | Head: {}", TmacMatrix::simd_backend_name(), cfg.threads, model.head_mode_name());
+    println!("  Backend  : {} ({} threads) | Head: {} | KV: {}", TmacMatrix::simd_backend_name(), cfg.threads, model.head_mode_name(), cfg.kv_mode.as_str());
     println!("  Memory   : loaded in {:.1} ms | T-MAC: {:.1} MB + Embd: {:.1} MB = {:.1} MB total", cfg.load_ms, tmac_mb, emb_mb, tmac_mb + emb_mb);
     println!("  Ready    : listening on http://{addr} (Ctrl+C to stop)\n");
 
     let scratch = ForwardScratch::new(&model.cfg);
-    let cache = GgufKvCache::new(model.cfg.n_layers);
+    let cache = GgufKvCache::new_with_mode(model.cfg.n_layers, cfg.kv_mode);
     let pool = TmacPool::new(cfg.threads);
     let shared = Arc::new(SharedServer {
         model,
         model_id,
+        kv_mode: cfg.kv_mode,
         default_system: cfg.default_system,
         threads: cfg.threads,
         load_ms: cfg.load_ms,

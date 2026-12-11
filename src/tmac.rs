@@ -228,55 +228,64 @@ impl Q8EmbeddingTable {
         let mut quants = vec![0i8; rows * cols_padded];
         let mut scales = vec![0.0f32; rows * blocks_per_row];
 
-        let n_workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .min(rows.max(1));
-        let rpt = rows.div_ceil(n_workers);
-
-        std::thread::scope(|s| {
-            let mut q_rem = quants.as_mut_slice();
-            let mut sc_rem = scales.as_mut_slice();
-            let mut r0 = 0usize;
-            while r0 < rows {
-                let r1 = (r0 + rpt).min(rows);
-                let rc = r1 - r0;
-                let (q_chunk, q_next) = q_rem.split_at_mut(rc * cols_padded);
-                let (sc_chunk, sc_next) = sc_rem.split_at_mut(rc * blocks_per_row);
-                q_rem = q_next;
-                sc_rem = sc_next;
-                s.spawn(move || {
-                    let mut buf = [0.0f32; Q8_BLOCK];
-                    for lr in 0..rc {
-                        let gr = r0 + lr;
-                        let src_row = &f16_bits[gr * cols..(gr + 1) * cols];
-                        let dst_q = &mut q_chunk[lr * cols_padded..(lr + 1) * cols_padded];
-                        let dst_s = &mut sc_chunk[lr * blocks_per_row..(lr + 1) * blocks_per_row];
-                        for b in 0..blocks_per_row {
-                            let c0 = b * Q8_BLOCK;
-                            let len = (cols - c0).min(Q8_BLOCK);
-                            let mut amax = 0.0f32;
-                            for i in 0..len {
-                                let v = lut[src_row[c0 + i] as usize];
-                                buf[i] = v;
-                                amax = amax.max(v.abs());
-                            }
-                            for item in buf.iter_mut().skip(len) {
-                                *item = 0.0;
-                            }
-                            let scale = amax / 127.0;
-                            let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
-                            dst_s[b] = scale;
-                            let qb = &mut dst_q[c0..c0 + Q8_BLOCK];
-                            for i in 0..len {
-                                qb[i] = (buf[i] * inv).round().clamp(-127.0, 127.0) as i8;
-                            }
-                        }
+        let quant_chunk = |r0: usize, rc: usize, q_chunk: &mut [i8], sc_chunk: &mut [f32]| {
+            let mut buf = [0.0f32; Q8_BLOCK];
+            for lr in 0..rc {
+                let gr = r0 + lr;
+                let src_row = &f16_bits[gr * cols..(gr + 1) * cols];
+                let dst_q = &mut q_chunk[lr * cols_padded..(lr + 1) * cols_padded];
+                let dst_s = &mut sc_chunk[lr * blocks_per_row..(lr + 1) * blocks_per_row];
+                for b in 0..blocks_per_row {
+                    let c0 = b * Q8_BLOCK;
+                    let len = (cols - c0).min(Q8_BLOCK);
+                    let mut amax = 0.0f32;
+                    for i in 0..len {
+                        let v = lut[src_row[c0 + i] as usize];
+                        buf[i] = v;
+                        amax = amax.max(v.abs());
                     }
-                });
-                r0 = r1;
+                    for item in buf.iter_mut().skip(len) {
+                        *item = 0.0;
+                    }
+                    let scale = amax / 127.0;
+                    let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+                    dst_s[b] = scale;
+                    let qb = &mut dst_q[c0..c0 + Q8_BLOCK];
+                    for i in 0..len {
+                        qb[i] = (buf[i] * inv).round().clamp(-127.0, 127.0) as i8;
+                    }
+                }
             }
-        });
+        };
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            quant_chunk(0, rows, &mut quants, &mut scales);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let n_workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .min(rows.max(1));
+            let rpt = rows.div_ceil(n_workers);
+
+            std::thread::scope(|s| {
+                let mut q_rem = quants.as_mut_slice();
+                let mut sc_rem = scales.as_mut_slice();
+                let mut r0 = 0usize;
+                while r0 < rows {
+                    let r1 = (r0 + rpt).min(rows);
+                    let rc = r1 - r0;
+                    let (q_chunk, q_next) = q_rem.split_at_mut(rc * cols_padded);
+                    let (sc_chunk, sc_next) = sc_rem.split_at_mut(rc * blocks_per_row);
+                    q_rem = q_next;
+                    sc_rem = sc_next;
+                    s.spawn(move || quant_chunk(r0, rc, q_chunk, sc_chunk));
+                    r0 = r1;
+                }
+            });
+        }
 
         Self { rows, cols, cols_padded, blocks_per_row, quants, scales }
     }
@@ -527,7 +536,15 @@ impl TmacMatrix {
             }
             return "x86_64 scalar LUT fallback";
         }
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            "WASM simd128 i8x16_swizzle (T-MAC TL1)"
+        }
+        #[cfg(not(any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )))]
         {
             "portable scalar LUT"
         }
@@ -850,6 +867,87 @@ unsafe fn tile_kernel_avx2(
     }
 }
 
+/// WebAssembly `simd128` `i8x16_swizzle` 16-byte register LUT kernel:
+/// 128 multiplication-free ternary MACs per quad iteration directly in the browser!
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(never)]
+fn tile_kernel_wasm_simd128(
+    tile_data: &[u8],
+    luts: &[[i8; 16]],
+    q_start: usize,
+    q_end: usize,
+    acc: &mut [i32; TILE_ROWS],
+) {
+    use core::arch::wasm32::*;
+    unsafe {
+        let mask0f = u8x16_splat(0x0F);
+        let mut s0 = i32x4_splat(0);
+        let mut s1 = i32x4_splat(0);
+        let mut s2 = i32x4_splat(0);
+        let mut s3 = i32x4_splat(0);
+        let mut s4 = i32x4_splat(0);
+        let mut s5 = i32x4_splat(0);
+        let mut s6 = i32x4_splat(0);
+        let mut s7 = i32x4_splat(0);
+
+        let mut q = q_start;
+        while q < q_end {
+            let chunk_end = (q + 64).min(q_end);
+            let mut a0 = i16x8_splat(0);
+            let mut a1 = i16x8_splat(0);
+            let mut a2 = i16x8_splat(0);
+            let mut a3 = i16x8_splat(0);
+
+            let mut w_ptr = tile_data.as_ptr().add(q * TILE_ROWS);
+            let mut l_ptr = luts.as_ptr().add(q * 2) as *const i8;
+            let mut n = chunk_end - q;
+            while n > 0 {
+                let b_lo = v128_load(w_ptr as *const v128);
+                let b_hi = v128_load(w_ptr.add(16) as *const v128);
+                let lut_a = v128_load(l_ptr as *const v128);
+                let lut_b = v128_load(l_ptr.add(16) as *const v128);
+
+                let p0_a = i8x16_swizzle(lut_a, v128_and(b_lo, mask0f));
+                let p0_b = i8x16_swizzle(lut_b, u8x16_shr(b_lo, 4));
+                let p1_a = i8x16_swizzle(lut_a, v128_and(b_hi, mask0f));
+                let p1_b = i8x16_swizzle(lut_b, u8x16_shr(b_hi, 4));
+
+                a0 = i16x8_add(a0, i16x8_add(i16x8_extend_low_i8x16(p0_a), i16x8_extend_low_i8x16(p0_b)));
+                a1 = i16x8_add(a1, i16x8_add(i16x8_extend_high_i8x16(p0_a), i16x8_extend_high_i8x16(p0_b)));
+                a2 = i16x8_add(a2, i16x8_add(i16x8_extend_low_i8x16(p1_a), i16x8_extend_low_i8x16(p1_b)));
+                a3 = i16x8_add(a3, i16x8_add(i16x8_extend_high_i8x16(p1_a), i16x8_extend_high_i8x16(p1_b)));
+
+                w_ptr = w_ptr.add(32);
+                l_ptr = l_ptr.add(32);
+                n -= 1;
+            }
+
+            s0 = i32x4_add(s0, i32x4_extend_low_i16x8(a0));
+            s1 = i32x4_add(s1, i32x4_extend_high_i16x8(a0));
+            s2 = i32x4_add(s2, i32x4_extend_low_i16x8(a1));
+            s3 = i32x4_add(s3, i32x4_extend_high_i16x8(a1));
+            s4 = i32x4_add(s4, i32x4_extend_low_i16x8(a2));
+            s5 = i32x4_add(s5, i32x4_extend_high_i16x8(a2));
+            s6 = i32x4_add(s6, i32x4_extend_low_i16x8(a3));
+            s7 = i32x4_add(s7, i32x4_extend_high_i16x8(a3));
+            q = chunk_end;
+        }
+
+        let mut tmp = [0i32; TILE_ROWS];
+        v128_store(tmp.as_mut_ptr() as *mut v128, s0);
+        v128_store(tmp.as_mut_ptr().add(4) as *mut v128, s1);
+        v128_store(tmp.as_mut_ptr().add(8) as *mut v128, s2);
+        v128_store(tmp.as_mut_ptr().add(12) as *mut v128, s3);
+        v128_store(tmp.as_mut_ptr().add(16) as *mut v128, s4);
+        v128_store(tmp.as_mut_ptr().add(20) as *mut v128, s5);
+        v128_store(tmp.as_mut_ptr().add(24) as *mut v128, s6);
+        v128_store(tmp.as_mut_ptr().add(28) as *mut v128, s7);
+        for r in 0..TILE_ROWS {
+            acc[r] += tmp[r];
+        }
+    }
+}
+
 #[inline]
 fn run_tile(tile_data: &[u8], luts: &[[i8; 16]], q_start: usize, q_end: usize, acc: &mut [i32; TILE_ROWS]) {
     #[cfg(target_arch = "aarch64")]
@@ -864,8 +962,66 @@ fn run_tile(tile_data: &[u8], luts: &[[i8; 16]], q_start: usize, q_end: usize, a
             return;
         }
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        tile_kernel_wasm_simd128(tile_data, luts, q_start, q_end, acc);
+        return;
+    }
     #[allow(unreachable_code)]
     tile_kernel_scalar(tile_data, luts, q_start, q_end, acc);
+}
+
+/// Evaluate a range of 32-row tiles across a batch of `luts.len()` activation vectors simultaneously,
+/// keeping each `20–54 KB` weight tile hot in L1d/L2 cache across all `B` tokens!
+/// SAFETY: Caller guarantees `out_base` points to `[luts.len() * mat.rows]` and disjoint tile ranges
+/// write strictly disjoint rows `[tile_start*32 .. tile_end*32)` in every batch item.
+unsafe fn eval_tile_range_batched(
+    mat: &TmacMatrix,
+    luts: &[TmacActivationLut],
+    tile_start: usize,
+    tile_end: usize,
+    out_base: *mut f32,
+) {
+    let tile_stride = mat.quads * TILE_ROWS;
+    let rows = mat.rows;
+    if let Some(gamma) = mat.uniform_scale {
+        for tile in tile_start..tile_end {
+            let td = &mat.data[tile * tile_stride..(tile + 1) * tile_stride];
+            let r0 = tile * TILE_ROWS;
+            let count = (rows - r0).min(TILE_ROWS);
+            for (b, lut) in luts.iter().enumerate() {
+                let mut acc = [0i32; TILE_ROWS];
+                run_tile(td, &lut.tables, 0, mat.quads, &mut acc);
+                let total_scale = gamma * lut.scale_x;
+                let dst = out_base.add(b * rows + r0);
+                for r in 0..count {
+                    *dst.add(r) = (acc[r] as f32) * total_scale;
+                }
+            }
+        }
+    } else {
+        let n_blocks = mat.cols / QK_K;
+        for tile in tile_start..tile_end {
+            let td = &mat.data[tile * tile_stride..(tile + 1) * tile_stride];
+            let r0 = tile * TILE_ROWS;
+            let count = (rows - r0).min(TILE_ROWS);
+            for (b, lut) in luts.iter().enumerate() {
+                let mut f_acc = [0.0f32; TILE_ROWS];
+                for blk in 0..n_blocks {
+                    let mut acc = [0i32; TILE_ROWS];
+                    run_tile(td, &lut.tables, blk * 64, (blk + 1) * 64, &mut acc);
+                    for r in 0..count {
+                        let sc = mat.block_scales[(r0 + r) * n_blocks + blk];
+                        f_acc[r] += (acc[r] as f32) * sc;
+                    }
+                }
+                let dst = out_base.add(b * rows + r0);
+                for r in 0..count {
+                    *dst.add(r) = f_acc[r] * lut.scale_x;
+                }
+            }
+        }
+    }
 }
 
 fn eval_tile_range(
@@ -928,31 +1084,40 @@ pub fn gemv_tmac(mat: &TmacMatrix, x: &[f32], out: &mut [f32]) {
 pub fn gemv_tmac_mt(mat: &TmacMatrix, x: &[f32], out: &mut [f32], num_threads: usize) {
     assert_eq!(x.len(), mat.cols);
     assert_eq!(out.len(), mat.rows);
-    let threads = num_threads.max(1).min(mat.n_tiles.max(1));
-    if threads == 1 || mat.rows * mat.cols < 33_554_432 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = num_threads;
         gemv_tmac(mat, x, out);
         return;
     }
-    let lut = TmacActivationLut::build(x, mat.cols_padded);
-    let tiles_per_thread = mat.n_tiles.div_ceil(threads);
-
-    std::thread::scope(|s| {
-        let mut remaining = out;
-        let mut tile_start = 0usize;
-        while tile_start < mat.n_tiles {
-            let tile_end = (tile_start + tiles_per_thread).min(mat.n_tiles);
-            let row_start = tile_start * TILE_ROWS;
-            let row_end = (tile_end * TILE_ROWS).min(mat.rows);
-            let chunk_len = row_end - row_start;
-            let (chunk, rest) = remaining.split_at_mut(chunk_len);
-            remaining = rest;
-            let lut_ref = &lut;
-            s.spawn(move || {
-                eval_tile_range(mat, lut_ref, tile_start, tile_end, chunk, row_start);
-            });
-            tile_start = tile_end;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let threads = num_threads.max(1).min(mat.n_tiles.max(1));
+        if threads == 1 || mat.rows * mat.cols < 33_554_432 {
+            gemv_tmac(mat, x, out);
+            return;
         }
-    });
+        let lut = TmacActivationLut::build(x, mat.cols_padded);
+        let tiles_per_thread = mat.n_tiles.div_ceil(threads);
+
+        std::thread::scope(|s| {
+            let mut remaining = out;
+            let mut tile_start = 0usize;
+            while tile_start < mat.n_tiles {
+                let tile_end = (tile_start + tiles_per_thread).min(mat.n_tiles);
+                let row_start = tile_start * TILE_ROWS;
+                let row_end = (tile_end * TILE_ROWS).min(mat.rows);
+                let chunk_len = row_end - row_start;
+                let (chunk, rest) = remaining.split_at_mut(chunk_len);
+                remaining = rest;
+                let lut_ref = &lut;
+                s.spawn(move || {
+                    eval_tile_range(mat, lut_ref, tile_start, tile_end, chunk, row_start);
+                });
+                tile_start = tile_end;
+            }
+        });
+    }
 }
 
 /// Persistent zero-dependency thread pool (`std::sync::Barrier`) for zero-spawn multi-core
@@ -968,6 +1133,7 @@ pub struct TmacPool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PoolJobKind {
     Tmac,
+    TmacBatched,
     F16Gemv,
     Q8Gemv,
 }
@@ -981,10 +1147,17 @@ struct PoolJob {
     n_tiles: usize,
     rows: usize,
     cols: usize,
+    batch: usize,
 }
 
 impl TmacPool {
     pub fn new(n_threads: usize) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        let n = {
+            let _ = n_threads;
+            1usize
+        };
+        #[cfg(not(target_arch = "wasm32"))]
         let n = n_threads.max(1);
         let job = std::sync::Arc::new(std::sync::Mutex::new(PoolJob {
             shutdown: false,
@@ -995,20 +1168,23 @@ impl TmacPool {
             n_tiles: 0,
             rows: 0,
             cols: 0,
+            batch: 1,
         }));
         let start_bar = std::sync::Arc::new(std::sync::Barrier::new(n));
         let end_bar = std::sync::Arc::new(std::sync::Barrier::new(n));
+        #[allow(unused_mut)]
         let mut workers = Vec::with_capacity(n - 1);
 
+        #[cfg(not(target_arch = "wasm32"))]
         for tid in 1..n {
             let job_c = std::sync::Arc::clone(&job);
             let sb = std::sync::Arc::clone(&start_bar);
             let eb = std::sync::Arc::clone(&end_bar);
             workers.push(std::thread::spawn(move || loop {
                 sb.wait();
-                let (shutdown, kind, mat_ptr, lut_ptr, out_ptr, n_tiles, rows, cols) = {
+                let (shutdown, kind, mat_ptr, lut_ptr, out_ptr, n_tiles, rows, cols, batch) = {
                     let g = job_c.lock().unwrap();
-                    (g.shutdown, g.kind, g.mat_ptr, g.lut_ptr, g.out_ptr, g.n_tiles, g.rows, g.cols)
+                    (g.shutdown, g.kind, g.mat_ptr, g.lut_ptr, g.out_ptr, g.n_tiles, g.rows, g.cols, g.batch)
                 };
                 if shutdown {
                     break;
@@ -1029,6 +1205,18 @@ impl TmacPool {
                                     r_end - r_start,
                                 );
                                 eval_tile_range(mat, lut, ts, te, out, r_start);
+                            }
+                        }
+                    }
+                    PoolJobKind::TmacBatched => {
+                        let tpt = n_tiles.div_ceil(n);
+                        let ts = tid * tpt;
+                        let te = (ts + tpt).min(n_tiles);
+                        if ts < te {
+                            unsafe {
+                                let mat = &*(mat_ptr as *const TmacMatrix);
+                                let luts = std::slice::from_raw_parts(lut_ptr as *const TmacActivationLut, batch);
+                                eval_tile_range_batched(mat, luts, ts, te, out_ptr as *mut f32);
                             }
                         }
                     }
@@ -1098,6 +1286,51 @@ impl TmacPool {
         let te = tpt.min(mat.n_tiles);
         let r_end = (te * TILE_ROWS).min(mat.rows);
         eval_tile_range(mat, &lut, 0, te, &mut out[0..r_end], 0);
+        self.end_bar.wait();
+    }
+
+    /// Batched multi-core T-MAC GEMM (`out[b] = mat * xs[b]` for `b in 0..batch`):
+    /// amortizes each `TmacMatrix` DRAM read + thread-barrier sync across all `batch` prompt tokens!
+    pub fn gemm_batched(&self, mat: &TmacMatrix, xs: &[f32], out: &mut [f32], batch: usize) {
+        assert_eq!(xs.len(), batch * mat.cols);
+        assert_eq!(out.len(), batch * mat.rows);
+        if batch == 0 {
+            return;
+        }
+        if batch == 1 {
+            self.gemv(mat, xs, out);
+            return;
+        }
+        let mut luts = Vec::with_capacity(batch);
+        for b in 0..batch {
+            luts.push(TmacActivationLut::build(
+                &xs[b * mat.cols..(b + 1) * mat.cols],
+                mat.cols_padded,
+            ));
+        }
+        if self.n_threads == 1 || mat.rows * mat.cols * batch < 512_000 {
+            unsafe {
+                eval_tile_range_batched(mat, &luts, 0, mat.n_tiles, out.as_mut_ptr());
+            }
+            return;
+        }
+        {
+            let mut g = self.job.lock().unwrap();
+            g.kind = PoolJobKind::TmacBatched;
+            g.mat_ptr = mat as *const TmacMatrix as usize;
+            g.lut_ptr = luts.as_ptr() as usize;
+            g.out_ptr = out.as_mut_ptr() as usize;
+            g.n_tiles = mat.n_tiles;
+            g.rows = mat.rows;
+            g.cols = mat.cols;
+            g.batch = batch;
+        }
+        self.start_bar.wait();
+        let tpt = mat.n_tiles.div_ceil(self.n_threads);
+        let te = tpt.min(mat.n_tiles);
+        unsafe {
+            eval_tile_range_batched(mat, &luts, 0, te, out.as_mut_ptr());
+        }
         self.end_bar.wait();
     }
 
