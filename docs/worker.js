@@ -801,6 +801,35 @@ async function startChat(msg) {
   }
 }
 
+async function embedTextBatch(reqId, texts) {
+  if (!wasm) throw new Error('WASM not initialized');
+  const vectors = [];
+  let dim = 0;
+  for (let i = 0; i < texts.length; i++) {
+    const t = String(texts[i] || '').replace(/\x1e/g, ' ');
+    if (activeBackend === 'webgpu' && gpuEngine) {
+      const b = te.encode(t);
+      const nIds = withWasmBytes(b, (p, n) => wasm.wasm_tok_encode_turns(p, n));
+      if (!nIds) throw new Error('Tokenizer not loaded');
+      const idPtr = wasm.wasm_gpu_u32_ptr();
+      const ids = Array.from(new Uint32Array(wasm.memory.buffer, idPtr, nIds));
+      const vec = await gpuEngine.embedTokens(ids);
+      dim = vec.length;
+      vectors.push(Array.from(vec));
+    } else {
+      const b = te.encode(t);
+      withWasmBytes(b, (p, n) => wasm.wasm_embed_text(p, n));
+      const res = readResultJson();
+      if (res.error) throw new Error(res.error);
+      dim = res.dim || 0;
+      const ptr = wasm.wasm_gpu_f32_ptr();
+      const view = new Float32Array(wasm.memory.buffer, ptr, dim);
+      vectors.push(Array.from(view));
+    }
+  }
+  self.postMessage({ type: 'embed_result', reqId, dim, vectors, backend: activeBackend });
+}
+
 self.onmessage = async (ev) => {
   const msg = ev.data || {};
   try {
@@ -818,6 +847,8 @@ self.onmessage = async (ev) => {
       await loadChainModel(msg.chainBytes, msg.modelId, msg.engine);
     } else if (msg.type === 'embed_active_to_chain') {
       await embedActiveModelToChain(msg.chunkKb, msg.difficulty, msg.lastPrompt, msg.lastReply);
+    } else if (msg.type === 'embed_batch') {
+      await embedTextBatch(msg.reqId, msg.texts || []);
     } else if (msg.type === 'chat') {
       if (!generating) await startChat(msg);
     } else if (msg.type === 'stop') {

@@ -116,7 +116,26 @@
   }
   .msg { padding: 10px 13px; border-radius: 11px; font-size: 13.5px; white-space: pre-wrap; word-break: break-word; max-width: 92%; }
   .msg.user { align-self: flex-end; background: rgba(56, 189, 248, 0.15); border: 1px solid rgba(56, 189, 248, 0.35); }
-  .msg.assistant { align-self: flex-start; background: var(--panel-2); border: 1px solid var(--border); }
+  .msg.assistant { align-self: flex-start; background: var(--panel-2); border: 1px solid var(--border); white-space: normal; }
+  .msg.assistant p { margin: 0 0 6px; }
+  .msg.assistant p:last-child { margin-bottom: 0; }
+  .msg.assistant h3 { margin: 6px 0 4px; font-size: 14px; color: var(--cyan); }
+  .msg.assistant ul, .msg.assistant ol { margin: 4px 0 6px 18px; padding: 0; }
+  .msg.assistant code { font-family: var(--mono); font-size: 12px; background: rgba(8, 11, 17, 0.7); padding: 1px 5px; border-radius: 5px; color: #7dd3fc; }
+  .code-wrap { margin: 8px 0; border: 1px solid var(--border); border-radius: 9px; overflow: hidden; background: #060910; }
+  .code-hdr { display: flex; justify-content: space-between; align-items: center; padding: 4px 10px; background: #0d1320; border-bottom: 1px solid var(--border); font-family: var(--mono); font-size: 11px; color: var(--muted); }
+  .copy-btn { background: var(--panel-2); color: var(--cyan); border: 1px solid var(--border); border-radius: 6px; padding: 2px 8px; font-family: var(--mono); font-size: 10.5px; cursor: pointer; }
+  .copy-btn:hover { border-color: var(--cyan); background: #1d2942; }
+  .code-wrap pre { margin: 0; padding: 10px; overflow-x: auto; font-family: var(--mono); font-size: 12px; line-height: 1.45; color: #e2e8f0; white-space: pre; }
+  .code-wrap pre code { background: none; padding: 0; color: inherit; }
+  .msg-foot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px; padding-top: 6px; border-top: 1px solid rgba(35, 48, 74, 0.65); font-family: var(--mono); font-size: 11px; color: var(--muted); }
+  .rcpt-badge { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px; border: 1px solid rgba(52, 211, 153, 0.45); background: rgba(52, 211, 153, 0.11); color: var(--emerald); font-family: var(--mono); font-size: 10.5px; }
+  .cite-bar { display: flex; gap: 5px; flex-wrap: wrap; margin-bottom: 7px; }
+  .cite-pill { font-family: var(--mono); font-size: 10.5px; padding: 2px 7px; border-radius: 999px; background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.35); color: var(--cyan); }
+  .rag-bar { background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; margin-bottom: 10px; display: flex; flex-direction: column; gap: 6px; }
+  .rag-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; }
+  .rag-pills { display: flex; gap: 5px; flex-wrap: wrap; }
+  .rag-doc-pill { font-family: var(--mono); font-size: 10.5px; padding: 2px 7px; border-radius: 6px; background: rgba(52, 211, 153, 0.1); border: 1px solid rgba(52, 211, 153, 0.32); color: var(--emerald); }
   .msg.sys { align-self: center; font-family: var(--mono); font-size: 12px; color: var(--muted); background: transparent; padding: 4px; }
   .msg .meta { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-top: 6px; }
 
@@ -146,8 +165,8 @@
       <div class="brand">
         <div class="logo">{-1}</div>
         <div>
-          <h1>bitnet-tryte <span id="ver" style="color:var(--cyan);font-family:var(--mono);font-size:15px;">v0.15.0</span></h1>
-          <div class="subtitle">Zero-Dependency Pure-Rust 1.58-Bit BitNet, Sparse MoE &amp; 103-Model HuggingFace GGUF Hub &middot; WebGPU <code>Q4_32</code> + Ed25519 <code>.tchain</code> Studio</div>
+          <h1>bitnet-tryte <span id="ver" style="color:var(--cyan);font-family:var(--mono);font-size:15px;">v0.16.0</span></h1>
+          <div class="subtitle">Zero-Dependency Pure-Rust 1.58-Bit BitNet, WebGPU Sparse MoE &amp; 103-Model Hub &middot; In-Browser Document RAG + Ed25519 <code>.tchain</code></div>
         </div>
       </div>
       <div class="links">
@@ -274,11 +293,24 @@
           <div style="display:flex;gap:6px;align-items:center;">
             <label style="font-size:11.5px;color:var(--muted);">Temp <input id="chat-temp" type="number" step="0.1" min="0" max="1.5" value="0.2" style="width:58px;padding:4px 6px;font-size:12px;" /></label>
             <label style="font-size:11.5px;color:var(--muted);">Max <input id="chat-max" type="number" min="16" max="512" value="128" style="width:62px;padding:4px 6px;font-size:12px;" /></label>
+            <label style="font-size:11px;color:var(--emerald);display:inline-flex;align-items:center;gap:4px;cursor:pointer;" title="Automatically append a verified Ed25519 .tchain inference receipt to each reply"><input id="auto-sign-chain" type="checkbox" checked /> Sign .tchain</label>
             <button class="btn" id="btn-chat-reset" style="padding:5px 10px;font-size:12px;">Reset KV</button>
           </div>
         </div>
+        <div class="rag-bar" id="rag-bar">
+          <div class="rag-top">
+            <span style="font-weight:600;color:var(--cyan);">&#x1F4C4; Chat With Your Files <span id="rag-status" style="font-family:var(--mono);font-weight:400;font-size:11px;color:var(--muted);">(100% Local RAG · drop .txt/.md/.rs/.py/.json)</span></span>
+            <div style="display:flex;gap:5px;flex-wrap:wrap;">
+              <input type="file" id="rag-file-input" multiple accept=".txt,.md,.rs,.py,.js,.ts,.json,.csv,.toml,.c,.h,.html" style="display:none;" />
+              <button class="btn" id="btn-rag-add" style="padding:4px 9px;font-size:11.5px;" disabled>+ Add Files</button>
+              <button class="btn" id="btn-rag-sample" style="padding:4px 9px;font-size:11.5px;" disabled title="Load a sample technical brief to test GPU/WASM dense RAG retrieval immediately">Load Sample Doc</button>
+              <button class="btn" id="btn-rag-clear" style="padding:4px 9px;font-size:11.5px;display:none;">Clear</button>
+            </div>
+          </div>
+          <div class="rag-pills" id="rag-pills" style="display:none;"></div>
+        </div>
         <div class="chat-box" id="chat-box">
-          <div class="msg sys">Load SmolLM2-135M (105 MB), Qwen2.5-0.5B (491 MB), or click Demo on the left to run full-model WebGPU WGSL or WASM simd128 chat 100% locally.</div>
+          <div class="msg sys">Load SmolLM2-135M (105 MB), IBM Granite-3.1-1B-A400M Sparse MoE (489 MB), Qwen2.5-0.5B (491 MB), or click Demo to run full-model WebGPU WGSL or WASM simd128 chat + local Document RAG.</div>
         </div>
         <div class="row" style="margin-bottom:4px;">
           <input id="chat-input" type="text" placeholder="Ask anything (e.g. Explain balanced ternary computing in two sentences.)" style="flex:1;min-width:200px;font-family:var(--sans);" disabled />
@@ -410,10 +442,243 @@
   let worker = null;
   let modelLoaded = false;
   let activeModelIsDemo = false;
+  let activeModelIdStr = '';
   let chatHistory = [];
   let activeAssistantEl = null;
+  let activeAssistantBodyEl = null;
   let activeAssistantText = '';
   let lastUserPrompt = '';
+  let lastPromptTokens = 0;
+  let lastRagCitations = [];
+  let ragChunks = [];
+  let ragDocNames = [];
+  let embedReqSeq = 1;
+  const embedPending = new Map();
+  let codeBlockSeq = 1;
+  const codeBlockStore = new Map();
+  const te = new TextEncoder();
+
+  function escapeHtml(s) {
+    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+
+  function formatInlineMd(text) {
+    let seg = escapeHtml(text);
+    seg = seg.replace(/`([^`\n]+)`/g, '<code>$1</code>');
+    seg = seg.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+    seg = seg.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
+    return seg;
+  }
+
+  function renderTextMd(text) {
+    const lines = text.split('\n');
+    let out = '';
+    let inUl = false;
+    let inOl = false;
+    const closeLists = () => {
+      if (inUl) { out += '</ul>'; inUl = false; }
+      if (inOl) { out += '</ol>'; inOl = false; }
+    };
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) { closeLists(); continue; }
+      if (/^#{1,3}\s+/.test(trimmed)) {
+        closeLists();
+        out += '<h3>' + formatInlineMd(trimmed.replace(/^#{1,3}\s+/, '')) + '</h3>';
+      } else if (/^([-*•])\s+/.test(trimmed)) {
+        if (inOl) { out += '</ol>'; inOl = false; }
+        if (!inUl) { out += '<ul>'; inUl = true; }
+        out += '<li>' + formatInlineMd(trimmed.replace(/^([-*•])\s+/, '')) + '</li>';
+      } else if (/^\d+\.\s+/.test(trimmed)) {
+        if (inUl) { out += '</ul>'; inUl = false; }
+        if (!inOl) { out += '<ol>'; inOl = true; }
+        out += '<li>' + formatInlineMd(trimmed.replace(/^\d+\.\s+/, '')) + '</li>';
+      } else {
+        closeLists();
+        out += '<p>' + formatInlineMd(trimmed) + '</p>';
+      }
+    }
+    closeLists();
+    return out;
+  }
+
+  function renderMarkdown(raw) {
+    const parts = String(raw || '').split(/```([a-zA-Z0-9_+-]*)\n?([\s\S]*?)```/g);
+    let html = '';
+    for (let i = 0; i < parts.length; i += 3) {
+      if (parts[i]) html += renderTextMd(parts[i]);
+      if (i + 2 < parts.length) {
+        const lang = parts[i + 1] || 'code';
+        const code = (parts[i + 2] || '').replace(/\n$/, '');
+        const cid = 'cb-' + (codeBlockSeq++);
+        codeBlockStore.set(cid, code);
+        html += `<div class="code-wrap"><div class="code-hdr"><span>${escapeHtml(lang)}</span><button type="button" class="copy-btn" data-copy-id="${cid}">Copy</button></div><pre><code>${escapeHtml(code)}</code></pre></div>`;
+      }
+    }
+    return html || '<p></p>';
+  }
+
+  $('chat-box').addEventListener('click', (e) => {
+    const btn = e.target.closest('.copy-btn');
+    if (!btn) return;
+    const code = codeBlockStore.get(btn.dataset.copyId) || '';
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(code).catch(() => {});
+    }
+    const prev = btn.textContent;
+    btn.textContent = 'Copied!';
+    setTimeout(() => { btn.textContent = prev; }, 1200);
+  });
+
+  function signReplyIntoChain(modelId, prompt, output, pToks, gToks) {
+    if (!wasm) return null;
+    const mU8 = te.encode(modelId || 'browser-model');
+    const pU8 = te.encode(prompt || '');
+    const oU8 = te.encode(output || '');
+    const mp = wasm.wasm_alloc(mU8.byteLength || 1);
+    const pp = wasm.wasm_alloc(pU8.byteLength || 1);
+    const op = wasm.wasm_alloc(oU8.byteLength || 1);
+    try {
+      if (mU8.byteLength) new Uint8Array(wasm.memory.buffer, mp, mU8.byteLength).set(mU8);
+      if (pU8.byteLength) new Uint8Array(wasm.memory.buffer, pp, pU8.byteLength).set(pU8);
+      if (oU8.byteLength) new Uint8Array(wasm.memory.buffer, op, oU8.byteLength).set(oU8);
+      wasm.wasm_chain_append_receipt(mp, mU8.byteLength, pp, pU8.byteLength, op, oU8.byteLength, Math.max(1, pToks || 1), Math.max(1, gToks || 1));
+      const rep = readResultJson();
+      const ptr = wasm.wasm_chain_bytes_ptr();
+      const len = wasm.wasm_chain_bytes_len();
+      if (len > 0) {
+        activeChainBytes = new Uint8Array(wasm.memory.buffer, ptr, len).slice();
+        mainChainSynced = true;
+        ['btn-chain-tamper', 'btn-chain-dl'].forEach((id) => { $(id).disabled = !rep.valid; });
+        renderChainReport(rep, 'Tab 1 Signed Inference Receipt');
+      }
+      return rep;
+    } finally {
+      wasm.wasm_free(mp, mU8.byteLength || 1);
+      wasm.wasm_free(pp, pU8.byteLength || 1);
+      wasm.wasm_free(op, oU8.byteLength || 1);
+    }
+  }
+
+  function embedBatchViaWorker(texts) {
+    return new Promise((resolve, reject) => {
+      if (!worker || !modelLoaded) return reject(new Error('Load a model first'));
+      const reqId = embedReqSeq++;
+      embedPending.set(reqId, { resolve, reject });
+      worker.postMessage({ type: 'embed_batch', reqId, texts });
+    });
+  }
+
+  function chunkDocument(name, text, maxChars = 360, overlap = 60) {
+    const clean = String(text || '').replace(/\r\n/g, '\n').trim();
+    if (!clean) return [];
+    const out = [];
+    let pos = 0;
+    let idx = 1;
+    while (pos < clean.length && idx <= 48) {
+      let end = Math.min(clean.length, pos + maxChars);
+      if (end < clean.length) {
+        const nl = clean.lastIndexOf('\n', end);
+        const sp = clean.lastIndexOf(' ', end);
+        if (nl > pos + 140) end = nl;
+        else if (sp > pos + 140) end = sp;
+      }
+      const slice = clean.slice(pos, end).trim();
+      if (slice.length >= 20) {
+        out.push({ source: name, chunkId: `${name}#${idx}`, text: slice, vec: null });
+        idx += 1;
+      }
+      if (end >= clean.length) break;
+      pos = Math.max(pos + 60, end - overlap);
+    }
+    return out;
+  }
+
+  function tokenizeWords(s) {
+    return (String(s || '').toLowerCase().match(/[a-z0-9_.-]{2,}/g) || []);
+  }
+
+  function dotVec(a, b) {
+    if (!a || !b || !a.length || a.length !== b.length) return 0;
+    let s = 0;
+    for (let i = 0; i < a.length; i++) s += a[i] * b[i];
+    return s;
+  }
+
+  function updateRagUi() {
+    const pills = $('rag-pills');
+    const clearBtn = $('btn-rag-clear');
+    if (!ragChunks.length) {
+      pills.style.display = 'none';
+      pills.innerHTML = '';
+      clearBtn.style.display = 'none';
+      $('rag-status').textContent = '(100% Local RAG · drop .txt/.md/.rs/.py/.json)';
+      return;
+    }
+    pills.style.display = 'flex';
+    clearBtn.style.display = 'inline-block';
+    const counts = new Map();
+    for (const c of ragChunks) counts.set(c.source, (counts.get(c.source) || 0) + 1);
+    pills.innerHTML = '';
+    for (const [name, cnt] of counts.entries()) {
+      const span = document.createElement('span');
+      span.className = 'rag-doc-pill';
+      span.textContent = `${name} (${cnt} chunks)`;
+      pills.appendChild(span);
+    }
+    $('rag-status').textContent = `(${ragChunks.length} chunks indexed locally — dense GPU/WASM + lexical hybrid)`;
+  }
+
+  async function indexRagDocuments(docs) {
+    if (!modelLoaded) {
+      appendMsg('sys', 'Load a model in Step 1 first so we can embed your files locally.');
+      return;
+    }
+    const newChunks = [];
+    for (const d of docs) {
+      newChunks.push(...chunkDocument(d.name, d.text));
+    }
+    if (!newChunks.length) return;
+    $('rag-status').textContent = `(Embedding ${newChunks.length} chunks locally...)`;
+    $('btn-rag-add').disabled = true;
+    $('btn-rag-sample').disabled = true;
+    try {
+      const t0 = performance.now();
+      const res = await embedBatchViaWorker(newChunks.map((c) => c.text));
+      for (let i = 0; i < newChunks.length; i++) {
+        newChunks[i].vec = res.vectors[i] || [];
+      }
+      ragChunks.push(...newChunks);
+      for (const d of docs) if (!ragDocNames.includes(d.name)) ragDocNames.push(d.name);
+      updateRagUi();
+      const ms = performance.now() - t0;
+      const bLabel = res.backend === 'webgpu' ? 'WebGPU' : 'WASM';
+      appendMsg('sys', `Indexed ${newChunks.length} chunk(s) from ${docs.map((d) => d.name).join(', ')} (${res.dim}-dim ${bLabel} embeddings in ${ms.toFixed(0)} ms). Ask questions about your files!`);
+    } catch (err) {
+      appendMsg('sys', 'RAG embedding error: ' + err.message);
+      updateRagUi();
+    } finally {
+      $('btn-rag-add').disabled = !modelLoaded;
+      $('btn-rag-sample').disabled = !modelLoaded;
+    }
+  }
+
+  async function retrieveRagChunks(query, topK = 3) {
+    if (!ragChunks.length) return [];
+    const res = await embedBatchViaWorker([query]);
+    const qVec = res.vectors[0] || [];
+    const qWords = new Set(tokenizeWords(query));
+    const scored = ragChunks.map((c) => {
+      const cos = Math.max(0, dotVec(qVec, c.vec));
+      const cWords = new Set(tokenizeWords(c.text));
+      let hits = 0;
+      for (const w of qWords) if (cWords.has(w)) hits += 1;
+      const lex = qWords.size ? hits / qWords.size : 0;
+      return { chunk: c, score: 0.55 * cos + 0.45 * lex, cos, lex };
+    });
+    scored.sort((a, b) => b.score - a.score);
+    return scored.slice(0, topK);
+  }
 
   function readResultJson() {
     const ptr = wasm.wasm_result_ptr();
@@ -430,10 +695,30 @@
     });
   });
 
-  function appendMsg(role, text) {
+  function appendMsg(role, text, citations) {
     const div = document.createElement('div');
     div.className = 'msg ' + role;
-    div.textContent = text;
+    if (role === 'assistant') {
+      if (citations && citations.length) {
+        const cbar = document.createElement('div');
+        cbar.className = 'cite-bar';
+        for (const c of citations) {
+          const pill = document.createElement('span');
+          pill.className = 'cite-pill';
+          pill.textContent = `📄 ${c.chunk.chunkId} (${c.score.toFixed(2)})`;
+          pill.title = c.chunk.text;
+          cbar.appendChild(pill);
+        }
+        div.appendChild(cbar);
+      }
+      const body = document.createElement('div');
+      body.className = 'msg-body';
+      body.innerHTML = renderMarkdown(text);
+      div.appendChild(body);
+      div._bodyEl = body;
+    } else {
+      div.textContent = text;
+    }
     $('chat-box').appendChild(div);
     $('chat-box').scrollTop = $('chat-box').scrollHeight;
     return div;
@@ -491,15 +776,27 @@
         if (m.fileSize > 1250 * 1024 * 1024) {
           appendMsg('sys', `${m.name} (${(m.fileSize / 1048576).toFixed(0)} MB) inspected cleanly! For 2B+ models, run native CLI: bitnet-tryte serve ${m.name} --q8-head`);
         }
+      } else if (m.type === 'embed_result') {
+        const pending = embedPending.get(m.reqId);
+        if (pending) {
+          embedPending.delete(m.reqId);
+          pending.resolve(m);
+        }
       } else if (m.type === 'loaded') {
         $('prog-wrap').style.display = 'none';
         $('btn-load-preset').disabled = false;
         $('btn-load-demo').disabled = false;
         $('btn-load-hf').disabled = false;
         $('btn-chain-embed-active').disabled = false;
+        $('btn-rag-add').disabled = false;
+        $('btn-rag-sample').disabled = false;
         modelLoaded = true;
         activeModelIsDemo = (m.id === 'demo-tq1');
+        activeModelIdStr = m.id || m.label || 'browser-model';
         chatHistory = [];
+        ragChunks = [];
+        ragDocNames = [];
+        updateRagUi();
         updateCacheLabel(m.cachedKeys);
         showGgufSummary(m.model.summary, m.model);
         const isGpu = m.backend === 'webgpu';
@@ -527,12 +824,13 @@
           $('chat-input').value = 'Tryte BitNet';
         }
       } else if (m.type === 'prefill') {
+        lastPromptTokens = m.prompt_tokens || m.new_prefill || 1;
         const bTag = m.backend === 'webgpu' ? 'WebGPU' : 'WASM';
         $('chat-telemetry').textContent = `[${bTag}] Prefill ${m.new_prefill} tok (reused ${m.kv_reused} KV) in ${m.prefillMs.toFixed(0)} ms... streaming tokens`;
       } else if (m.type === 'token') {
         activeAssistantText += m.token;
-        if (activeAssistantEl) {
-          activeAssistantEl.textContent = activeAssistantText;
+        if (activeAssistantBodyEl) {
+          activeAssistantBodyEl.innerHTML = renderMarkdown(activeAssistantText);
           $('chat-box').scrollTop = $('chat-box').scrollHeight;
         }
         const bTag = m.backend === 'webgpu' ? 'WebGPU' : 'WASM';
@@ -542,14 +840,55 @@
         $('btn-chat-send').disabled = false;
         $('btn-chat-stop').style.display = 'none';
         $('btn-load-preset').disabled = false;
-        if (activeAssistantText.trim() && !activeModelIsDemo) {
-          chatHistory.push([lastUserPrompt, activeAssistantText.trim()]);
+        const finalReply = activeAssistantText.trim();
+        if (finalReply && !activeModelIsDemo) {
+          chatHistory.push([lastUserPrompt, finalReply]);
         }
         const tag = m.stopped ? ' (stopped)' : '';
         const bTag = m.backend === 'webgpu' ? 'WebGPU' : 'WASM';
         const kvLabel = m.backend === 'webgpu' ? 'GPU KV' : 'Q8 KV';
-        $('chat-telemetry').textContent = `[${bTag}] Done${tag}: ${m.generated} tok in ${(m.decodeMs / 1000).toFixed(2)} s (${m.decodeTps.toFixed(1)} tok/s) | ${kvLabel} ${(m.kvBytes / 1024).toFixed(1)} KB`;
+        const tpsStr = `${m.decodeTps.toFixed(1)} tok/s`;
+        $('chat-telemetry').textContent = `[${bTag}] Done${tag}: ${m.generated} tok in ${(m.decodeMs / 1000).toFixed(2)} s (${tpsStr}) | ${kvLabel} ${(m.kvBytes / 1024).toFixed(1)} KB`;
+        if (activeAssistantEl && finalReply) {
+          const foot = document.createElement('div');
+          foot.className = 'msg-foot';
+          const stats = document.createElement('span');
+          stats.textContent = `${bTag} · ${m.generated} tok · ${tpsStr}`;
+          foot.appendChild(stats);
+          const attachSignedBadge = (rep) => {
+            const rcpt = rep && rep.receipts && rep.receipts.length ? rep.receipts[rep.receipts.length - 1] : null;
+            if (rcpt && rep.valid) {
+              const badge = document.createElement('span');
+              badge.className = 'rcpt-badge';
+              badge.textContent = `⛓ #${rcpt.height} · out=${rcpt.output_sha256.slice(0, 10)}.. ✓Ed25519`;
+              badge.title = `Verified .tchain Ed25519 receipt | signer=${rcpt.signer_pubkey || 'local'} | tip=${rep.tip_hash || ''}`;
+              foot.appendChild(badge);
+            }
+          };
+          if ($('auto-sign-chain') && $('auto-sign-chain').checked && wasm) {
+            const rep = signReplyIntoChain(activeModelIdStr, lastUserPrompt, finalReply, lastPromptTokens, m.generated);
+            attachSignedBadge(rep);
+          } else if (wasm) {
+            const sBtn = document.createElement('button');
+            sBtn.type = 'button';
+            sBtn.className = 'copy-btn';
+            sBtn.textContent = '⛓ Sign .tchain';
+            const capturedPrompt = lastUserPrompt;
+            const capturedReply = finalReply;
+            const capturedP = lastPromptTokens;
+            const capturedG = m.generated;
+            sBtn.addEventListener('click', () => {
+              const rep = signReplyIntoChain(activeModelIdStr, capturedPrompt, capturedReply, capturedP, capturedG);
+              sBtn.remove();
+              attachSignedBadge(rep);
+            });
+            foot.appendChild(sBtn);
+          }
+          activeAssistantEl.appendChild(foot);
+          $('chat-box').scrollTop = $('chat-box').scrollHeight;
+        }
         activeAssistantEl = null;
+        activeAssistantBodyEl = null;
       } else if (m.type === 'reset_ok') {
         chatHistory = [];
         $('chat-box').innerHTML = '';
@@ -558,11 +897,15 @@
       } else if (m.type === 'cache_cleared') {
         updateCacheLabel(m.cachedKeys);
       } else if (m.type === 'error') {
+        for (const [, p] of embedPending.entries()) p.reject(new Error(m.error));
+        embedPending.clear();
         $('prog-wrap').style.display = 'none';
         $('btn-load-preset').disabled = false;
         $('btn-load-demo').disabled = false;
         $('btn-load-hf').disabled = false;
         $('btn-chain-embed-active').disabled = !modelLoaded;
+        $('btn-rag-add').disabled = !modelLoaded;
+        $('btn-rag-sample').disabled = !modelLoaded;
         $('btn-chat-send').disabled = !modelLoaded;
         $('btn-chat-stop').style.display = 'none';
         appendMsg('sys', 'Error: ' + m.error);
@@ -600,22 +943,90 @@
   $('btn-chat-reset').addEventListener('click', () => worker.postMessage({ type: 'reset' }));
   $('btn-chat-stop').addEventListener('click', () => worker.postMessage({ type: 'stop' }));
 
-  function sendChat() {
+  $('btn-rag-add').addEventListener('click', () => $('rag-file-input').click());
+  $('rag-file-input').addEventListener('change', async (e) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (!files.length) return;
+    const docs = [];
+    for (const f of files.slice(0, 8)) {
+      docs.push({ name: f.name, text: await f.text() });
+    }
+    await indexRagDocuments(docs);
+  });
+  $('btn-rag-sample').addEventListener('click', async () => {
+    const sampleDoc = {
+      name: 'aurora-spec.md',
+      text: [
+        '# Project Aurora-907 Hardware Brief',
+        'Codename: AURORA-907. Lead architect: Dr. Elena Vance.',
+        'Target clock rate on the Tryte-729 reversible fabric is 48.5 MHz with 0.000 bits Landauer erasure.',
+        '',
+        '## Cryptographic Quorum & Telemetry',
+        'Every firmware image is embedded inside a .tchain Merkle ledger requiring a 7-of-9 Ed25519 signer quorum.',
+        'Standby leakage under the (7,0) MTCMOS sleep header is 0.042 nW at 300 K.',
+        'Emergency thermal shutdown triggers at 365 K on the ALU quadrant.',
+      ].join('\n'),
+    };
+    await indexRagDocuments([sampleDoc]);
+    if (!$('chat-input').value) {
+      $('chat-input').value = 'According to aurora-spec.md, who is the lead architect and what is the Tryte-729 clock rate?';
+    }
+  });
+  $('btn-rag-clear').addEventListener('click', () => {
+    ragChunks = [];
+    ragDocNames = [];
+    updateRagUi();
+    appendMsg('sys', 'Cleared local RAG document index.');
+  });
+  const ragBar = $('rag-bar');
+  ragBar.addEventListener('dragover', (e) => { e.preventDefault(); ragBar.style.borderColor = 'var(--cyan)'; });
+  ragBar.addEventListener('dragleave', () => { ragBar.style.borderColor = 'var(--border)'; });
+  ragBar.addEventListener('drop', async (e) => {
+    e.preventDefault();
+    ragBar.style.borderColor = 'var(--border)';
+    const files = Array.from(e.dataTransfer.files || []);
+    if (!files.length) return;
+    const docs = [];
+    for (const f of files.slice(0, 8)) docs.push({ name: f.name, text: await f.text() });
+    await indexRagDocuments(docs);
+  });
+
+  async function sendChat() {
     const prompt = $('chat-input').value.trim();
     if (!prompt || !modelLoaded) return;
     lastUserPrompt = prompt;
     $('chat-input').value = '';
     appendMsg('user', prompt);
-    activeAssistantText = '';
-    activeAssistantEl = appendMsg('assistant', '...');
     $('btn-chat-send').disabled = true;
     $('btn-load-preset').disabled = true;
     $('btn-chat-stop').style.display = 'inline-block';
+
+    let finalUserPrompt = prompt;
+    let sysPrompt = 'You are a helpful, concise AI assistant.';
+    lastRagCitations = [];
+    if (ragChunks.length && !activeModelIsDemo) {
+      try {
+        $('chat-telemetry').textContent = 'Retrieving relevant local document chunks...';
+        lastRagCitations = await retrieveRagChunks(prompt, 3);
+        const ctxBlock = lastRagCitations
+          .map((r) => `[${r.chunk.chunkId}]\n${r.chunk.text}`)
+          .join('\n\n');
+        sysPrompt = 'You are a grounded local assistant. Answer concisely using the provided document excerpts and cite [source#chunk].';
+        finalUserPrompt = `Document excerpts:\n${ctxBlock}\n\nQuestion: ${prompt}`;
+      } catch (err) {
+        appendMsg('sys', 'RAG retrieval skipped: ' + err.message);
+      }
+    }
+
+    activeAssistantText = '';
+    activeAssistantEl = appendMsg('assistant', '...', lastRagCitations);
+    activeAssistantBodyEl = activeAssistantEl._bodyEl;
     worker.postMessage({
       type: 'chat',
-      system: 'You are a helpful, concise AI assistant.',
+      system: sysPrompt,
       history: chatHistory,
-      user: prompt,
+      user: finalUserPrompt,
       rawPrompt: activeModelIsDemo,
       maxTokens: parseInt($('chat-max').value, 10) || 128,
       temp: parseFloat($('chat-temp').value) || 0.0,

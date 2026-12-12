@@ -22,8 +22,11 @@ use bitnet_tryte::hub::{
     find_local_preset, find_preset, list_cached_gguf_files, parse_hf_spec, print_hf_search,
     print_presets_table, print_presets_table_filtered, pull_preset, resolve_model_arg, PRESETS,
 };
-use bitnet_tryte::json::JsonObjectState;
-use bitnet_tryte::server::{run_server, sample_token_json, ServerConfig};
+use bitnet_tryte::json::{parse_json, JsonObjectState};
+use bitnet_tryte::rag::{
+    agent_allowed_tools, agent_system_prompt, execute_agent_tool, RagIndex,
+};
+use bitnet_tryte::server::{extract_tool_calls, run_server, sample_token_json, ServerConfig};
 use bitnet_tryte::term;
 use bitnet_tryte::kernel::{
     gemm_ws_batched, gemv_f32_dense, gemv_i8_dense, gemv_packed_byte5, gemv_zero_skip,
@@ -59,11 +62,13 @@ fn print_help() {
     println!();
     term::print_divider("Models & Interactive Chat");
     println!("  {}  {}", term::bold_cyan("ui / menu              "), "Split-view PowerShell control center (chat, HF search, router, .tchain)");
-    println!("  {}  {}", term::bold_cyan("models [filter]        "), "Browse 34 verified HuggingFace presets (browser|coding|reasoning|gemma|...)");
+    println!("  {}  {}", term::bold_cyan("models [filter]        "), "Browse 103 verified HuggingFace presets (moe|ternary|browser|coding|...)");
     println!("  {}  {}", term::bold_cyan("search <query>         "), "Live search HuggingFace Hub GGUF repositories & quants (0 crates)");
     println!("  {}  {}", term::bold_cyan("pull <preset|hf:...>   "), "Download any preset or hf:<owner>/<repo>:<file.gguf> to local cache");
     println!("  {}  {}", term::bold_cyan("run <preset|hf:|gguf>  "), "Auto-pull & launch styled chat REPL (or pass --prompt TEXT for single-shot)");
-    println!("  {}  {}", term::bold_cyan("serve [model] [--chain]"), "Multi-Model OpenAI HTTP/SSE Router + offline Web UI (hot-swaps models!)");
+    println!("  {}  {}", term::bold_cyan("rag <path> \"<q>\"       "), "100% local hybrid dense+IDF RAG over files/folders with [file:L] citations");
+    println!("  {}  {}", term::bold_cyan("agent \"<task>\"         "), "Zero-dep local coding agent (list/read/search/calc/verify_tchain tools)");
+    println!("  {}  {}", term::bold_cyan("serve [model] [--chain]"), "Multi-Model OpenAI & Ollama HTTP Router + signed .tchain receipts");
     println!();
     term::print_divider("Model Blockchain (.tchain)");
     println!("  {}  {}", term::bold_violet("chain init <f.tchain>  "), "Create a SHA-256/Merkle .tchain ledger [--difficulty 8] [--with-demo]");
@@ -1958,6 +1963,366 @@ fn cmd_ui() {
     }
 }
 
+fn default_local_model_spec() -> String {
+    for pref in &[
+        "qwen2.5-0.5b",
+        "granite-3.1-1b-a400m-q2k",
+        "qwen3-0.6b-q2k",
+        "smollm2-135m",
+    ] {
+        if let Some(p) = find_preset(pref) {
+            if find_local_preset(p).is_some() {
+                return p.alias.to_string();
+            }
+        }
+    }
+    "smollm2-135m".to_string()
+}
+
+fn generate_reply_tokens(
+    model: &GgufBitnetModel,
+    pool: &TmacPool,
+    prompt_str: &str,
+    max_tokens: usize,
+    temp: f32,
+    json_mode: bool,
+    stream_stdout: bool,
+) -> (String, usize, usize, f64) {
+    let ids = model.tokenizer.encode(prompt_str, true);
+    let mut cache = GgufKvCache::new_with_mode(model.cfg.n_layers, KvQuantMode::Q8);
+    let mut sc = ForwardScratch::new(&model.cfg);
+    let (_reused, _new_pre) = model.prefill_incremental(&ids, &mut cache, &mut sc, pool);
+    let sampler = SamplerConfig {
+        temperature: temp,
+        top_k: 40,
+        top_p: 0.9,
+        repeat_penalty: 1.08,
+        seed: 42,
+    };
+    let mut rng: u64 = 42;
+    let mut recent = ids.clone();
+    let mut json_st = if json_mode { Some(JsonObjectState::new()) } else { None };
+    let mut next_tok = if let Some(st) = &json_st {
+        let (tok, nst) = sample_token_json(&sc.logits, &recent, &sampler, &mut rng, model, st);
+        json_st = nst;
+        tok
+    } else {
+        sample_token(&sc.logits, &recent, &sampler, &mut rng)
+    };
+    let mut out = String::new();
+    let mut generated = 0usize;
+    let mut pos = ids.len();
+    let t_dec = Instant::now();
+    for step in 0..max_tokens {
+        if model.tokenizer.is_stop_token(next_tok) {
+            break;
+        }
+        let piece = model.tokenizer.decode_token(next_tok);
+        if stream_stdout {
+            print!("{piece}");
+            let _ = io::stdout().flush();
+        }
+        out.push_str(&piece);
+        recent.push(next_tok);
+        generated += 1;
+        if step + 1 >= max_tokens {
+            break;
+        }
+        if json_mode && json_st.as_ref().map_or(true, |s| s.is_complete()) {
+            break;
+        }
+        model.forward_token_pooled(next_tok, pos, &mut cache, &mut sc, pool, true);
+        pos += 1;
+        let ws = recent.len().saturating_sub(64);
+        next_tok = if let Some(st) = &json_st {
+            let (tok, nst) = sample_token_json(&sc.logits, &recent[ws..], &sampler, &mut rng, model, st);
+            json_st = nst;
+            tok
+        } else {
+            sample_token(&sc.logits, &recent[ws..], &sampler, &mut rng)
+        };
+    }
+    let dec_s = t_dec.elapsed().as_secs_f64().max(1e-6);
+    if stream_stdout {
+        println!();
+    }
+    (out, ids.len(), generated, generated as f64 / dec_s)
+}
+
+fn cmd_rag(args: &[String]) {
+    if args.len() < 2 {
+        eprintln!(
+            "Usage: bitnet-tryte rag <file|folder> \"<question>\" [--model <alias|gguf>] [--top-k 4] [--max-chunks 80] [--max-tokens 160] [--threads N] [--chain out.tchain] [--key node.tkey]"
+        );
+        std::process::exit(2);
+    }
+    let target_path = Path::new(&args[0]);
+    let question = args[1].clone();
+    let mut model_spec = default_local_model_spec();
+    let mut top_k = 4usize;
+    let mut max_chunks = 400usize;
+    let mut rerank_k = 10usize;
+    let mut max_tokens = 160usize;
+    let mut threads = default_threads();
+    let mut chain_path: Option<String> = None;
+    let mut key_path: Option<String> = None;
+
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model" | "-m" if i + 1 < args.len() => { model_spec = args[i + 1].clone(); i += 2; }
+            "--top-k" | "-k" if i + 1 < args.len() => { top_k = args[i + 1].parse().unwrap_or(4); i += 2; }
+            "--max-chunks" if i + 1 < args.len() => { max_chunks = args[i + 1].parse().unwrap_or(400); i += 2; }
+            "--rerank-k" if i + 1 < args.len() => { rerank_k = args[i + 1].parse().unwrap_or(10); i += 2; }
+            "--max-tokens" if i + 1 < args.len() => { max_tokens = args[i + 1].parse().unwrap_or(160); i += 2; }
+            "--threads" if i + 1 < args.len() => { threads = args[i + 1].parse().unwrap_or(threads); i += 2; }
+            "--chain" if i + 1 < args.len() => { chain_path = Some(args[i + 1].clone()); i += 2; }
+            "--key" if i + 1 < args.len() => { key_path = Some(args[i + 1].clone()); i += 2; }
+            _ => { i += 1; }
+        }
+    }
+
+    let (resolved, _) = match resolve_model_arg(&model_spec, true) {
+        Ok(p) => p,
+        Err(e) => { eprintln!("Error resolving model '{model_spec}': {e}"); std::process::exit(1); }
+    };
+    let opts = LoadOptions { q8_head: true };
+    let t_load = Instant::now();
+    let model = match GgufBitnetModel::load_with_options(&resolved, opts) {
+        Ok(m) => m,
+        Err(e) => { eprintln!("Error loading GGUF: {e}"); std::process::exit(1); }
+    };
+    let pool = TmacPool::new(threads);
+
+    term::print_card(
+        &format!("{} {}", term::bold_cyan("bitnet-tryte RAG"), term::dim("· Zero-Dep 2-Stage IDF + Dense Local Retrieval")),
+        &[
+            format!("{} {} ({:.2} s)", term::dim("Model  :"), term::emerald(&model_spec), t_load.elapsed().as_secs_f64()),
+            format!("{} {}", term::dim("Source :"), target_path.display()),
+            format!("{} {}", term::dim("Query  :"), term::bold(&question)),
+        ],
+    );
+
+    let t_idx = Instant::now();
+    let effective_rerank = rerank_k.max(top_k * 2);
+    let (_index, mut hits) = match RagIndex::build_for_query(
+        target_path,
+        &question,
+        &model,
+        &pool,
+        max_chunks,
+        effective_rerank,
+        |done, total| {
+            eprint!("\r  Dense-reranking top candidates: {done}/{total}   ");
+            let _ = io::stderr().flush();
+        },
+    ) {
+        Ok((idx, hits)) => {
+            eprintln!(
+                "\r  Scanned {} file(s) ({} chunks) -> dense-reranked top {} ({}-dim) in {:.2} s.        ",
+                idx.file_count,
+                idx.chunks.len(),
+                hits.len(),
+                model.cfg.d_model,
+                t_idx.elapsed().as_secs_f64()
+            );
+            (idx, hits)
+        }
+        Err(e) => {
+            eprintln!("\nRAG index error: {e}");
+            std::process::exit(1);
+        }
+    };
+    hits.truncate(top_k.max(1));
+    println!();
+    term::print_divider("Top Retrieved Citations");
+    let mut ctx_parts = Vec::new();
+    for (rank, h) in hits.iter().enumerate() {
+        let cite = format!("{}:L{}-L{}", h.chunk.source, h.chunk.start_line, h.chunk.end_line);
+        let preview: String = h.chunk.text.replace('\n', " ").chars().take(105).collect();
+        println!(
+            "  {} {}  {}  {}",
+            term::bold_cyan(&format!("[{}]", rank + 1)),
+            term::emerald(&cite),
+            term::dim(&format!("score={:.3} (cos={:.3} lex={:.3})", h.score, h.cosine, h.lexical)),
+            term::dim(&preview)
+        );
+        ctx_parts.push(format!("[{cite}]\n{}", h.chunk.text));
+    }
+
+    let system = "You are a precise, grounded local documentation assistant. Answer the user's question concisely using ONLY the provided excerpts and include [file:Lstart-Lend] citations.";
+    let user_msg = format!("Document excerpts:\n{}\n\nQuestion: {}", ctx_parts.join("\n\n"), question);
+    let prompt_str = model.tokenizer.format_chat_prompt(system, &[], &user_msg);
+
+    println!();
+    term::print_divider("Grounded Answer");
+    let (answer, p_toks, g_toks, tps) =
+        generate_reply_tokens(&model, &pool, &prompt_str, max_tokens, 0.0, false, true);
+    println!("{}", term::dim(&format!("\n[RAG · {p_toks} prompt tok · {g_toks} gen tok · {tps:.1} tok/s]")));
+
+    if let Some(cp) = chain_path {
+        let p = Path::new(&cp);
+        let mut chain = if p.exists() {
+            ModelChain::load_file(p).unwrap_or_else(|_| ModelChain::new(4, "bitnet-tryte rag ledger"))
+        } else {
+            ModelChain::new(4, "bitnet-tryte rag ledger")
+        };
+        let kp = key_path
+            .as_deref()
+            .and_then(|k| Ed25519Keypair::load_tkey(Path::new(k)).ok().map(|(kp, _)| kp));
+        let merkle = format!("external:{}", hex_encode(&bitnet_tryte::chain::sha256(model_spec.as_bytes())));
+        let rcpt = chain.record_inference_receipt_signed(
+            &model_spec,
+            &merkle,
+            &question,
+            answer.trim(),
+            42,
+            0.0,
+            p_toks,
+            g_toks,
+            kp.as_ref(),
+        );
+        if let Err(e) = chain.save_file(p) {
+            eprintln!("Warning: could not save .tchain receipt: {e}");
+        } else {
+            println!(
+                "{} Recorded RAG receipt blk #{} -> {} (signed={})",
+                term::emerald("✓"),
+                rcpt.block_height,
+                cp,
+                kp.is_some()
+            );
+        }
+    }
+}
+
+fn cmd_agent(args: &[String]) {
+    if args.is_empty() {
+        eprintln!(
+            "Usage: bitnet-tryte agent \"<task>\" [--model <alias|gguf>] [--dir .] [--max-steps 5] [--max-tokens 160] [--threads N] [--chain file.tchain]"
+        );
+        std::process::exit(2);
+    }
+    let task = args[0].clone();
+    let mut model_spec = default_local_model_spec();
+    let mut root_dir = Path::new(".").to_path_buf();
+    let mut max_steps = 5usize;
+    let mut max_tokens = 160usize;
+    let mut threads = default_threads();
+    let mut chain_hint: Option<String> = None;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model" | "-m" if i + 1 < args.len() => { model_spec = args[i + 1].clone(); i += 2; }
+            "--dir" | "-d" if i + 1 < args.len() => { root_dir = Path::new(&args[i + 1]).to_path_buf(); i += 2; }
+            "--max-steps" if i + 1 < args.len() => { max_steps = args[i + 1].parse().unwrap_or(5).clamp(1, 12); i += 2; }
+            "--max-tokens" if i + 1 < args.len() => { max_tokens = args[i + 1].parse().unwrap_or(160); i += 2; }
+            "--threads" if i + 1 < args.len() => { threads = args[i + 1].parse().unwrap_or(threads); i += 2; }
+            "--chain" if i + 1 < args.len() => { chain_hint = Some(args[i + 1].clone()); i += 2; }
+            _ => { i += 1; }
+        }
+    }
+
+    let (resolved, _) = match resolve_model_arg(&model_spec, true) {
+        Ok(p) => p,
+        Err(e) => { eprintln!("Error resolving model '{model_spec}': {e}"); std::process::exit(1); }
+    };
+    let opts = LoadOptions { q8_head: true };
+    let t_load = Instant::now();
+    let model = match GgufBitnetModel::load_with_options(&resolved, opts) {
+        Ok(m) => m,
+        Err(e) => { eprintln!("Error loading GGUF: {e}"); std::process::exit(1); }
+    };
+    let pool = TmacPool::new(threads);
+
+    term::print_card(
+        &format!("{} {}", term::bold_cyan("bitnet-tryte Agent"), term::dim("· Zero-Dep Local Tool Loop (RFC-8259 JSON)")),
+        &[
+            format!("{} {} ({:.2} s)", term::dim("Model :"), term::emerald(&model_spec), t_load.elapsed().as_secs_f64()),
+            format!("{} {}", term::dim("Root  :"), root_dir.display()),
+            format!("{} {}", term::dim("Tools :"), "list_files, read_file, search_text, calc, verify_tchain, final_answer"),
+            format!("{} {}", term::dim("Task  :"), term::bold(&task)),
+        ],
+    );
+
+    let system = agent_system_prompt(&root_dir, chain_hint.as_deref());
+    let allowed = agent_allowed_tools();
+    let mut history: Vec<(String, String)> = Vec::new();
+    let mut seen_calls: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let mut cur_input = task.clone();
+    let mut final_ans: Option<String> = None;
+
+    for step in 1..=max_steps {
+        let prompt_str = model.tokenizer.format_chat_prompt(&system, &history, &cur_input);
+        let (raw_json, _pt, gt, tps) =
+            generate_reply_tokens(&model, &pool, &prompt_str, max_tokens, 0.0, true, false);
+        let trimmed = raw_json.trim().to_string();
+
+        if let Some(calls) = extract_tool_calls(&trimmed, &allowed, step as u64) {
+            let (_cid, tool_name, args_json) = &calls[0];
+            if tool_name == "final_answer" {
+                let ans = parse_json(args_json)
+                    .ok()
+                    .and_then(|v| v.get("answer").and_then(|a| a.as_str()).map(|s| s.to_string()))
+                    .unwrap_or_else(|| args_json.clone());
+                println!("  {} {} {}", term::bold_emerald(&format!("[Step {step}]")), term::bold("final_answer"), term::dim(&format!("({gt} tok, {tps:.1} tok/s)")));
+                final_ans = Some(ans);
+                break;
+            }
+            if !seen_calls.insert((tool_name.clone(), args_json.clone())) {
+                // Model repeated an identical tool call already answered — synthesize final answer cleanly.
+                break;
+            }
+            println!(
+                "  {} {}({})  {}",
+                term::bold_cyan(&format!("[Step {step}]")),
+                term::bold_amber(tool_name),
+                term::dim(args_json),
+                term::dim(&format!("({gt} tok, {tps:.1} tok/s)"))
+            );
+            let tool_out = match execute_agent_tool(&root_dir, tool_name, args_json) {
+                Ok(res) => res,
+                Err(err) => format!("ERROR: {err}"),
+            };
+            let preview: String = tool_out.lines().take(6).collect::<Vec<_>>().join("\n    ");
+            println!("    {}", term::dim(&preview));
+            history.push((cur_input, trimmed));
+            cur_input = format!(
+                "[Tool result ({tool_name})]:\n{tool_out}\n\nUsing this tool result, either call another tool or call {{\"name\":\"final_answer\",\"arguments\":{{\"answer\":\"...\"}}}} with the concise verified answer."
+            );
+        } else {
+            println!(
+                "  {} Raw JSON (no matching tool): {}",
+                term::bold_amber(&format!("[Step {step}]")),
+                term::dim(&trimmed)
+            );
+            history.push((cur_input, trimmed));
+            cur_input = "Please respond ONLY with valid JSON calling one of: list_files, read_file, search_text, calc, verify_tchain, or final_answer.".into();
+        }
+    }
+
+    let answer_text = if let Some(ans) = final_ans {
+        ans
+    } else {
+        let synth_user = format!(
+            "{cur_input}\n\nProvide ONLY the concise verified final answer in 1-2 sentences using the exact tool output above."
+        );
+        let synth_prompt = model.tokenizer.format_chat_prompt(
+            "Summarize the exact verified answer concisely based strictly on the tool results.",
+            &history,
+            &synth_user,
+        );
+        let (ans, _, _, _) =
+            generate_reply_tokens(&model, &pool, &synth_prompt, max_tokens, 0.0, false, false);
+        ans.trim().to_string()
+    };
+
+    println!();
+    term::print_divider("Agent Final Answer");
+    println!("{answer_text}");
+}
+
 fn main() {
     term::init();
     let args: Vec<String> = env::args().skip(1).collect();
@@ -1968,6 +2333,8 @@ fn main() {
     match args[0].as_str() {
         "ui" | "menu" | "dashboard" => cmd_ui(),
         "models" | "list" => print_presets_table_filtered(args.get(1).map(|s| s.as_str())),
+        "rag" => cmd_rag(&args[1..]),
+        "agent" => cmd_agent(&args[1..]),
         "search" => {
             if args.len() < 2 {
                 eprintln!("Usage: bitnet-tryte search <query> [--limit N]");

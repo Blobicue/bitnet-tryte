@@ -9,9 +9,18 @@
 
 A **zero-dependency pure-Rust** (`0` external crates!) 1.58-bit balanced-ternary (`{-1, 0, +1}`), **Sparse Mixture-of-Experts (`MoE`)**, & **103-Model HuggingFace GGUF Hub across 21+ AI Labs** (`I2_S`, `TQ1_0`, `TQ2_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `Q5_1`, `Q5_0`, `Q4_1`, `Q4_0`, `Q8_0`, `F16`, `BF16`, `F32`) supporting **BitNet-2B, TII Falcon3 1.58-Bit (1B–10B), IBM Granite-MoE (`A400M`/`A800M`), AllenAI OLMo 2 & OLMoE, Alibaba Qwen3-30B-A3B & Qwen2.5/3, Mistral Mixtral-8x7B/Small-24B/Ministral/Nemo, HuggingFace SmolLM2/SmolLM3, LG EXAONE 3.5 & Deep, InternLM2.5, Google Gemma 2/3 & MedGemma, DeepSeek-R1/Coder, Microsoft Phi-3.5/4, NVIDIA Nemotron, Meta Llama-3.1/3.2/CodeLlama, Dolphin 3.0, Hermes-3, EuroLLM, Salamandra, Yi-1.5, & SOLAR** — with **Ed25519-Signed `X-Tchain-Receipt` OpenAI & Ollama APIs**, **Multi-Model `.tchain` Cartridges**, **Split-View PowerShell Control Center**, and **full-model browser WebGPU `Q4_32` + WASM `simd128`** engine!
 
-> **Search HuggingFace, run 23 instant models (including Sparse MoE) on WebGPU `Q4_32` / WASM, and embed live HuggingFace models into Ed25519 `.tchain` blockchains right in your browser (zero servers, zero install, zero crates):** [**`https://blobicue.github.io/bitnet-tryte/`**](https://blobicue.github.io/bitnet-tryte/)
+> **Search HuggingFace, run 23 instant models — including Sparse MoE (`IBM Granite-3.1-1B-A400M` at `36.3 tok/s`) — on WebGPU `Q4_32`, chat locally with your files (100% in-browser Document RAG), and sign every reply into an Ed25519 `.tchain` ledger (zero servers, zero install, zero crates):** [**`https://blobicue.github.io/bitnet-tryte/`**](https://blobicue.github.io/bitnet-tryte/)
 
-## Highlights (`v0.15.0`)
+## Highlights (`v0.16.0`)
+- **Native WebGPU WGSL Sparse MoE Engine (`docs/webgpu_llm.js`, `src/wasm_api.rs`)**:
+  - Added 5 dedicated WGSL compute shaders (`WGSL_MOE_ROUTER`, `WGSL_MOE_EXP_MATVEC_Q4`/`Q8`, `WGSL_MOE_DOWN_ACCUM_Q4`/`Q8`) executing Top-$k$ Softmax routing, parallel multi-expert FFN projections, optional shared experts, and fused weighted reduction **100% on the browser GPU with zero CPU readback**!
+  - Verified live in Chromium on Qualcomm Adreno-7xx running **IBM `Granite-3.1-1B-A400M` (`32` experts, Top-8 active, `Q2_K`)** natively on **`WebGPU Q4_32`** (`918.7 MB` VRAM, `0` console errors, no WASM fallback) at **`36.3 tok/s`**!
+- **100% Local In-Browser Document RAG ("Chat With Your Files") + Markdown Code Copy + Inline Ed25519 `.tchain` Badges (`docs/index.html`, `docs/worker.js`)**:
+  - Drop or pick any `.txt`, `.md`, `.rs`, `.py`, `.js`, `.ts`, `.json`, or `.csv` file(s) right in Browser Tab 1 (or click **Load Sample Doc**) — chunks and computes real L2-normalized **WebGPU GPU / WASM dense embeddings** (`1024-dim` on Granite-MoE GPU!) locally, retrieves Top-3 passages by hybrid cosine + lexical overlap, and displays interactive citation pills (`📄 source#chunk`).
+  - Upgraded Tab 1 chat to full **Markdown + fenced code blocks with 1-click Copy** plus automatic inline **RFC 8032 Ed25519 `.tchain` receipt badges** (`⛓ #height · out=xxxx.. ✓Ed25519`) synced directly to Tab 4 Explorer!
+- **Zero-Dependency Local RAG & Coding Agent CLI (`src/rag.rs`, `src/main.rs`)**:
+  - **`bitnet-tryte rag <folder|file> "<question>" [--model <alias>] [--top-k 4] [--chain out.tchain --key node.tkey]`**: 2-stage instant IDF pre-filter + full dense neural `embed_text()` reranking (`0` crates!), printing ranked `[file:Lstart-Lend]` citations, streaming a grounded answer, and optionally appending a verifiable Ed25519 `.tchain` receipt (`chain verify`: `VALID`, `0.4 ms`).
+  - **`bitnet-tryte agent "<task>" [--model <alias>] [--dir .] [--max-steps 5]`**: Self-contained zero-crate local coding & audit agent executing **`list_files`**, **`read_file`**, **`search_text`**, **`calc`**, and **`verify_tchain`** via constrained RFC-8259 JSON tool calling (`40/40` unit tests passing with `-D warnings`).
 - **Sparse Mixture-of-Experts (`MoE`) Engine + `103` Verified Live Models (`src/gguf_model.rs`, `src/tmac.rs`, `src/hub.rs`)**:
   - Native zero-copy 3D GGUF expert slicing (`ffn_gate_exps`/`ffn_up_exps`/`ffn_down_exps` + Mixtral 2D fallback), Top-$k$ Softmax routing (with architecture-exact normalization & optional shared experts) unlocking **9 Sparse MoE presets**: **IBM `granite-3.1-1b-a400m` (`400M` active, verified live at `126.6 tok/s` prefill / `91.17 tok/s` decode!)**, `granite-3.1-3b-a800m`, **AllenAI `olmoe-1b-7b`**, **Alibaba `qwen3-30b-a3b`** (`3.3B` active), and **`mixtral-8x7b`** — pushing the verified HTTP-200 catalog to **`103` models** (also adding `qwen3-32b`, `gemma-3-27b`, `mistral-small-24b`, `deepseek-r1-32b`, `qwen2.5-coder-14b/32b`, `solar-10.7b`).
 - **`5.5×–7.7×` Faster `Q2_K` & `Q3_K` SIMD Kernels (`ARM64 NEON vdotq_s32` + `x86_64 AVX2` + `WASM simd128` — `src/tmac.rs`)**:
@@ -61,7 +70,8 @@ Measured in `--release` on a 12-core **Snapdragon X Elite (`aarch64-pc-windows-m
 |---|---|---:|---:|---:|
 | **`BitNet-b1.58-2B-4T`** (`--q8-head`, 2.41B) | `I2_S` (1.58b) | `829.6 MB` | `146.2 tok/s` | **`62.57–67.59 tok/s`** |
 | **`TII Falcon3-1B-Instruct-1.58bit`** (`--q8-head`, 1.67B) | `I2_S` (1.58b) | `830.0 MB` | **`143.7 tok/s`** | **`60.92 tok/s`** |
-| **`IBM Granite-3.1-1B-A400M`** (**Sparse MoE**, 400M active) | `Q2_K` + `Q6_K` NEON | `498.3 MB` | **`126.6 tok/s`** | **`91.17 tok/s`** |
+| **`IBM Granite-3.1-1B-A400M`** (**Sparse MoE**, 400M active, native CPU) | `Q2_K` + `Q6_K` NEON | `498.3 MB` | **`126.6 tok/s`** | **`91.17 tok/s`** |
+| **`IBM Granite-3.1-1B-A400M`** (**Browser WebGPU `Q4_32` Sparse MoE**, 32E/Top-8) | `Q4_32` WGSL MoE | **`918.7 MB`** | `< 0.2 s` | **`30.0–36.3 tok/s`** |
 | **`Alibaba Qwen3-0.6B`** (`Q2_K` NEON SIMD, 283 MB) | `Q2_K` + `Q6_K` NEON | `312.5 MB` | **`136.5 tok/s`** | **`83.05 tok/s`** |
 | **`AllenAI OLMo-2-0425-1B`** (Post-Norm + QK-Norm, `Q2_K`) | `Q2_K` + `Q3_K` NEON | `744.0 MB` | **`77.0 tok/s`** | **`46.54 tok/s`** |
 | **`BitNet-b1.58-2B-4T`** (`F16` lossless, 2.41B) | `I2_S` (1.58b) | `1,123.1 MB` | `136.5 tok/s` | **`50.00 tok/s`** |
@@ -88,6 +98,14 @@ bitnet-tryte ui
 # Live-search HuggingFace Hub for any GGUF repo & quants (0 crates!):
 bitnet-tryte search gemma-3
 bitnet-tryte models browser
+
+# Zero-dep local Document RAG (with [file:L] citations & optional Ed25519 .tchain receipt!):
+bitnet-tryte rag README.md "How many verified HuggingFace models does bitnet-tryte support?" --model qwen2.5-0.5b
+bitnet-tryte rag ./src "How does Q2_K SIMD dequantization work?" --chain rag.tchain --key publisher.tkey
+
+# Zero-dep local Coding & Audit Agent (list_files, read_file, search_text, calc, verify_tchain):
+bitnet-tryte agent "Use calc to compute (42 * 17) + 19, then report the exact result." --model qwen2.5-0.5b
+bitnet-tryte agent "Search for WGSL_MOE_ROUTER in docs and tell me which file defines it." --dir docs
 
 # Launch Signed Multi-Model OpenAI + Ollama Router (103 presets, /v1/embeddings, tools, X-Tchain-Receipt!):
 bitnet-tryte chain pack vault.tchain smollm2-135m,granite-3.1-1b-a400m-q2k --key publisher.tkey

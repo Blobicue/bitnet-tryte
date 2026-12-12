@@ -644,7 +644,7 @@ pub extern "C" fn wasm_gpu_model_meta() -> usize {
         let has_local_rope = m.rope_local.is_some();
         let rot_dim = m.rope.inv_freqs().len() * 2;
         set_result(format!(
-            "{{\"arch\":{},\"name\":{},\"n_layers\":{},\"d_model\":{},\"n_heads\":{},\"n_kv_heads\":{},\"head_dim\":{},\"rot_dim\":{rot_dim},\"q_dim\":{},\"d_ff\":{},\"vocab_size\":{},\"rms_eps\":{:.10e},\"use_relu2\":{},\"ffn_act\":{},\"neox_rope\":{},\"embed_scale\":{:.8},\"attn_scale\":{:.10e},\"attn_logit_softcap\":{:.6},\"final_logit_softcap\":{:.6},\"residual_scale\":{:.8},\"logit_scale\":{:.8},\"sliding_window\":{},\"has_local_rope\":{has_local_rope},\"has_untied_lm_head\":{has_untied},\"has_attn_sub_norm\":{has_attn_sub},\"has_ffn_sub_norm\":{has_ffn_sub},\"has_qkv_bias\":{has_qkv_bias}}}",
+            "{{\"arch\":{},\"name\":{},\"n_layers\":{},\"d_model\":{},\"n_heads\":{},\"n_kv_heads\":{},\"head_dim\":{},\"rot_dim\":{rot_dim},\"q_dim\":{},\"d_ff\":{},\"vocab_size\":{},\"rms_eps\":{:.10e},\"use_relu2\":{},\"ffn_act\":{},\"neox_rope\":{},\"embed_scale\":{:.8},\"attn_scale\":{:.10e},\"attn_logit_softcap\":{:.6},\"final_logit_softcap\":{:.6},\"residual_scale\":{:.8},\"logit_scale\":{:.8},\"sliding_window\":{},\"n_experts\":{},\"n_experts_used\":{},\"has_local_rope\":{has_local_rope},\"has_untied_lm_head\":{has_untied},\"has_attn_sub_norm\":{has_attn_sub},\"has_ffn_sub_norm\":{has_ffn_sub},\"has_qkv_bias\":{has_qkv_bias}}}",
             json_escape(&c.arch),
             json_escape(&m.model_name),
             c.n_layers,
@@ -666,6 +666,8 @@ pub extern "C" fn wasm_gpu_model_meta() -> usize {
             c.residual_scale,
             c.logit_scale,
             c.sliding_window,
+            c.n_experts,
+            c.n_experts_used,
         ))
     })
 }
@@ -967,6 +969,138 @@ pub extern "C" fn wasm_gpu_stage_layer_matrix_q4(layer_idx: usize, mat_id: u32) 
         set_result(format!(
             "{{\"rows\":{nr},\"cols\":{cp},\"qs_words\":{qs_len},\"scales_len\":{sc_len}}}"
         ))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_gpu_layer_moe_info(layer_idx: usize) -> usize {
+    MODEL_STATE.with(|cell| {
+        let guard = cell.borrow();
+        let Some(st) = guard.as_ref() else {
+            return set_result(r#"{"is_moe":false}"#.into());
+        };
+        let Some(layer) = st.model.layers.get(layer_idx) else {
+            return set_result(r#"{"is_moe":false}"#.into());
+        };
+        match &layer.ffn {
+            crate::gguf_model::LayerFfn::Dense(_) => set_result(r#"{"is_moe":false}"#.into()),
+            crate::gguf_model::LayerFfn::Moe(m) => set_result(format!(
+                "{{\"is_moe\":true,\"n_experts\":{},\"top_k\":{},\"d_ff_exp\":{},\"norm_weights\":{},\"weights_scale\":{},\"has_shared\":{},\"shared_d_ff\":{}}}",
+                m.n_experts,
+                m.top_k,
+                m.d_ff_exp,
+                m.norm_weights,
+                m.weights_scale,
+                m.shared.is_some(),
+                m.shared.as_ref().map(|s| s.w_gate.rows()).unwrap_or(0),
+            )),
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_gpu_stage_moe_router(layer_idx: usize) -> usize {
+    MODEL_STATE.with(|cell| {
+        let guard = cell.borrow();
+        let Some(st) = guard.as_ref() else { return 0; };
+        let Some(layer) = st.model.layers.get(layer_idx) else { return 0; };
+        let crate::gguf_model::LayerFfn::Moe(m) = &layer.ffn else { return 0; };
+        GPU_F32_BUF.with(|fb| {
+            let mut v = fb.borrow_mut();
+            v.clear();
+            v.extend_from_slice(&m.router);
+            v.len()
+        })
+    })
+}
+
+/// Stage contiguous Sparse MoE expert weights (`which`: `0=gate_exps, 1=up_exps, 2=down_exps`,
+/// or optional shared expert `3=shared.w_gate, 4=shared.w_up, 5=shared.w_down`) into `GPU_U32_BUF` + `GPU_F32_BUF`.
+#[no_mangle]
+pub extern "C" fn wasm_gpu_stage_moe_exps(layer_idx: usize, which: u32, use_q4: u32) -> usize {
+    MODEL_STATE.with(|cell| {
+        let guard = cell.borrow();
+        let Some(st) = guard.as_ref() else {
+            return set_result(r#"{"error":"no GGUF model loaded"}"#.into());
+        };
+        let Some(layer) = st.model.layers.get(layer_idx) else {
+            return set_result(r#"{"error":"layer out of range"}"#.into());
+        };
+        let crate::gguf_model::LayerFfn::Moe(m) = &layer.ffn else {
+            return set_result(r#"{"error":"not an MoE layer"}"#.into());
+        };
+        let mut all_qs: Vec<u32> = Vec::new();
+        let mut all_sc: Vec<f32> = Vec::new();
+        let mut tmp_q8_qs: Vec<u32> = Vec::new();
+        let mut tmp_q8_sc: Vec<f32> = Vec::new();
+        let mut tmp_q4_qs: Vec<u32> = Vec::new();
+        let mut tmp_q4_sc: Vec<f32> = Vec::new();
+
+        let (rows_per_exp, n_exps, cols_pad) = if which <= 2 {
+            let list = match which {
+                0 => &m.gate_exps,
+                1 => &m.up_exps,
+                _ => &m.down_exps,
+            };
+            let mut rpe = 0usize;
+            let mut cp = 0usize;
+            for mat in list {
+                let (nr, c) = mat.export_q8_32_range(0, mat.rows(), &mut tmp_q8_qs, &mut tmp_q8_sc);
+                rpe = nr;
+                cp = c;
+                if use_q4 != 0 {
+                    crate::tmac::convert_q8_32_to_q4_32(&tmp_q8_qs, &tmp_q8_sc, &mut tmp_q4_qs, &mut tmp_q4_sc);
+                    all_qs.extend_from_slice(&tmp_q4_qs);
+                    all_sc.extend_from_slice(&tmp_q4_sc);
+                } else {
+                    all_qs.extend_from_slice(&tmp_q8_qs);
+                    all_sc.extend_from_slice(&tmp_q8_sc);
+                }
+            }
+            (rpe, list.len(), cp)
+        } else {
+            let Some(sh) = &m.shared else {
+                return set_result(r#"{"error":"no shared expert"}"#.into());
+            };
+            let mat = match which {
+                3 => &sh.w_gate,
+                4 => &sh.w_up,
+                5 => &sh.w_down,
+                _ => return set_result(r#"{"error":"invalid moe mat_id"}"#.into()),
+            };
+            let (nr, c) = mat.export_q8_32_range(0, mat.rows(), &mut tmp_q8_qs, &mut tmp_q8_sc);
+            if use_q4 != 0 {
+                crate::tmac::convert_q8_32_to_q4_32(&tmp_q8_qs, &tmp_q8_sc, &mut all_qs, &mut all_sc);
+            } else {
+                all_qs = tmp_q8_qs;
+                all_sc = tmp_q8_sc;
+            }
+            (nr, 1, c)
+        };
+        let qs_len = all_qs.len();
+        let sc_len = all_sc.len();
+        GPU_U32_BUF.with(|ub| *ub.borrow_mut() = all_qs);
+        GPU_F32_BUF.with(|fb| *fb.borrow_mut() = all_sc);
+        set_result(format!(
+            "{{\"rows\":{rows_per_exp},\"n_experts\":{n_exps},\"cols\":{cols_pad},\"qs_words\":{qs_len},\"scales_len\":{sc_len}}}"
+        ))
+    })
+}
+
+/// Compute L2-normalized dense embedding for `text` on WASM CPU and stage floats into `GPU_F32_BUF`.
+#[no_mangle]
+pub unsafe extern "C" fn wasm_embed_text(ptr: *const u8, len: usize) -> usize {
+    let slice = std::slice::from_raw_parts(ptr, len);
+    let text = String::from_utf8_lossy(slice);
+    MODEL_STATE.with(|cell| {
+        let guard = cell.borrow();
+        let Some(st) = guard.as_ref() else {
+            return set_result(r#"{"error":"no CPU model loaded"}"#.into());
+        };
+        let (vec, toks) = st.model.embed_text(&text, &st.pool);
+        let dim = vec.len();
+        GPU_F32_BUF.with(|fb| *fb.borrow_mut() = vec);
+        set_result(format!("{{\"dim\":{dim},\"tokens\":{toks}}}"))
     })
 }
 
@@ -1311,14 +1445,24 @@ pub unsafe extern "C" fn wasm_chain_append_receipt(
     let prompt = String::from_utf8_lossy(std::slice::from_raw_parts(prompt_ptr, prompt_len)).into_owned();
     let output = String::from_utf8_lossy(std::slice::from_raw_parts(out_ptr, out_len)).into_owned();
     let bytes = CHAIN_BUF.with(|b| b.borrow().clone());
-    match ModelChain::from_bytes(&bytes) {
+    let chain_res = if bytes.is_empty() {
+        Ok(ModelChain::new(4, "bitnet-tryte browser receipt ledger"))
+    } else {
+        ModelChain::from_bytes(&bytes)
+    };
+    match chain_res {
         Ok(mut chain) => {
             let merkle = chain
                 .list_models()
                 .into_iter()
                 .find(|m| m.model_id == model_id)
                 .map(|m| m.merkle_root)
-                .unwrap_or_default();
+                .unwrap_or_else(|| {
+                    format!(
+                        "external:{}",
+                        hex_encode(&crate::chain::sha256(model_id.as_bytes()))
+                    )
+                });
             let kp = Ed25519Keypair::from_seed([0x5Au8; 32]);
             chain.record_inference_receipt_signed(
                 &model_id,

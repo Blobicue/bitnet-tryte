@@ -553,6 +553,355 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 `;
 
+  // Sparse Mixture-of-Experts (MoE) Top-k Softmax Router (1 workgroup, up to 128 experts, zero CPU readback!)
+  const WGSL_MOE_ROUTER = /* wgsl */ `
+struct MoeRouterCfg {
+  n_experts: u32,
+  top_k: u32,
+  d_model: u32,
+  norm_w: u32,
+  weights_scale: f32,
+  _p0: u32,
+  _p1: u32,
+  _p2: u32,
+};
+@group(0) @binding(0) var<storage, read> router_w: array<f32>;
+@group(0) @binding(1) var<storage, read> x_in: array<f32>;
+@group(0) @binding(2) var<storage, read_write> top_idx: array<u32>;
+@group(0) @binding(3) var<storage, read_write> top_w: array<f32>;
+@group(0) @binding(4) var<uniform> cfg: MoeRouterCfg;
+
+var<workgroup> s_logits: array<f32, 128>;
+var<workgroup> s_used: array<u32, 128>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(local_invocation_id) lid_v: vec3<u32>) {
+  let lid = lid_v.x;
+  var e = lid;
+  while (e < cfg.n_experts) {
+    let base = e * cfg.d_model;
+    var acc: f32 = 0.0;
+    var i: u32 = 0u;
+    while (i < cfg.d_model) {
+      acc += router_w[base + i] * x_in[i];
+      i += 1u;
+    }
+    s_logits[e] = acc;
+    s_used[e] = 0u;
+    e += 64u;
+  }
+  workgroupBarrier();
+
+  if (lid == 0u) {
+    var max_l: f32 = -1e30;
+    for (var i: u32 = 0u; i < cfg.n_experts; i = i + 1u) {
+      if (s_logits[i] > max_l) { max_l = s_logits[i]; }
+    }
+    var sum_exp: f32 = 0.0;
+    for (var i: u32 = 0u; i < cfg.n_experts; i = i + 1u) {
+      let ev = exp(s_logits[i] - max_l);
+      s_logits[i] = ev;
+      sum_exp += ev;
+    }
+    let inv_sum = select(1.0 / f32(cfg.n_experts), 1.0 / sum_exp, sum_exp > 0.0);
+    for (var i: u32 = 0u; i < cfg.n_experts; i = i + 1u) {
+      s_logits[i] = s_logits[i] * inv_sum;
+    }
+    var top_sum: f32 = 0.0;
+    for (var k: u32 = 0u; k < cfg.top_k; k = k + 1u) {
+      var best_i: u32 = 0u;
+      var best_v: f32 = -1e30;
+      for (var i: u32 = 0u; i < cfg.n_experts; i = i + 1u) {
+        if (s_used[i] == 0u && s_logits[i] > best_v) {
+          best_v = s_logits[i];
+          best_i = i;
+        }
+      }
+      s_used[best_i] = 1u;
+      top_idx[k] = best_i;
+      top_w[k] = best_v;
+      top_sum += best_v;
+    }
+    let norm_scale = select(cfg.weights_scale, cfg.weights_scale / top_sum, cfg.norm_w != 0u && top_sum > 0.0);
+    for (var k: u32 = 0u; k < cfg.top_k; k = k + 1u) {
+      top_w[k] = top_w[k] * norm_scale;
+    }
+  }
+}
+`;
+
+  // Batched Top-k Expert Gate/Up projection (Q4_32): dispatch (rows_per_exp, top_k, 1)
+  const WGSL_MOE_EXP_MATVEC_Q4 = /* wgsl */ `
+struct MoeMatCfg {
+  rows_per_exp: u32,
+  cols: u32,
+  bpr: u32,
+  top_k: u32,
+};
+@group(0) @binding(0) var<storage, read> qs: array<u32>;
+@group(0) @binding(1) var<storage, read> scales: array<f32>;
+@group(0) @binding(2) var<storage, read> x_in: array<f32>;
+@group(0) @binding(3) var<storage, read> top_idx: array<u32>;
+@group(0) @binding(4) var<storage, read_write> out_y: array<f32>;
+@group(0) @binding(5) var<uniform> cfg: MoeMatCfg;
+
+var<workgroup> sdata: array<f32, 64>;
+
+@compute @workgroup_size(64)
+fn main(
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(local_invocation_id) lid_v: vec3<u32>
+) {
+  let r = wid.x;
+  let slot = wid.y;
+  let lid = lid_v.x;
+  var acc: f32 = 0.0;
+  if (r < cfg.rows_per_exp && slot < cfg.top_k) {
+    let e = top_idx[slot];
+    let row_abs = e * cfg.rows_per_exp + r;
+    let words_per_row = cfg.bpr * 4u;
+    let row_blk_base = row_abs * cfg.bpr;
+    let row_word_base = row_blk_base * 4u;
+    var w = lid;
+    while (w < words_per_row) {
+      let blk = w >> 2u;
+      let sc = scales[row_blk_base + blk];
+      let word = qs[row_word_base + w];
+      let c0 = w << 3u;
+      let q0 = vec4<f32>(
+        f32(word & 15u) - 8.0,
+        f32((word >> 4u) & 15u) - 8.0,
+        f32((word >> 8u) & 15u) - 8.0,
+        f32((word >> 12u) & 15u) - 8.0
+      );
+      let q1 = vec4<f32>(
+        f32((word >> 16u) & 15u) - 8.0,
+        f32((word >> 20u) & 15u) - 8.0,
+        f32((word >> 24u) & 15u) - 8.0,
+        f32((word >> 28u) & 15u) - 8.0
+      );
+      let x0 = vec4<f32>(x_in[c0], x_in[c0 + 1u], x_in[c0 + 2u], x_in[c0 + 3u]);
+      let x1 = vec4<f32>(x_in[c0 + 4u], x_in[c0 + 5u], x_in[c0 + 6u], x_in[c0 + 7u]);
+      acc += (dot(q0, x0) + dot(q1, x1)) * sc;
+      w += 64u;
+    }
+  }
+  sdata[lid] = acc;
+  workgroupBarrier();
+  var stride = 32u;
+  while (stride > 0u) {
+    if (lid < stride) { sdata[lid] += sdata[lid + stride]; }
+    workgroupBarrier();
+    stride = stride >> 1u;
+  }
+  if (lid == 0u && r < cfg.rows_per_exp && slot < cfg.top_k) {
+    out_y[slot * cfg.rows_per_exp + r] = sdata[0];
+  }
+}
+`;
+
+  const WGSL_MOE_EXP_MATVEC_Q8 = /* wgsl */ `
+struct MoeMatCfg {
+  rows_per_exp: u32,
+  cols: u32,
+  bpr: u32,
+  top_k: u32,
+};
+@group(0) @binding(0) var<storage, read> qs: array<u32>;
+@group(0) @binding(1) var<storage, read> scales: array<f32>;
+@group(0) @binding(2) var<storage, read> x_in: array<f32>;
+@group(0) @binding(3) var<storage, read> top_idx: array<u32>;
+@group(0) @binding(4) var<storage, read_write> out_y: array<f32>;
+@group(0) @binding(5) var<uniform> cfg: MoeMatCfg;
+
+var<workgroup> sdata: array<f32, 64>;
+
+@compute @workgroup_size(64)
+fn main(
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(local_invocation_id) lid_v: vec3<u32>
+) {
+  let r = wid.x;
+  let slot = wid.y;
+  let lid = lid_v.x;
+  var acc: f32 = 0.0;
+  if (r < cfg.rows_per_exp && slot < cfg.top_k) {
+    let e = top_idx[slot];
+    let row_abs = e * cfg.rows_per_exp + r;
+    let words_per_row = cfg.bpr * 8u;
+    let row_blk_base = row_abs * cfg.bpr;
+    let row_word_base = row_blk_base * 8u;
+    var w = lid;
+    while (w < words_per_row) {
+      let blk = w >> 3u;
+      let sc = scales[row_blk_base + blk];
+      let word = bitcast<i32>(qs[row_word_base + w]);
+      let q0 = f32((word << 24u) >> 24u);
+      let q1 = f32((word << 16u) >> 24u);
+      let q2 = f32((word << 8u) >> 24u);
+      let q3 = f32(word >> 24u);
+      let c0 = w << 2u;
+      let xv = vec4<f32>(x_in[c0], x_in[c0 + 1u], x_in[c0 + 2u], x_in[c0 + 3u]);
+      acc += dot(vec4<f32>(q0, q1, q2, q3), xv) * sc;
+      w += 64u;
+    }
+  }
+  sdata[lid] = acc;
+  workgroupBarrier();
+  var stride = 32u;
+  while (stride > 0u) {
+    if (lid < stride) { sdata[lid] += sdata[lid + stride]; }
+    workgroupBarrier();
+    stride = stride >> 1u;
+  }
+  if (lid == 0u && r < cfg.rows_per_exp && slot < cfg.top_k) {
+    out_y[slot * cfg.rows_per_exp + r] = sdata[0];
+  }
+}
+`;
+
+  // Fused Top-k Expert Down-Projection + Weighted Accumulation (Q4_32): dispatch (d_model, 1, 1)
+  const WGSL_MOE_DOWN_ACCUM_Q4 = /* wgsl */ `
+struct MoeDownCfg {
+  d_model: u32,
+  d_ff_exp: u32,
+  bpr: u32,
+  top_k: u32,
+};
+@group(0) @binding(0) var<storage, read> qs: array<u32>;
+@group(0) @binding(1) var<storage, read> scales: array<f32>;
+@group(0) @binding(2) var<storage, read> x_slots: array<f32>;
+@group(0) @binding(3) var<storage, read> top_idx: array<u32>;
+@group(0) @binding(4) var<storage, read> top_w: array<f32>;
+@group(0) @binding(5) var<storage, read_write> out_y: array<f32>;
+@group(0) @binding(6) var<uniform> cfg: MoeDownCfg;
+
+var<workgroup> sdata: array<f32, 64>;
+
+@compute @workgroup_size(64)
+fn main(
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(local_invocation_id) lid_v: vec3<u32>
+) {
+  let r = wid.x;
+  let lid = lid_v.x;
+  var total: f32 = 0.0;
+  if (r < cfg.d_model) {
+    let words_per_row = cfg.bpr * 4u;
+    for (var slot: u32 = 0u; slot < cfg.top_k; slot = slot + 1u) {
+      let e = top_idx[slot];
+      let w_e = top_w[slot];
+      let row_abs = e * cfg.d_model + r;
+      let row_blk_base = row_abs * cfg.bpr;
+      let row_word_base = row_blk_base * 4u;
+      let x_base = slot * cfg.d_ff_exp;
+      var slot_acc: f32 = 0.0;
+      var w = lid;
+      while (w < words_per_row) {
+        let blk = w >> 2u;
+        let sc = scales[row_blk_base + blk];
+        let word = qs[row_word_base + w];
+        let c0 = x_base + (w << 3u);
+        let q0 = vec4<f32>(
+          f32(word & 15u) - 8.0,
+          f32((word >> 4u) & 15u) - 8.0,
+          f32((word >> 8u) & 15u) - 8.0,
+          f32((word >> 12u) & 15u) - 8.0
+        );
+        let q1 = vec4<f32>(
+          f32((word >> 16u) & 15u) - 8.0,
+          f32((word >> 20u) & 15u) - 8.0,
+          f32((word >> 24u) & 15u) - 8.0,
+          f32((word >> 28u) & 15u) - 8.0
+        );
+        let x0 = vec4<f32>(x_slots[c0], x_slots[c0 + 1u], x_slots[c0 + 2u], x_slots[c0 + 3u]);
+        let x1 = vec4<f32>(x_slots[c0 + 4u], x_slots[c0 + 5u], x_slots[c0 + 6u], x_slots[c0 + 7u]);
+        slot_acc += (dot(q0, x0) + dot(q1, x1)) * sc;
+        w += 64u;
+      }
+      total += w_e * slot_acc;
+    }
+  }
+  sdata[lid] = total;
+  workgroupBarrier();
+  var stride = 32u;
+  while (stride > 0u) {
+    if (lid < stride) { sdata[lid] += sdata[lid + stride]; }
+    workgroupBarrier();
+    stride = stride >> 1u;
+  }
+  if (lid == 0u && r < cfg.d_model) {
+    out_y[r] = sdata[0];
+  }
+}
+`;
+
+  const WGSL_MOE_DOWN_ACCUM_Q8 = /* wgsl */ `
+struct MoeDownCfg {
+  d_model: u32,
+  d_ff_exp: u32,
+  bpr: u32,
+  top_k: u32,
+};
+@group(0) @binding(0) var<storage, read> qs: array<u32>;
+@group(0) @binding(1) var<storage, read> scales: array<f32>;
+@group(0) @binding(2) var<storage, read> x_slots: array<f32>;
+@group(0) @binding(3) var<storage, read> top_idx: array<u32>;
+@group(0) @binding(4) var<storage, read> top_w: array<f32>;
+@group(0) @binding(5) var<storage, read_write> out_y: array<f32>;
+@group(0) @binding(6) var<uniform> cfg: MoeDownCfg;
+
+var<workgroup> sdata: array<f32, 64>;
+
+@compute @workgroup_size(64)
+fn main(
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(local_invocation_id) lid_v: vec3<u32>
+) {
+  let r = wid.x;
+  let lid = lid_v.x;
+  var total: f32 = 0.0;
+  if (r < cfg.d_model) {
+    let words_per_row = cfg.bpr * 8u;
+    for (var slot: u32 = 0u; slot < cfg.top_k; slot = slot + 1u) {
+      let e = top_idx[slot];
+      let w_e = top_w[slot];
+      let row_abs = e * cfg.d_model + r;
+      let row_blk_base = row_abs * cfg.bpr;
+      let row_word_base = row_blk_base * 8u;
+      let x_base = slot * cfg.d_ff_exp;
+      var slot_acc: f32 = 0.0;
+      var w = lid;
+      while (w < words_per_row) {
+        let blk = w >> 3u;
+        let sc = scales[row_blk_base + blk];
+        let word = bitcast<i32>(qs[row_word_base + w]);
+        let q0 = f32((word << 24u) >> 24u);
+        let q1 = f32((word << 16u) >> 24u);
+        let q2 = f32((word << 8u) >> 24u);
+        let q3 = f32(word >> 24u);
+        let c0 = x_base + (w << 2u);
+        let xv = vec4<f32>(x_slots[c0], x_slots[c0 + 1u], x_slots[c0 + 2u], x_slots[c0 + 3u]);
+        slot_acc += dot(vec4<f32>(q0, q1, q2, q3), xv) * sc;
+        w += 64u;
+      }
+      total += w_e * slot_acc;
+    }
+  }
+  sdata[lid] = total;
+  workgroupBarrier();
+  var stride = 32u;
+  while (stride > 0u) {
+    if (lid < stride) { sdata[lid] += sdata[lid + stride]; }
+    workgroupBarrier();
+    stride = stride >> 1u;
+  }
+  if (lid == 0u && r < cfg.d_model) {
+    out_y[r] = sdata[0];
+  }
+}
+`;
+
   // Exact same sampling algorithm as Rust `sample_token` (repeat penalty, greedy / top-k / top-p).
   function sampleTokenJs(logits, recent, temp, topK, topP, repeatPenalty, rngState) {
     const n = logits.length;
@@ -761,6 +1110,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         gqa: mk(WGSL_GQA_ATTN),
         ffnAct: mk(WGSL_FFN_ACT_MUL),
         vecAdd: mk(WGSL_VEC_ADD),
+        moeRouter: mk(WGSL_MOE_ROUTER),
+        moeExpMatvecQ4: mk(WGSL_MOE_EXP_MATVEC_Q4),
+        moeExpMatvecQ8: mk(WGSL_MOE_EXP_MATVEC_Q8),
+        moeDownAccumQ4: mk(WGSL_MOE_DOWN_ACCUM_Q4),
+        moeDownAccumQ8: mk(WGSL_MOE_DOWN_ACCUM_Q8),
       };
       const err = await d.popErrorScope();
       if (err) {
@@ -900,6 +1254,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         size: vocab_size * 4,
         usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
       }));
+      this.embReadBuf = this._trackBuffer(d.createBuffer({
+        size: d_pad * 4,
+        usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+      }));
+      const topKMax = Math.max(meta.n_experts_used || 1, 1);
+      const moeSlotCap = Math.max(topKMax * dff_pad, dff_pad);
+      this.moeTopIdxBuf = this._makeStorageBuffer(Math.max(topKMax, 4) * 4, rw);
+      this.moeTopWBuf = this._makeStorageBuffer(Math.max(topKMax, 4) * 4, rw);
+      this.moeGateBuf = meta.n_experts > 0 ? this._makeStorageBuffer(moeSlotCap * 4, rw) : null;
+      this.moeUpBuf = meta.n_experts > 0 ? this._makeStorageBuffer(moeSlotCap * 4, rw) : null;
+      this.moeShProjBuf = meta.n_experts > 0 ? this._makeStorageBuffer(d_pad * 4, rw) : null;
 
       // Upload RoPE inv_freqs (+ optional local SWA inv_freqs for Gemma 3) and output_norm
       const invLen = wasm.wasm_gpu_stage_inv_freqs();
@@ -1047,9 +1412,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         const wk = stageMat(1);
         const wv = stageMat(2);
         const wo = stageMat(3);
-        const wGate = stageMat(4);
-        const wUp = stageMat(5);
-        const wDown = stageMat(6);
+
+        let moeInfo = { is_moe: false };
+        if (wasm.wasm_gpu_layer_moe_info) {
+          wasm.wasm_gpu_layer_moe_info(li);
+          moeInfo = readJsonFn();
+        }
 
         const kCache = this._makeStorageBuffer(kvLayerBytes, rw);
         const vCache = this._makeStorageBuffer(kvLayerBytes, rw);
@@ -1107,25 +1475,151 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         const ffnNormBg = ffnNormBuf ? this._buildRmsNormBindGroup(this.xBuf, ffnNormBuf, this.xnBuf, d_model, rms_eps) : null;
         const ffnInBuf = ffnNormBuf ? this.xnBuf : this.xBuf;
-        const gateOp = this._buildMatvecBindGroup(wGate, ffnInBuf, null, this.gateBuf, 0);
-        const upOp = this._buildMatvecBindGroup(wUp, ffnInBuf, null, this.upBuf, 0);
-
-        let ffnSubBg = null;
-        let downOp;
-        if (ffnSubBuf) {
-          ffnSubBg = this._buildRmsNormBindGroup(this.gateBuf, ffnSubBuf, this.ffNBuf, d_ff, rms_eps);
-          downOp = this._buildMatvecBindGroup(wDown, this.ffNBuf, null, this.projBuf, 0);
-        } else {
-          downOp = this._buildMatvecBindGroup(wDown, this.gateBuf, null, this.projBuf, 0);
-        }
         const postFfnNormBg = postFfnNormBuf
           ? this._buildRmsNormBindGroup(this.projBuf, postFfnNormBuf, this.xnBuf, d_model, rms_eps)
           : null;
 
-        this.layers.push({
-          attnNormBg, qOp, kOp, vOp, qNormBg, kNormBg, qNormGroups, kNormGroups, ropeKvBg, gqaBg, attnSubBg, oOp, postAttnNormBg,
-          ffnNormBg, gateOp, upOp, ffnSubBg, downOp, postFfnNormBg,
-        });
+        if (moeInfo.is_moe) {
+          const routerLen = wasm.wasm_gpu_stage_moe_router(li);
+          const routerBuf = this._uploadStagedF32Vec(wasm, routerLen);
+          const stageMoeMat = (which) => {
+            wasm.wasm_gpu_stage_moe_exps(li, which, this.useQ4 ? 1 : 0);
+            return this.useQ4
+              ? this._uploadStagedQ4Matrix(wasm, readJsonFn)
+              : this._uploadStagedQ8Matrix(wasm, readJsonFn);
+          };
+          const gateExps = stageMoeMat(0);
+          const upExps = stageMoeMat(1);
+          const downExps = stageMoeMat(2);
+          const routerCfgBuf = this._makeUniformBytes(32, (u32, f32) => {
+            u32[0] = moeInfo.n_experts;
+            u32[1] = moeInfo.top_k;
+            u32[2] = d_model;
+            u32[3] = moeInfo.norm_weights ? 1 : 0;
+            f32[4] = moeInfo.weights_scale || 1.0;
+            u32[5] = 0; u32[6] = 0; u32[7] = 0;
+          });
+          const moeRouterBg = d.createBindGroup({
+            layout: this.pipelines.moeRouter.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: routerBuf } },
+              { binding: 1, resource: { buffer: ffnInBuf } },
+              { binding: 2, resource: { buffer: this.moeTopIdxBuf } },
+              { binding: 3, resource: { buffer: this.moeTopWBuf } },
+              { binding: 4, resource: { buffer: routerCfgBuf } },
+            ],
+          });
+          const expPipe = this.useQ4 ? this.pipelines.moeExpMatvecQ4 : this.pipelines.moeExpMatvecQ8;
+          const downPipe = this.useQ4 ? this.pipelines.moeDownAccumQ4 : this.pipelines.moeDownAccumQ8;
+          const gateUpCfgBuf = this._makeUniformU32([moeInfo.d_ff_exp, gateExps.cols, gateExps.bpr, moeInfo.top_k]);
+          const moeGateBg = d.createBindGroup({
+            layout: expPipe.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: gateExps.qsBuf } },
+              { binding: 1, resource: { buffer: gateExps.scBuf } },
+              { binding: 2, resource: { buffer: ffnInBuf } },
+              { binding: 3, resource: { buffer: this.moeTopIdxBuf } },
+              { binding: 4, resource: { buffer: this.moeGateBuf } },
+              { binding: 5, resource: { buffer: gateUpCfgBuf } },
+            ],
+          });
+          const moeUpBg = d.createBindGroup({
+            layout: expPipe.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: upExps.qsBuf } },
+              { binding: 1, resource: { buffer: upExps.scBuf } },
+              { binding: 2, resource: { buffer: ffnInBuf } },
+              { binding: 3, resource: { buffer: this.moeTopIdxBuf } },
+              { binding: 4, resource: { buffer: this.moeUpBuf } },
+              { binding: 5, resource: { buffer: gateUpCfgBuf } },
+            ],
+          });
+          const moeActCfgBuf = this._makeUniformU32([moeInfo.top_k * moeInfo.d_ff_exp, act_mode, 0, 0]);
+          const moeActBg = d.createBindGroup({
+            layout: this.pipelines.ffnAct.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: this.moeGateBuf } },
+              { binding: 1, resource: { buffer: this.moeUpBuf } },
+              { binding: 2, resource: { buffer: moeActCfgBuf } },
+            ],
+          });
+          const downCfgBuf = this._makeUniformU32([d_model, moeInfo.d_ff_exp, downExps.bpr, moeInfo.top_k]);
+          const moeDownBg = d.createBindGroup({
+            layout: downPipe.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: downExps.qsBuf } },
+              { binding: 1, resource: { buffer: downExps.scBuf } },
+              { binding: 2, resource: { buffer: this.moeGateBuf } },
+              { binding: 3, resource: { buffer: this.moeTopIdxBuf } },
+              { binding: 4, resource: { buffer: this.moeTopWBuf } },
+              { binding: 5, resource: { buffer: this.projBuf } },
+              { binding: 6, resource: { buffer: downCfgBuf } },
+            ],
+          });
+          let sharedOps = null;
+          if (moeInfo.has_shared) {
+            const sGate = stageMoeMat(3);
+            const sUp = stageMoeMat(4);
+            const sDown = stageMoeMat(5);
+            const sActCfg = this._makeUniformU32([moeInfo.shared_d_ff, act_mode, 0, 0]);
+            const sAddCfg = this._makeUniformMixed({ u0: d_model, f1: 1.0 });
+            sharedOps = {
+              gateOp: this._buildMatvecBindGroup(sGate, ffnInBuf, null, this.gateBuf, 0),
+              upOp: this._buildMatvecBindGroup(sUp, ffnInBuf, null, this.upBuf, 0),
+              actBg: d.createBindGroup({
+                layout: this.pipelines.ffnAct.getBindGroupLayout(0),
+                entries: [
+                  { binding: 0, resource: { buffer: this.gateBuf } },
+                  { binding: 1, resource: { buffer: this.upBuf } },
+                  { binding: 2, resource: { buffer: sActCfg } },
+                ],
+              }),
+              wgAct: Math.ceil(moeInfo.shared_d_ff / 64),
+              downOp: this._buildMatvecBindGroup(sDown, this.gateBuf, null, this.moeShProjBuf, 0),
+              addToProjBg: d.createBindGroup({
+                layout: this.pipelines.vecAdd.getBindGroupLayout(0),
+                entries: [
+                  { binding: 0, resource: { buffer: this.projBuf } },
+                  { binding: 1, resource: { buffer: this.moeShProjBuf } },
+                  { binding: 2, resource: { buffer: sAddCfg } },
+                ],
+              }),
+            };
+          }
+          this.layers.push({
+            attnNormBg, qOp, kOp, vOp, qNormBg, kNormBg, qNormGroups, kNormGroups, ropeKvBg, gqaBg, attnSubBg, oOp, postAttnNormBg,
+            ffnNormBg, postFfnNormBg,
+            moe: {
+              routerBg: moeRouterBg,
+              gateBg: moeGateBg,
+              upBg: moeUpBg,
+              actBg: moeActBg,
+              downBg: moeDownBg,
+              dFfExp: moeInfo.d_ff_exp,
+              topK: moeInfo.top_k,
+              wgAct: Math.ceil((moeInfo.top_k * moeInfo.d_ff_exp) / 64),
+              sharedOps,
+            },
+          });
+        } else {
+          const wGate = stageMat(4);
+          const wUp = stageMat(5);
+          const wDown = stageMat(6);
+          const gateOp = this._buildMatvecBindGroup(wGate, ffnInBuf, null, this.gateBuf, 0);
+          const upOp = this._buildMatvecBindGroup(wUp, ffnInBuf, null, this.upBuf, 0);
+          let ffnSubBg = null;
+          let downOp;
+          if (ffnSubBuf) {
+            ffnSubBg = this._buildRmsNormBindGroup(this.gateBuf, ffnSubBuf, this.ffNBuf, d_ff, rms_eps);
+            downOp = this._buildMatvecBindGroup(wDown, this.ffNBuf, null, this.projBuf, 0);
+          } else {
+            downOp = this._buildMatvecBindGroup(wDown, this.gateBuf, null, this.projBuf, 0);
+          }
+          this.layers.push({
+            attnNormBg, qOp, kOp, vOp, qNormBg, kNormBg, qNormGroups, kNormGroups, ropeKvBg, gqaBg, attnSubBg, oOp, postAttnNormBg,
+            ffnNormBg, gateOp, upOp, ffnSubBg, downOp, postFfnNormBg, moe: null,
+          });
+        }
       }
 
       const err = await d.popErrorScope();
@@ -1252,25 +1746,65 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
           pass.dispatchWorkgroups(1);
         }
 
-        pass.setPipeline(matvecPipe);
-        pass.setBindGroup(0, L.gateOp.bg);
-        pass.dispatchWorkgroups(L.gateOp.rows);
-        pass.setBindGroup(0, L.upOp.bg);
-        pass.dispatchWorkgroups(L.upOp.rows);
-
-        pass.setPipeline(p.ffnAct);
-        pass.setBindGroup(0, this.ffnActBg);
-        pass.dispatchWorkgroups(wgFfn);
-
-        if (L.ffnSubBg) {
-          pass.setPipeline(p.rmsnorm);
-          pass.setBindGroup(0, L.ffnSubBg);
+        if (L.moe) {
+          const moeExpPipe = this.useQ4 ? p.moeExpMatvecQ4 : p.moeExpMatvecQ8;
+          const moeDownPipe = this.useQ4 ? p.moeDownAccumQ4 : p.moeDownAccumQ8;
+          pass.setPipeline(p.moeRouter);
+          pass.setBindGroup(0, L.moe.routerBg);
           pass.dispatchWorkgroups(1);
-        }
 
-        pass.setPipeline(matvecPipe);
-        pass.setBindGroup(0, L.downOp.bg);
-        pass.dispatchWorkgroups(L.downOp.rows);
+          pass.setPipeline(moeExpPipe);
+          pass.setBindGroup(0, L.moe.gateBg);
+          pass.dispatchWorkgroups(L.moe.dFfExp, L.moe.topK, 1);
+          pass.setBindGroup(0, L.moe.upBg);
+          pass.dispatchWorkgroups(L.moe.dFfExp, L.moe.topK, 1);
+
+          pass.setPipeline(p.ffnAct);
+          pass.setBindGroup(0, L.moe.actBg);
+          pass.dispatchWorkgroups(L.moe.wgAct);
+
+          pass.setPipeline(moeDownPipe);
+          pass.setBindGroup(0, L.moe.downBg);
+          pass.dispatchWorkgroups(m.d_model);
+
+          if (L.moe.sharedOps) {
+            const sh = L.moe.sharedOps;
+            pass.setPipeline(matvecPipe);
+            pass.setBindGroup(0, sh.gateOp.bg);
+            pass.dispatchWorkgroups(sh.gateOp.rows);
+            pass.setBindGroup(0, sh.upOp.bg);
+            pass.dispatchWorkgroups(sh.upOp.rows);
+            pass.setPipeline(p.ffnAct);
+            pass.setBindGroup(0, sh.actBg);
+            pass.dispatchWorkgroups(sh.wgAct);
+            pass.setPipeline(matvecPipe);
+            pass.setBindGroup(0, sh.downOp.bg);
+            pass.dispatchWorkgroups(sh.downOp.rows);
+            pass.setPipeline(p.vecAdd);
+            pass.setBindGroup(0, sh.addToProjBg);
+            pass.dispatchWorkgroups(wgAdd);
+          }
+        } else {
+          pass.setPipeline(matvecPipe);
+          pass.setBindGroup(0, L.gateOp.bg);
+          pass.dispatchWorkgroups(L.gateOp.rows);
+          pass.setBindGroup(0, L.upOp.bg);
+          pass.dispatchWorkgroups(L.upOp.rows);
+
+          pass.setPipeline(p.ffnAct);
+          pass.setBindGroup(0, this.ffnActBg);
+          pass.dispatchWorkgroups(wgFfn);
+
+          if (L.ffnSubBg) {
+            pass.setPipeline(p.rmsnorm);
+            pass.setBindGroup(0, L.ffnSubBg);
+            pass.dispatchWorkgroups(1);
+          }
+
+          pass.setPipeline(matvecPipe);
+          pass.setBindGroup(0, L.downOp.bg);
+          pass.dispatchWorkgroups(L.downOp.rows);
+        }
 
         if (L.postFfnNormBg) {
           pass.setPipeline(p.rmsnorm);
@@ -1286,8 +1820,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
       }
 
-      // 3. Final RMSNorm + chunked lm_head
-      if (computeLogits) {
+      // 3. Final RMSNorm (+ optional chunked lm_head)
+      if (computeLogits === 'embed') {
+        pass.setPipeline(p.rmsnorm);
+        pass.setBindGroup(0, this.outNormBg);
+        pass.dispatchWorkgroups(1);
+      } else if (computeLogits) {
         pass.setPipeline(p.rmsnorm);
         pass.setBindGroup(0, this.outNormBg);
         pass.dispatchWorkgroups(1);
@@ -1301,10 +1839,36 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       }
 
       pass.end();
-      if (computeLogits) {
+      if (computeLogits === 'embed') {
+        enc.copyBufferToBuffer(this.xnBuf, 0, this.embReadBuf, 0, m.d_model * 4);
+      } else if (computeLogits) {
         enc.copyBufferToBuffer(this.logitsBuf, 0, this.logitsReadBuf, 0, m.vocab_size * 4);
       }
       this.device.queue.submit([enc.finish()]);
+    }
+
+    async embedTokens(tokenIds) {
+      const d = this.meta.d_model;
+      const acc = new Float32Array(d);
+      const ids = tokenIds.slice(0, Math.min(tokenIds.length, this.maxSeq - 1));
+      if (!ids.length) return acc;
+      this.cachedTokens = [];
+      for (let pos = 0; pos < ids.length; pos++) {
+        this._submitToken(ids[pos], pos, 'embed');
+        await this.embReadBuf.mapAsync(GPUMapMode.READ);
+        const v = new Float32Array(this.embReadBuf.getMappedRange(), 0, d);
+        for (let i = 0; i < d; i++) acc[i] += v[i];
+        this.embReadBuf.unmap();
+      }
+      this.cachedTokens = [];
+      let normSq = 0;
+      for (let i = 0; i < d; i++) {
+        acc[i] /= ids.length;
+        normSq += acc[i] * acc[i];
+      }
+      const inv = normSq > 1e-12 ? 1 / Math.sqrt(normSq) : 0;
+      for (let i = 0; i < d; i++) acc[i] *= inv;
+      return acc;
     }
 
     async forwardTokenLogits(tokenId, pos) {
