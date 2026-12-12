@@ -720,6 +720,17 @@ pub extern "C" fn wasm_gpu_layer_is_local_swa(layer_idx: usize) -> u32 {
 }
 
 #[no_mangle]
+pub extern "C" fn wasm_gpu_layer_skip_rope(layer_idx: usize) -> u32 {
+    MODEL_STATE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .and_then(|st| st.model.layers.get(layer_idx))
+            .map(|l| u32::from(l.skip_rope))
+            .unwrap_or(0)
+    })
+}
+
+#[no_mangle]
 pub extern "C" fn wasm_gpu_stage_output_norm() -> usize {
     MODEL_STATE.with(|cell| {
         let guard = cell.borrow();
@@ -958,12 +969,12 @@ pub extern "C" fn wasm_gpu_stage_layer_vec(layer_idx: usize, vec_id: u32) -> usi
             None => return 0,
         };
         let opt_slice: Option<&[f32]> = match vec_id {
-            0 => Some(&layer.attn_norm),
+            0 => layer.attn_norm.as_deref(),
             1 => layer.attn_sub_norm.as_deref(),
             2 => layer.q_bias.as_deref(),
             3 => layer.k_bias.as_deref(),
             4 => layer.v_bias.as_deref(),
-            5 => Some(&layer.ffn_norm),
+            5 => layer.ffn_norm.as_deref(),
             6 => layer.ffn_sub_norm.as_deref(),
             7 => layer.attn_q_norm.as_deref(),
             8 => layer.attn_k_norm.as_deref(),

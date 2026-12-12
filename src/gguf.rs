@@ -21,13 +21,16 @@ pub enum GgmlType {
     F32 = 0,
     F16 = 1,
     Q4_0 = 2,
+    Q4_1 = 3,
     Q5_0 = 6,
+    Q5_1 = 7,
     Q8_0 = 8,
     Q2_K = 10,
     Q3_K = 11,
     Q4_K = 12,
     Q5_K = 13,
     Q6_K = 14,
+    IQ4_NL = 20,
     BF16 = 30,
     TQ1_0 = 34,
     TQ2_0 = 35,
@@ -41,13 +44,16 @@ impl GgmlType {
             0 => Self::F32,
             1 => Self::F16,
             2 => Self::Q4_0,
+            3 => Self::Q4_1,
             6 => Self::Q5_0,
+            7 => Self::Q5_1,
             8 => Self::Q8_0,
             10 => Self::Q2_K,
             11 => Self::Q3_K,
             12 => Self::Q4_K,
             13 => Self::Q5_K,
             14 => Self::Q6_K,
+            20 => Self::IQ4_NL,
             30 => Self::BF16,
             34 => Self::TQ1_0,
             35 => Self::TQ2_0,
@@ -61,13 +67,16 @@ impl GgmlType {
             Self::F32 => 0,
             Self::F16 => 1,
             Self::Q4_0 => 2,
+            Self::Q4_1 => 3,
             Self::Q5_0 => 6,
+            Self::Q5_1 => 7,
             Self::Q8_0 => 8,
             Self::Q2_K => 10,
             Self::Q3_K => 11,
             Self::Q4_K => 12,
             Self::Q5_K => 13,
             Self::Q6_K => 14,
+            Self::IQ4_NL => 20,
             Self::BF16 => 30,
             Self::TQ1_0 => 34,
             Self::TQ2_0 => 35,
@@ -81,13 +90,16 @@ impl GgmlType {
             Self::F32 => "F32",
             Self::F16 => "F16",
             Self::Q4_0 => "Q4_0",
+            Self::Q4_1 => "Q4_1",
             Self::Q5_0 => "Q5_0",
+            Self::Q5_1 => "Q5_1",
             Self::Q8_0 => "Q8_0",
             Self::Q2_K => "Q2_K",
             Self::Q3_K => "Q3_K",
             Self::Q4_K => "Q4_K",
             Self::Q5_K => "Q5_K",
             Self::Q6_K => "Q6_K",
+            Self::IQ4_NL => "IQ4_NL",
             Self::BF16 => "BF16",
             Self::TQ1_0 => "TQ1_0",
             Self::TQ2_0 => "TQ2_0",
@@ -102,13 +114,16 @@ impl GgmlType {
             Self::F32 => Some((1, 4)),
             Self::F16 => Some((1, 2)),
             Self::Q4_0 => Some((32, 18)),
+            Self::Q4_1 => Some((32, 20)),
             Self::Q5_0 => Some((32, 22)),
+            Self::Q5_1 => Some((32, 24)),
             Self::Q8_0 => Some((32, 34)),
             Self::Q2_K => Some((256, 84)),
             Self::Q3_K => Some((256, 110)),
             Self::Q4_K => Some((256, 144)),
             Self::Q5_K => Some((256, 176)),
             Self::Q6_K => Some((256, 210)),
+            Self::IQ4_NL => Some((32, 18)),
             Self::BF16 => Some((1, 2)),
             Self::TQ1_0 => Some((256, 54)),
             Self::TQ2_0 => Some((256, 66)),
@@ -1011,6 +1026,79 @@ pub fn quantize_row_q2_k(src: &[f32]) -> Vec<u8> {
     out
 }
 
+/// Dequantize `llama.cpp`-exact `GGML_TYPE_Q4_1` bytes (`20 B / 32 weights = 5.0 bpw`) into `Vec<f32>`.
+pub fn dequantize_q4_1(bytes: &[u8], n_elements: usize) -> Vec<f32> {
+    assert_eq!(n_elements % 32, 0);
+    let nb = n_elements / 32;
+    assert_eq!(bytes.len(), nb * 20);
+    let mut out = vec![0.0f32; n_elements];
+    for b in 0..nb {
+        let raw = &bytes[b * 20..(b + 1) * 20];
+        let d = f16_to_f32(u16::from_le_bytes([raw[0], raw[1]]));
+        let m = f16_to_f32(u16::from_le_bytes([raw[2], raw[3]]));
+        let qs = &raw[4..20];
+        let dst = &mut out[b * 32..(b + 1) * 32];
+        for j in 0..16 {
+            let x0 = (qs[j] & 0x0F) as f32;
+            let x1 = (qs[j] >> 4) as f32;
+            dst[j] = x0 * d + m;
+            dst[j + 16] = x1 * d + m;
+        }
+    }
+    out
+}
+
+/// Dequantize `llama.cpp`-exact `GGML_TYPE_Q5_1` bytes (`24 B / 32 weights = 6.0 bpw`) into `Vec<f32>`.
+pub fn dequantize_q5_1(bytes: &[u8], n_elements: usize) -> Vec<f32> {
+    assert_eq!(n_elements % 32, 0);
+    let nb = n_elements / 32;
+    assert_eq!(bytes.len(), nb * 24);
+    let mut out = vec![0.0f32; n_elements];
+    for b in 0..nb {
+        let raw = &bytes[b * 24..(b + 1) * 24];
+        let d = f16_to_f32(u16::from_le_bytes([raw[0], raw[1]]));
+        let m = f16_to_f32(u16::from_le_bytes([raw[2], raw[3]]));
+        let qh = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+        let qs = &raw[8..24];
+        let dst = &mut out[b * 32..(b + 1) * 32];
+        for j in 0..16 {
+            let hi0 = ((qh >> j) & 1) << 4;
+            let hi1 = ((qh >> (j + 16)) & 1) << 4;
+            let x0 = ((qs[j] & 0x0F) as u32 | hi0) as f32;
+            let x1 = ((qs[j] >> 4) as u32 | hi1) as f32;
+            dst[j] = x0 * d + m;
+            dst[j + 16] = x1 * d + m;
+        }
+    }
+    out
+}
+
+/// Exact `llama.cpp` non-linear 4-bit centroid table for `GGML_TYPE_IQ4_NL`.
+pub const KVALUES_IQ4NL: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
+
+/// Dequantize `llama.cpp`-exact `GGML_TYPE_IQ4_NL` bytes (`18 B / 32 weights = 4.5 bpw`) into `Vec<f32>`.
+pub fn dequantize_iq4_nl(bytes: &[u8], n_elements: usize) -> Vec<f32> {
+    assert_eq!(n_elements % 32, 0);
+    let nb = n_elements / 32;
+    assert_eq!(bytes.len(), nb * 18);
+    let mut out = vec![0.0f32; n_elements];
+    for b in 0..nb {
+        let raw = &bytes[b * 18..(b + 1) * 18];
+        let d = f16_to_f32(u16::from_le_bytes([raw[0], raw[1]]));
+        let qs = &raw[2..18];
+        let dst = &mut out[b * 32..(b + 1) * 32];
+        for j in 0..16 {
+            let x0 = KVALUES_IQ4NL[(qs[j] & 0x0F) as usize] as f32;
+            let x1 = KVALUES_IQ4NL[(qs[j] >> 4) as usize] as f32;
+            dst[j] = x0 * d;
+            dst[j + 16] = x1 * d;
+        }
+    }
+    out
+}
+
 /// Dequantize `llama.cpp`-exact `GGML_TYPE_Q2_K` bytes (`84 B / 256 weights`) into `Vec<f32>`.
 pub fn dequantize_q2_k(bytes: &[u8], n_elements: usize) -> Vec<f32> {
     assert_eq!(n_elements % QK_K, 0);
@@ -1503,13 +1591,16 @@ impl GgufFile {
                 .map(|b| bf16_to_f32(u16::from_le_bytes([b[0], b[1]])))
                 .collect()),
             GgmlType::Q4_0 => Ok(dequantize_q4_0(raw, n)),
+            GgmlType::Q4_1 => Ok(dequantize_q4_1(raw, n)),
             GgmlType::Q5_0 => Ok(dequantize_q5_0(raw, n)),
+            GgmlType::Q5_1 => Ok(dequantize_q5_1(raw, n)),
             GgmlType::Q8_0 => Ok(dequantize_q8_0(raw, n)),
             GgmlType::Q2_K => Ok(dequantize_q2_k(raw, n)),
             GgmlType::Q3_K => Ok(dequantize_q3_k(raw, n)),
             GgmlType::Q4_K => Ok(dequantize_q4_k(raw, n)),
             GgmlType::Q5_K => Ok(dequantize_q5_k(raw, n)),
             GgmlType::Q6_K => Ok(dequantize_q6_k(raw, n)),
+            GgmlType::IQ4_NL => Ok(dequantize_iq4_nl(raw, n)),
             GgmlType::TQ1_0 => Ok(dequantize_tq1_0(raw, n)),
             GgmlType::TQ2_0 => Ok(dequantize_tq2_0(raw, n)),
             GgmlType::I2_S => Ok(dequantize_i2_s(raw, n)),
@@ -1736,6 +1827,49 @@ mod tests {
         for (i, &v) in dq.iter().enumerate() {
             let expected = (trits[i] as f32) * 0.125;
             assert!((v - expected).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn q4_1_q5_1_and_iq4_nl_dequantize_exact() {
+        // Q4_1: d=0.5, m=-1.0, qs[j] = (j as u8) | (((15 - j) as u8) << 4)
+        let mut q4_1 = Vec::with_capacity(20);
+        q4_1.extend_from_slice(&f32_to_f16(0.5).to_le_bytes());
+        q4_1.extend_from_slice(&f32_to_f16(-1.0).to_le_bytes());
+        for j in 0..16u8 {
+            q4_1.push(j | ((15 - j) << 4));
+        }
+        let dq41 = dequantize_q4_1(&q4_1, 32);
+        for j in 0..16 {
+            assert!((dq41[j] - (0.5 * (j as f32) - 1.0)).abs() < 1e-4);
+            assert!((dq41[j + 16] - (0.5 * ((15 - j) as f32) - 1.0)).abs() < 1e-4);
+        }
+
+        // Q5_1: d=0.25, m=0.5, qh sets high bit on elements 1 and 17
+        let mut q5_1 = Vec::with_capacity(24);
+        q5_1.extend_from_slice(&f32_to_f16(0.25).to_le_bytes());
+        q5_1.extend_from_slice(&f32_to_f16(0.5).to_le_bytes());
+        let qh: u32 = (1 << 1) | (1 << 17);
+        q5_1.extend_from_slice(&qh.to_le_bytes());
+        for j in 0..16u8 {
+            q5_1.push(j | ((j & 7) << 4));
+        }
+        let dq51 = dequantize_q5_1(&q5_1, 32);
+        assert!((dq51[0] - 0.5).abs() < 1e-4);
+        assert!((dq51[1] - (0.25 * 17.0 + 0.5)).abs() < 1e-4);
+        assert!((dq51[17] - (0.25 * 17.0 + 0.5)).abs() < 1e-4);
+
+        // IQ4_NL: d=0.01, maps nibbles through KVALUES_IQ4NL
+        let mut iq4 = Vec::with_capacity(18);
+        iq4.extend_from_slice(&f32_to_f16(0.01).to_le_bytes());
+        for j in 0..16u8 {
+            iq4.push(j | ((15 - j) << 4));
+        }
+        let dqiq = dequantize_iq4_nl(&iq4, 32);
+        let d_eff = f16_to_f32(f32_to_f16(0.01));
+        for j in 0..16 {
+            assert!((dqiq[j] - (KVALUES_IQ4NL[j] as f32) * d_eff).abs() < 1e-4);
+            assert!((dqiq[j + 16] - (KVALUES_IQ4NL[15 - j] as f32) * d_eff).abs() < 1e-4);
         }
     }
 }

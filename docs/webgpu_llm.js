@@ -1015,6 +1015,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       // Upload all transformer layers + allocate per-layer GPU KV caches + pre-build every BindGroup!
       this.layers = [];
       const kvLayerBytes = this.maxSeq * kv_dim * 4;
+      const zeroInvFreqsBuf = this._uploadTypedArray(new Float32Array(Math.max(4, head_dim / 2)));
       for (let li = 0; li < n_layers; li++) {
         if (onProgress) onProgress(li, n_layers);
 
@@ -1025,11 +1026,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         const vBiasBuf = this._uploadStagedF32Vec(wasm, wasm.wasm_gpu_stage_layer_vec(li, 4));
         const ffnNormBuf = this._uploadStagedF32Vec(wasm, wasm.wasm_gpu_stage_layer_vec(li, 5));
         const ffnSubBuf = this._uploadStagedF32Vec(wasm, wasm.wasm_gpu_stage_layer_vec(li, 6));
-        const qNormBuf = this._uploadStagedF32Vec(wasm, wasm.wasm_gpu_stage_layer_vec(li, 7));
-        const kNormBuf = this._uploadStagedF32Vec(wasm, wasm.wasm_gpu_stage_layer_vec(li, 8));
+        const qNormLen = wasm.wasm_gpu_stage_layer_vec(li, 7);
+        const qNormBuf = this._uploadStagedF32Vec(wasm, qNormLen);
+        const kNormLen = wasm.wasm_gpu_stage_layer_vec(li, 8);
+        const kNormBuf = this._uploadStagedF32Vec(wasm, kNormLen);
         const postAttnNormBuf = this._uploadStagedF32Vec(wasm, wasm.wasm_gpu_stage_layer_vec(li, 9));
         const postFfnNormBuf = this._uploadStagedF32Vec(wasm, wasm.wasm_gpu_stage_layer_vec(li, 10));
         const isLocalSwa = wasm.wasm_gpu_layer_is_local_swa ? (wasm.wasm_gpu_layer_is_local_swa(li) !== 0) : false;
+        const skipRope = wasm.wasm_gpu_layer_skip_rope ? (wasm.wasm_gpu_layer_skip_rope(li) !== 0) : false;
 
         const stageMat = (matId) => {
           if (this.useQ4) {
@@ -1050,14 +1054,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         const kCache = this._makeStorageBuffer(kvLayerBytes, rw);
         const vCache = this._makeStorageBuffer(kvLayerBytes, rw);
 
-        const attnNormBg = this._buildRmsNormBindGroup(this.xBuf, attnNormBuf, this.xnBuf, d_model, rms_eps);
-        const qOp = this._buildMatvecBindGroup(wq, this.xnBuf, qBiasBuf, this.qBuf, 0);
-        const kOp = this._buildMatvecBindGroup(wk, this.xnBuf, kBiasBuf, this.kBuf, 0);
-        const vOp = this._buildMatvecBindGroup(wv, this.xnBuf, vBiasBuf, this.vBuf, 0);
-        const qNormBg = qNormBuf ? this._buildHeadRmsNormBindGroup(this.qBuf, qNormBuf, head_dim, rms_eps) : null;
-        const kNormBg = kNormBuf ? this._buildHeadRmsNormBindGroup(this.kBuf, kNormBuf, head_dim, rms_eps) : null;
+        const attnNormBg = attnNormBuf ? this._buildRmsNormBindGroup(this.xBuf, attnNormBuf, this.xnBuf, d_model, rms_eps) : null;
+        const attnInBuf = attnNormBuf ? this.xnBuf : this.xBuf;
+        const qOp = this._buildMatvecBindGroup(wq, attnInBuf, qBiasBuf, this.qBuf, 0);
+        const kOp = this._buildMatvecBindGroup(wk, attnInBuf, kBiasBuf, this.kBuf, 0);
+        const vOp = this._buildMatvecBindGroup(wv, attnInBuf, vBiasBuf, this.vBuf, 0);
+        const qNormFull = qNormBuf && qNormLen === q_dim && n_heads > 1;
+        const kNormFull = kNormBuf && kNormLen === kv_dim && n_kv_heads > 1;
+        const qNormGroups = qNormFull ? 1 : n_heads;
+        const kNormGroups = kNormFull ? 1 : n_kv_heads;
+        const qNormBg = qNormBuf ? this._buildHeadRmsNormBindGroup(this.qBuf, qNormBuf, qNormFull ? q_dim : head_dim, rms_eps) : null;
+        const kNormBg = kNormBuf ? this._buildHeadRmsNormBindGroup(this.kBuf, kNormBuf, kNormFull ? kv_dim : head_dim, rms_eps) : null;
 
-        const layerInvFreqs = (isLocalSwa && this.invFreqsLocalBuf) ? this.invFreqsLocalBuf : this.invFreqsBuf;
+        const layerInvFreqs = skipRope ? zeroInvFreqsBuf : ((isLocalSwa && this.invFreqsLocalBuf) ? this.invFreqsLocalBuf : this.invFreqsBuf);
         const ropeKvBg = d.createBindGroup({
           layout: this.pipelines.ropeKv.getBindGroupLayout(0),
           entries: [
@@ -1096,9 +1105,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
           ? this._buildRmsNormBindGroup(this.projBuf, postAttnNormBuf, this.xnBuf, d_model, rms_eps)
           : null;
 
-        const ffnNormBg = this._buildRmsNormBindGroup(this.xBuf, ffnNormBuf, this.xnBuf, d_model, rms_eps);
-        const gateOp = this._buildMatvecBindGroup(wGate, this.xnBuf, null, this.gateBuf, 0);
-        const upOp = this._buildMatvecBindGroup(wUp, this.xnBuf, null, this.upBuf, 0);
+        const ffnNormBg = ffnNormBuf ? this._buildRmsNormBindGroup(this.xBuf, ffnNormBuf, this.xnBuf, d_model, rms_eps) : null;
+        const ffnInBuf = ffnNormBuf ? this.xnBuf : this.xBuf;
+        const gateOp = this._buildMatvecBindGroup(wGate, ffnInBuf, null, this.gateBuf, 0);
+        const upOp = this._buildMatvecBindGroup(wUp, ffnInBuf, null, this.upBuf, 0);
 
         let ffnSubBg = null;
         let downOp;
@@ -1113,7 +1123,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
           : null;
 
         this.layers.push({
-          attnNormBg, qOp, kOp, vOp, qNormBg, kNormBg, ropeKvBg, gqaBg, attnSubBg, oOp, postAttnNormBg,
+          attnNormBg, qOp, kOp, vOp, qNormBg, kNormBg, qNormGroups, kNormGroups, ropeKvBg, gqaBg, attnSubBg, oOp, postAttnNormBg,
           ffnNormBg, gateOp, upOp, ffnSubBg, downOp, postFfnNormBg,
         });
       }
@@ -1179,9 +1189,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       for (let li = 0; li < this.layers.length; li++) {
         const L = this.layers[li];
 
-        pass.setPipeline(p.rmsnorm);
-        pass.setBindGroup(0, L.attnNormBg);
-        pass.dispatchWorkgroups(1);
+        if (L.attnNormBg) {
+          pass.setPipeline(p.rmsnorm);
+          pass.setBindGroup(0, L.attnNormBg);
+          pass.dispatchWorkgroups(1);
+        }
 
         pass.setPipeline(matvecPipe);
         pass.setBindGroup(0, L.qOp.bg);
@@ -1195,11 +1207,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
           pass.setPipeline(p.headRmsnorm);
           if (L.qNormBg) {
             pass.setBindGroup(0, L.qNormBg);
-            pass.dispatchWorkgroups(m.n_heads);
+            pass.dispatchWorkgroups(L.qNormGroups);
           }
           if (L.kNormBg) {
             pass.setBindGroup(0, L.kNormBg);
-            pass.dispatchWorkgroups(m.n_kv_heads);
+            pass.dispatchWorkgroups(L.kNormGroups);
           }
         }
 
@@ -1234,9 +1246,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
           pass.dispatchWorkgroups(wgAdd);
         }
 
-        pass.setPipeline(p.rmsnorm);
-        pass.setBindGroup(0, L.ffnNormBg);
-        pass.dispatchWorkgroups(1);
+        if (L.ffnNormBg) {
+          pass.setPipeline(p.rmsnorm);
+          pass.setBindGroup(0, L.ffnNormBg);
+          pass.dispatchWorkgroups(1);
+        }
 
         pass.setPipeline(matvecPipe);
         pass.setBindGroup(0, L.gateOp.bg);

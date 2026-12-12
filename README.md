@@ -7,11 +7,20 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Dependencies: 0](https://img.shields.io/badge/crates.io%20deps-0-brightgreen.svg)](Cargo.toml)
 
-A **zero-dependency pure-Rust** (`0` external crates!) 1.58-bit balanced-ternary (`{-1, 0, +1}`) & **34-Model HuggingFace GGUF Hub** (`I2_S`, `TQ1_0`, `TQ2_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q5_0`, `Q4_0`, `Q8_0`, `F16`, `BF16`, `F32`) supporting **BitNet-2B, Google Gemma 2/3, Alibaba Qwen2.5/Coder/Math & Qwen3, DeepSeek-R1, Microsoft Phi-3.5/4, IBM Granite-3.3, TII Falcon3, H2O-Danube3, Meta Llama-3.1/3.2, Mistral-7B, TinyLlama, & SmolLM2** — with an **Ed25519-Signed P2P `.tchain` Model Blockchain**, **OpenAI HTTP/SSE server**, **interactive PowerShell Control Center**, and **full-model browser WebGPU WGSL + WASM `simd128` Web Worker** engine!
+A **zero-dependency pure-Rust** (`0` external crates!) 1.58-bit balanced-ternary (`{-1, 0, +1}`) & **87-Model HuggingFace GGUF Hub across 20+ AI Labs** (`I2_S`, `TQ1_0`, `TQ2_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `Q5_1`, `Q5_0`, `Q4_1`, `Q4_0`, `Q8_0`, `F16`, `BF16`, `F32`) supporting **BitNet-2B, TII Falcon3 1.58-Bit (1B–10B), AllenAI OLMo 2, HuggingFace SmolLM2/SmolLM3, LG EXAONE 3.5 & Deep, Shanghai AI Lab InternLM2.5, Google Gemma 2/3 & MedGemma, Alibaba Qwen2.5/Coder/Math & Qwen3, DeepSeek-R1/Coder, Agentica DeepScaleR/DeepCoder, Microsoft Phi-3.5/4, IBM Granite-3.3, NVIDIA Nemotron, Mistral/Ministral/Nemo/BioMistral, Meta Llama-3.1/3.2/CodeLlama, Dolphin 3.0, NousResearch Hermes-3, EuroLLM, Salamandra, 01.AI Yi-1.5, & H2O-Danube3** — with an **Ed25519-Signed P2P `.tchain` Model Blockchain**, **Multi-Model OpenAI HTTP/SSE Router**, **Split-View PowerShell Control Center**, and **full-model browser WebGPU `Q4_32` + WASM `simd128` Web Worker** engine!
 
-> **Search HuggingFace, run 13 models on WebGPU `Q4_32`, and embed live HuggingFace models into Ed25519 `.tchain` blockchains right in your browser (zero servers, zero install, zero crates):** [**`https://blobicue.github.io/bitnet-tryte/`**](https://blobicue.github.io/bitnet-tryte/)
+> **Search HuggingFace, run 22 instant models on WebGPU `Q4_32`, and embed live HuggingFace models into Ed25519 `.tchain` blockchains right in your browser (zero servers, zero install, zero crates):** [**`https://blobicue.github.io/bitnet-tryte/`**](https://blobicue.github.io/bitnet-tryte/)
 
-## Highlights (`v0.13.0`)
+## Highlights (`v0.14.0`)
+- **87 Verified Live HuggingFace Models Across 20+ AI Labs (`src/hub.rs`, `docs/index.html`)**:
+  - **5 Native 1.58-Bit Ternary Models (`I2_S` / T-MAC)**: `bitnet-2b` plus the full **TII Falcon3 1.58-bit family** (`falcon3-1b-1.58bit` verified live at **`60.92 tok/s`** decode / `143.7 tok/s` prefill!, `falcon3-3b-1.58bit`, `falcon3-7b-1.58bit`, `falcon3-10b-1.58bit`).
+  - **7 Curated Categories (`bitnet-tryte models [ternary|browser|chat|reasoning|coding|domain|pro]`)**: **15 Browser & Edge (< 660 MB)**, **14 Compact Chat (0.7B–3B)**, **13 Reasoning & Math** (`DeepSeek-R1-0528-Qwen3-8B`, `DeepScaleR-1.5B`, `EXAONE-Deep-2.4B`, `Phi-4-Mini-Reasoning`, `OpenThinker-7B`, `Qwen3-4B/8B/14B`), **7 Coding** (`DeepSeek-Coder`, `DeepCoder-1.5B`, `CodeLlama-7B`, `Qwen2.5-Coder`), **2 Medical/Domain** (`MedGemma-4B`, `BioMistral-7B`), and **31 Mid/Pro & Flagship (2B–14B)** (`Nemotron-Nano-8B`, `Ministral-8B`, `Mistral-Nemo-12B`, `Dolphin 3.0`, `Hermes-3`, `EuroLLM-1.7B`, `Salamandra-2B`, `Yi-1.5`, `Phi-4 14B`, `Gemma-3-12B`).
+  - **22 Instant Presets in Browser Tab 1** (up from 13) plus live **HuggingFace Hub Search** (`bitnet-tryte search <query>` & Browser Tab 1 search bar) and **Browser Tab 4 `.tchain` Model Embedding**.
+- **4 New Transformer Architectures + 3 New GGML Quant Formats (CPU + WebGPU Parity)**:
+  - **AllenAI OLMo 2 (`olmo2`)**: optional pre-norm + post-norm (`post_attention_norm`/`post_ffw_norm`) + full-vector `[q_dim]`/`[kv_dim]` QK-Norm + NeoX RoPE (verified live on `olmo-2-1b-q2k`: exact `"The capital of France is Paris."`!).
+  - **HuggingFace SmolLM3 (`smollm3`)**: native NoPE (No Positional Embedding) every-4th-layer RoPE skipping (`skip_rope`) on both CPU and WebGPU WGSL.
+  - **LG AI Research EXAONE (`exaone`)** (`[|user|]`/`[|assistant|]`/`[|endofturn|]` chat template + NeoX RoPE) and **Shanghai AI Lab InternLM2.5 (`internlm2`)**.
+  - **New GGML Quants**: `Q4_1` (type 3), `Q5_1` (type 7), and `IQ4_NL` (type 20 non-linear 16-entry LUT) — **17 supported GGUF dtypes** total!
 - **Live HuggingFace Hub Search + Browser Tab 4 `.tchain` Embed Studio (`src/hub.rs`, `docs/index.html`)**:
   - **`bitnet-tryte search <query>`** (and a live **Search HF** bar right inside Browser Tab 1!) queries HuggingFace Hub directly (`0` crates, `0` proxy servers) to browse public GGUF repos, inspect exact `.gguf` quant sizes, and run or embed any model with one click.
   - **Browser Tab 4 "Embed Loaded Model → `.tchain`"**: take ANY HuggingFace model loaded in Tab 1 (verified live on real `105 MB` `SmolLM2-135M` -> `29` Merkle blocks + Ed25519 signature + live signed Inference Receipt in `5.56 s`!), tamper-test it, download the `.tchain`, or reload it straight into WebGPU chat!
@@ -40,6 +49,7 @@ Measured in `--release` on a 12-core **Snapdragon X Elite (`aarch64-pc-windows-m
 | Model & Mode | Quant Dtypes | RAM / VRAM | Prefill | Decode Throughput |
 |---|---|---:|---:|---:|
 | **`BitNet-b1.58-2B-4T`** (`--q8-head`, 2.41B) | `I2_S` (1.58b) | `829.6 MB` | `146.2 tok/s` | **`62.57–67.59 tok/s`** |
+| **`TII Falcon3-1B-Instruct-1.58bit`** (`--q8-head`, 1.67B) | `I2_S` (1.58b) | `830.0 MB` | **`143.7 tok/s`** | **`60.92 tok/s`** |
 | **`BitNet-b1.58-2B-4T`** (`F16` lossless, 2.41B) | `I2_S` (1.58b) | `1,123.1 MB` | `136.5 tok/s` | **`50.00 tok/s`** |
 | **`Google Gemma-3-1B-IT`** (native & **`.tchain` 49-shard**, 262k vocab) | `Q4_K` + `Q6_K` + `Q8_0` | `762.2 MB` | **`105.0 tok/s`** | **`35.45–44.96 tok/s`** |
 | **`Alibaba Qwen3-0.6B`** (`q_dim=2048` + QK-Norm, 152k vocab) | `Q4_K` + `Q6_K` | `530.0 MB` | **`208.0 tok/s`** | **`73.10 tok/s`** |
@@ -65,7 +75,7 @@ bitnet-tryte ui
 bitnet-tryte search gemma-3
 bitnet-tryte models browser
 
-# Launch Multi-Model OpenAI Hot-Swap Router (switches across all 34 presets & --chain models live!):
+# Launch Multi-Model OpenAI Hot-Swap Router (switches across all 87 presets & --chain models live!):
 bitnet-tryte serve --chain models.tchain --port 8080
 bitnet-tryte run gemma-3-270m
 bitnet-tryte run deepseek-r1-1.5b
@@ -85,7 +95,7 @@ bitnet-tryte chain sync replica.tchain http://127.0.0.1:8090
 # Or launch the OpenAI HTTP/SSE server + embedded Web Chat Workbench at http://127.0.0.1:8080/
 bitnet-tryte serve bitnet-2b --q8-kv
 
-# Or build & test from source (31 unit tests, 0 crates):
+# Or build & test from source (33 unit tests, 0 crates):
 git clone https://github.com/Blobicue/bitnet-tryte && cd bitnet-tryte
 cargo test
 cargo build --release

@@ -2,8 +2,8 @@
 //! (`bitnet-tryte pull` / `run` / `models` / `chain embed`).
 //!
 //! Uses system `curl` (`curl.exe` on Windows, `curl` on Linux/macOS) for TLS downloads so
-//! `bitnet-tryte` remains strictly **0 external crates** while offering 34 verified HuggingFace
-//! presets across 10+ labs plus direct `hf:<owner>/<repo>:<file.gguf>` / `https://...` pulling:
+//! `bitnet-tryte` remains strictly **0 external crates** while offering 87 verified HuggingFace
+//! presets across 20+ labs plus direct `hf:<owner>/<repo>:<file.gguf>` / `https://...` pulling:
 //! ```bash
 //! bitnet-tryte models
 //! bitnet-tryte run gemma-3-270m
@@ -34,12 +34,13 @@ pub struct ModelPreset {
 }
 
 pub const CATEGORIES: &[(&str, &str)] = &[
-    ("ternary", "1.58-Bit Native Ternary"),
-    ("browser", "Browser & Edge (< 560 MB — WebGPU + CLI + .tchain)"),
-    ("chat", "Compact General Chat (0.6B – 2B)"),
+    ("ternary", "1.58-Bit Native Ternary (I2_S / T-MAC)"),
+    ("browser", "Browser & Edge (< 660 MB — WebGPU + CLI + .tchain)"),
+    ("chat", "Compact General Chat (0.7B – 3B)"),
     ("reasoning", "Reasoning & Math Specialists"),
     ("coding", "Coding Specialists"),
-    ("pro", "Mid / Pro Class (2B – 8B)"),
+    ("domain", "Medical & Domain Specialists"),
+    ("pro", "Mid / Pro & Flagship (2B – 14B)"),
 ];
 
 pub const PRESETS: &[ModelPreset] = &[
@@ -56,7 +57,55 @@ pub const PRESETS: &[ModelPreset] = &[
         recommend_q8_head: true,
         browser_ready: false,
     },
-    // --- Browser & Edge (< 560 MB) ---
+    ModelPreset {
+        alias: "falcon3-1b-1.58bit",
+        short_aliases: &["falcon3-1b-ternary", "falcon-1.58"],
+        category: "ternary",
+        display_name: "TII Falcon3-1B-Instruct-1.58bit (1.67B, 1.58-bit ternary)",
+        filename: "Falcon3-1B-Instruct-1.58bit-i2_s.gguf",
+        url: "https://huggingface.co/tiiuae/Falcon3-1B-Instruct-1.58bit-GGUF/resolve/main/ggml-model-i2_s.gguf",
+        size_mb: 1299,
+        quant_summary: "I2_S (1.58b)",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
+    ModelPreset {
+        alias: "falcon3-3b-1.58bit",
+        short_aliases: &["falcon3-3b-ternary"],
+        category: "ternary",
+        display_name: "TII Falcon3-3B-Instruct-1.58bit (3.2B, 1.58-bit ternary)",
+        filename: "Falcon3-3B-Instruct-1.58bit-i2_s.gguf",
+        url: "https://huggingface.co/tiiuae/Falcon3-3B-Instruct-1.58bit-GGUF/resolve/main/ggml-model-i2_s.gguf",
+        size_mb: 2119,
+        quant_summary: "I2_S (1.58b)",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
+    ModelPreset {
+        alias: "falcon3-7b-1.58bit",
+        short_aliases: &["falcon3-7b-ternary"],
+        category: "ternary",
+        display_name: "TII Falcon3-7B-Instruct-1.58bit (7.5B, 1.58-bit ternary)",
+        filename: "Falcon3-7B-Instruct-1.58bit-i2_s.gguf",
+        url: "https://huggingface.co/tiiuae/Falcon3-7B-Instruct-1.58bit-GGUF/resolve/main/ggml-model-i2_s.gguf",
+        size_mb: 3127,
+        quant_summary: "I2_S (1.58b)",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
+    ModelPreset {
+        alias: "falcon3-10b-1.58bit",
+        short_aliases: &["falcon3-10b-ternary"],
+        category: "ternary",
+        display_name: "TII Falcon3-10B-Instruct-1.58bit (10.3B, 1.58-bit ternary)",
+        filename: "Falcon3-10B-Instruct-1.58bit-i2_s.gguf",
+        url: "https://huggingface.co/tiiuae/Falcon3-10B-Instruct-1.58bit-GGUF/resolve/main/ggml-model-i2_s.gguf",
+        size_mb: 3806,
+        quant_summary: "I2_S (1.58b)",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
+    // --- Browser & Edge (< 660 MB) ---
     ModelPreset {
         alias: "smollm2-135m",
         short_aliases: &["smollm2", "smollm", "tiny"],
@@ -94,6 +143,18 @@ pub const PRESETS: &[ModelPreset] = &[
         browser_ready: true,
     },
     ModelPreset {
+        alias: "qwen3-0.6b-q2k",
+        short_aliases: &["qwen3-tiny", "qwen3-browser"],
+        category: "browser",
+        display_name: "Alibaba Qwen3-0.6B (600M, Q2_K, Ultra-Fast Thinking)",
+        filename: "Qwen3-0.6B-Q2_K.gguf",
+        url: "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q2_K.gguf",
+        size_mb: 283,
+        quant_summary: "Q2_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: true,
+    },
+    ModelPreset {
         alias: "danube3-500m",
         short_aliases: &["danube3", "h2o-danube3-500m"],
         category: "browser",
@@ -101,6 +162,30 @@ pub const PRESETS: &[ModelPreset] = &[
         filename: "h2o-danube3-500m-chat-Q4_K_M.gguf",
         url: "https://huggingface.co/bartowski/h2o-danube3-500m-chat-GGUF/resolve/main/h2o-danube3-500m-chat-Q4_K_M.gguf",
         size_mb: 303,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: false,
+        browser_ready: true,
+    },
+    ModelPreset {
+        alias: "qwen2.5-0.5b-q2k",
+        short_aliases: &["qwen-tiny"],
+        category: "browser",
+        display_name: "Alibaba Qwen2.5-0.5B-Instruct (500M, Q2_K, Edge)",
+        filename: "Qwen2.5-0.5B-Instruct-Q2_K.gguf",
+        url: "https://huggingface.co/bartowski/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/Qwen2.5-0.5B-Instruct-Q2_K.gguf",
+        size_mb: 323,
+        quant_summary: "Q2_K + Q6_K",
+        recommend_q8_head: false,
+        browser_ready: true,
+    },
+    ModelPreset {
+        alias: "bitnet-large-0.7b",
+        short_aliases: &["bitnet-large", "bitnet-0.7b"],
+        category: "browser",
+        display_name: "1bitLLM BitNet-b1.58-Large (0.7B, Q4_K_M, Ternary-Trained)",
+        filename: "bitnet_b1_58-large.Q4_K_M.gguf",
+        url: "https://huggingface.co/RichardErkhov/1bitLLM_-_bitnet_b1_58-large-gguf/resolve/main/bitnet_b1_58-large.Q4_K_M.gguf",
+        size_mb: 430,
         quant_summary: "Q4_K + Q6_K",
         recommend_q8_head: false,
         browser_ready: true,
@@ -165,7 +250,43 @@ pub const PRESETS: &[ModelPreset] = &[
         recommend_q8_head: true,
         browser_ready: true,
     },
-    // --- Compact General Chat (0.6B – 2B) ---
+    ModelPreset {
+        alias: "dolphin-3.0-1b-q2k",
+        short_aliases: &["dolphin-browser", "dolphin-tiny"],
+        category: "browser",
+        display_name: "Dolphin 3.0 Llama-3.2-1B (1.24B, Q2_K, Uncensored)",
+        filename: "Dolphin3.0-Llama3.2-1B-Q2_K.gguf",
+        url: "https://huggingface.co/bartowski/Dolphin3.0-Llama3.2-1B-GGUF/resolve/main/Dolphin3.0-Llama3.2-1B-Q2_K.gguf",
+        size_mb: 554,
+        quant_summary: "Q2_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: true,
+    },
+    ModelPreset {
+        alias: "olmo-2-1b-q2k",
+        short_aliases: &["olmo2-browser", "olmo-browser"],
+        category: "browser",
+        display_name: "AllenAI OLMo-2-0425-1B-Instruct (1.5B, Q2_K, Post-Norm)",
+        filename: "OLMo-2-0425-1B-Instruct-Q2_K.gguf",
+        url: "https://huggingface.co/unsloth/OLMo-2-0425-1B-Instruct-GGUF/resolve/main/OLMo-2-0425-1B-Instruct-Q2_K.gguf",
+        size_mb: 604,
+        quant_summary: "Q2_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: true,
+    },
+    ModelPreset {
+        alias: "gemma-3-1b-q2k",
+        short_aliases: &["gemma3-1b-browser"],
+        category: "browser",
+        display_name: "Google Gemma-3-1B-IT (1.0B, Q2_K, Browser 1B)",
+        filename: "gemma-3-1b-it-Q2_K.gguf",
+        url: "https://huggingface.co/unsloth/gemma-3-1b-it-GGUF/resolve/main/gemma-3-1b-it-Q2_K.gguf",
+        size_mb: 658,
+        quant_summary: "Q2_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: true,
+    },
+    // --- Compact General Chat (0.7B – 3B) ---
     ModelPreset {
         alias: "tinyllama-1.1b",
         short_aliases: &["tinyllama"],
@@ -174,6 +295,18 @@ pub const PRESETS: &[ModelPreset] = &[
         filename: "tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf",
         url: "https://huggingface.co/TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF/resolve/main/tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf",
         size_mb: 638,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: false,
+        browser_ready: false,
+    },
+    ModelPreset {
+        alias: "dolphin-3.0-1b",
+        short_aliases: &["dolphin-1b"],
+        category: "chat",
+        display_name: "Dolphin 3.0 Llama-3.2-1B (1.24B, Q4_K_M, Uncensored)",
+        filename: "Dolphin3.0-Llama3.2-1B-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/Dolphin3.0-Llama3.2-1B-GGUF/resolve/main/Dolphin3.0-Llama3.2-1B-Q4_K_M.gguf",
+        size_mb: 770,
         quant_summary: "Q4_K + Q6_K",
         recommend_q8_head: false,
         browser_ready: false,
@@ -200,6 +333,30 @@ pub const PRESETS: &[ModelPreset] = &[
         size_mb: 808,
         quant_summary: "Q4_K + Q6_K",
         recommend_q8_head: false,
+        browser_ready: false,
+    },
+    ModelPreset {
+        alias: "olmo-2-1b",
+        short_aliases: &["olmo2", "olmo-1b", "olmo2-1b"],
+        category: "chat",
+        display_name: "AllenAI OLMo-2-0425-1B-Instruct (1.5B, Q4_K_M, Post-Norm)",
+        filename: "OLMo-2-0425-1B-Instruct-Q4_K_M.gguf",
+        url: "https://huggingface.co/unsloth/OLMo-2-0425-1B-Instruct-GGUF/resolve/main/OLMo-2-0425-1B-Instruct-Q4_K_M.gguf",
+        size_mb: 892,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
+    ModelPreset {
+        alias: "eurollm-1.7b",
+        short_aliases: &["eurollm"],
+        category: "chat",
+        display_name: "Utter-Project EuroLLM-1.7B-Instruct (1.7B, Q4_K_M, 35 Langs)",
+        filename: "EuroLLM-1.7B-Instruct.Q4_K_M.gguf",
+        url: "https://huggingface.co/mradermacher/EuroLLM-1.7B-Instruct-GGUF/resolve/main/EuroLLM-1.7B-Instruct.Q4_K_M.gguf",
+        size_mb: 997,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
         browser_ready: false,
     },
     ModelPreset {
@@ -238,6 +395,66 @@ pub const PRESETS: &[ModelPreset] = &[
         recommend_q8_head: true,
         browser_ready: false,
     },
+    ModelPreset {
+        alias: "internlm2.5-1.8b",
+        short_aliases: &["internlm2", "internlm-1.8b"],
+        category: "chat",
+        display_name: "Shanghai AI Lab InternLM2.5-1.8B-Chat (1.8B, Q4_K_M)",
+        filename: "internlm2_5-1_8b-chat-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/internlm2_5-1_8b-chat-GGUF/resolve/main/internlm2_5-1_8b-chat-Q4_K_M.gguf",
+        size_mb: 1118,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
+    ModelPreset {
+        alias: "salamandra-2b",
+        short_aliases: &["salamandra"],
+        category: "chat",
+        display_name: "BSC Salamandra-2B-Instruct (2.2B, Q4_K_M, 35 EU Langs)",
+        filename: "salamandra-2b-instruct.Q4_K_M.gguf",
+        url: "https://huggingface.co/mradermacher/salamandra-2b-instruct-GGUF/resolve/main/salamandra-2b-instruct.Q4_K_M.gguf",
+        size_mb: 1436,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
+    ModelPreset {
+        alias: "exaone-3.5-2.4b",
+        short_aliases: &["exaone", "exaone-2.4b"],
+        category: "chat",
+        display_name: "LG AI Research EXAONE-3.5-2.4B-Instruct (2.4B, Q4_K_M)",
+        filename: "EXAONE-3.5-2.4B-Instruct-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/EXAONE-3.5-2.4B-Instruct-GGUF/resolve/main/EXAONE-3.5-2.4B-Instruct-Q4_K_M.gguf",
+        size_mb: 1569,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
+    ModelPreset {
+        alias: "smollm3-3b",
+        short_aliases: &["smollm3"],
+        category: "chat",
+        display_name: "HuggingFace SmolLM3-3B (3.0B, Q4_K_M, NoPE Dual-Mode)",
+        filename: "HuggingFaceTB_SmolLM3-3B-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/HuggingFaceTB_SmolLM3-3B-GGUF/resolve/main/HuggingFaceTB_SmolLM3-3B-Q4_K_M.gguf",
+        size_mb: 1827,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
+    ModelPreset {
+        alias: "dolphin-3.0-3b",
+        short_aliases: &["dolphin-3b", "dolphin"],
+        category: "chat",
+        display_name: "Dolphin 3.0 Llama-3.2-3B (3.2B, Q4_K_M, Uncensored)",
+        filename: "Dolphin3.0-Llama3.2-3B-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/Dolphin3.0-Llama3.2-3B-GGUF/resolve/main/Dolphin3.0-Llama3.2-3B-Q4_K_M.gguf",
+        size_mb: 1926,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
     // --- Reasoning & Math Specialists ---
     ModelPreset {
         alias: "qwen2.5-math-1.5b",
@@ -264,6 +481,18 @@ pub const PRESETS: &[ModelPreset] = &[
         browser_ready: false,
     },
     ModelPreset {
+        alias: "deepscaler-1.5b",
+        short_aliases: &["deepscaler"],
+        category: "reasoning",
+        display_name: "Agentica DeepScaleR-1.5B-Preview (1.5B, Q4_K_M, AIME RL)",
+        filename: "agentica-org_DeepScaleR-1.5B-Preview-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/agentica-org_DeepScaleR-1.5B-Preview-GGUF/resolve/main/agentica-org_DeepScaleR-1.5B-Preview-Q4_K_M.gguf",
+        size_mb: 1066,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
+    ModelPreset {
         alias: "qwen3-1.7b",
         short_aliases: &["qwen3-1.7"],
         category: "reasoning",
@@ -272,6 +501,30 @@ pub const PRESETS: &[ModelPreset] = &[
         url: "https://huggingface.co/bartowski/Qwen_Qwen3-1.7B-GGUF/resolve/main/Qwen_Qwen3-1.7B-Q4_K_M.gguf",
         size_mb: 1223,
         quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
+    ModelPreset {
+        alias: "exaone-deep-2.4b",
+        short_aliases: &["exaone-deep"],
+        category: "reasoning",
+        display_name: "LG AI Research EXAONE-Deep-2.4B (2.4B, Q4_K_M, CoT)",
+        filename: "LGAI-EXAONE_EXAONE-Deep-2.4B-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/LGAI-EXAONE_EXAONE-Deep-2.4B-GGUF/resolve/main/LGAI-EXAONE_EXAONE-Deep-2.4B-Q4_K_M.gguf",
+        size_mb: 1428,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
+    ModelPreset {
+        alias: "phi-4-mini-reasoning",
+        short_aliases: &["phi4-reasoning", "phi-4-reasoning"],
+        category: "reasoning",
+        display_name: "Microsoft Phi-4-Mini-Reasoning (3.8B, Q4_K_M, Math CoT)",
+        filename: "microsoft_Phi-4-mini-reasoning-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/microsoft_Phi-4-mini-reasoning-GGUF/resolve/main/microsoft_Phi-4-mini-reasoning-Q4_K_M.gguf",
+        size_mb: 2376,
+        quant_summary: "Q4_K+Q5_K+Q6_K",
         recommend_q8_head: true,
         browser_ready: false,
     },
@@ -299,7 +552,79 @@ pub const PRESETS: &[ModelPreset] = &[
         recommend_q8_head: true,
         browser_ready: false,
     },
+    ModelPreset {
+        alias: "openthinker-7b",
+        short_aliases: &["openthinker"],
+        category: "reasoning",
+        display_name: "OpenThoughts OpenThinker-7B (7.6B, Q4_K_M, Reasoning)",
+        filename: "OpenThinker-7B-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/OpenThinker-7B-GGUF/resolve/main/OpenThinker-7B-Q4_K_M.gguf",
+        size_mb: 4466,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
+    ModelPreset {
+        alias: "qwen2.5-math-7b",
+        short_aliases: &["math-7b"],
+        category: "reasoning",
+        display_name: "Alibaba Qwen2.5-Math-7B-Instruct (7.6B, Q4_K_M, Math)",
+        filename: "Qwen2.5-Math-7B-Instruct-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/Qwen2.5-Math-7B-Instruct-GGUF/resolve/main/Qwen2.5-Math-7B-Instruct-Q4_K_M.gguf",
+        size_mb: 4466,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
+    ModelPreset {
+        alias: "deepseek-r1-8b",
+        short_aliases: &["r1-8b", "r1-llama-8b"],
+        category: "reasoning",
+        display_name: "DeepSeek-R1-Distill-Llama-8B (8.0B, Q4_K_M, CoT)",
+        filename: "DeepSeek-R1-Distill-Llama-8B-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/DeepSeek-R1-Distill-Llama-8B-GGUF/resolve/main/DeepSeek-R1-Distill-Llama-8B-Q4_K_M.gguf",
+        size_mb: 4693,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
+    ModelPreset {
+        alias: "deepseek-r1-0528-8b",
+        short_aliases: &["r1-0528", "r1-qwen3-8b"],
+        category: "reasoning",
+        display_name: "DeepSeek-R1-0528-Qwen3-8B (8.2B, Q4_K_M, Qwen3 CoT)",
+        filename: "DeepSeek-R1-0528-Qwen3-8B-Q4_K_M.gguf",
+        url: "https://huggingface.co/unsloth/DeepSeek-R1-0528-Qwen3-8B-GGUF/resolve/main/DeepSeek-R1-0528-Qwen3-8B-Q4_K_M.gguf",
+        size_mb: 4795,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
+    ModelPreset {
+        alias: "deepseek-r1-14b",
+        short_aliases: &["r1-14b"],
+        category: "reasoning",
+        display_name: "DeepSeek-R1-Distill-Qwen-14B (14.8B, Q4_K_M, CoT)",
+        filename: "DeepSeek-R1-Distill-Qwen-14B-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/DeepSeek-R1-Distill-Qwen-14B-GGUF/resolve/main/DeepSeek-R1-Distill-Qwen-14B-Q4_K_M.gguf",
+        size_mb: 8572,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
     // --- Coding Specialists ---
+    ModelPreset {
+        alias: "deepseek-coder-1.3b",
+        short_aliases: &["ds-coder-1.3b"],
+        category: "coding",
+        display_name: "DeepSeek-Coder-1.3B-Instruct (1.3B, Q4_K_M, Code)",
+        filename: "deepseek-coder-1.3b-instruct.Q4_K_M.gguf",
+        url: "https://huggingface.co/TheBloke/deepseek-coder-1.3b-instruct-GGUF/resolve/main/deepseek-coder-1.3b-instruct.Q4_K_M.gguf",
+        size_mb: 833,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: false,
+        browser_ready: false,
+    },
     ModelPreset {
         alias: "qwen2.5-coder-1.5b",
         short_aliases: &["coder-1.5b", "coder"],
@@ -307,6 +632,18 @@ pub const PRESETS: &[ModelPreset] = &[
         display_name: "Alibaba Qwen2.5-Coder-1.5B-Instruct (1.5B, Q4_K_M, Code)",
         filename: "qwen2.5-coder-1.5b-instruct-q4_k_m.gguf",
         url: "https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF/resolve/main/qwen2.5-coder-1.5b-instruct-q4_k_m.gguf",
+        size_mb: 1066,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
+    ModelPreset {
+        alias: "deepcoder-1.5b",
+        short_aliases: &["deepcoder"],
+        category: "coding",
+        display_name: "Agentica DeepCoder-1.5B-Preview (1.5B, Q4_K_M, RL Code)",
+        filename: "agentica-org_DeepCoder-1.5B-Preview-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/agentica-org_DeepCoder-1.5B-Preview-GGUF/resolve/main/agentica-org_DeepCoder-1.5B-Preview-Q4_K_M.gguf",
         size_mb: 1066,
         quant_summary: "Q4_K + Q6_K",
         recommend_q8_head: true,
@@ -325,6 +662,30 @@ pub const PRESETS: &[ModelPreset] = &[
         browser_ready: false,
     },
     ModelPreset {
+        alias: "codellama-7b",
+        short_aliases: &["codellama"],
+        category: "coding",
+        display_name: "Meta CodeLlama-7B-Instruct (6.7B, Q4_K_M, Code)",
+        filename: "codellama-7b-instruct.Q4_K_M.gguf",
+        url: "https://huggingface.co/TheBloke/CodeLlama-7B-Instruct-GGUF/resolve/main/codellama-7b-instruct.Q4_K_M.gguf",
+        size_mb: 3892,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
+    ModelPreset {
+        alias: "deepseek-coder-6.7b",
+        short_aliases: &["ds-coder-6.7b"],
+        category: "coding",
+        display_name: "DeepSeek-Coder-6.7B-Instruct (6.7B, Q4_K_M, Code)",
+        filename: "deepseek-coder-6.7b-instruct.Q4_K_M.gguf",
+        url: "https://huggingface.co/TheBloke/deepseek-coder-6.7B-instruct-GGUF/resolve/main/deepseek-coder-6.7b-instruct.Q4_K_M.gguf",
+        size_mb: 3894,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
+    ModelPreset {
         alias: "qwen2.5-coder-7b",
         short_aliases: &["coder-7b"],
         category: "coding",
@@ -336,7 +697,32 @@ pub const PRESETS: &[ModelPreset] = &[
         recommend_q8_head: true,
         browser_ready: false,
     },
-    // --- Mid / Pro Class (2B – 8B) ---
+    // --- Medical & Domain Specialists ---
+    ModelPreset {
+        alias: "medgemma-4b",
+        short_aliases: &["medgemma"],
+        category: "domain",
+        display_name: "Google MedGemma-4B-IT (4.3B, Q4_K_M, Medical Gemma-3)",
+        filename: "google_medgemma-4b-it-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/google_medgemma-4b-it-GGUF/resolve/main/google_medgemma-4b-it-Q4_K_M.gguf",
+        size_mb: 2375,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
+    ModelPreset {
+        alias: "biomistral-7b",
+        short_aliases: &["biomistral"],
+        category: "domain",
+        display_name: "BioMistral-7B (7.2B, Q4_K_M, Biomedical Mistral)",
+        filename: "BioMistral-7B.Q4_K_M.gguf",
+        url: "https://huggingface.co/MaziyarPanahi/BioMistral-7B-GGUF/resolve/main/BioMistral-7B.Q4_K_M.gguf",
+        size_mb: 4166,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
+    // --- Mid / Pro & Flagship (2B – 14B) ---
     ModelPreset {
         alias: "granite-3.3-2b",
         short_aliases: &["granite", "granite-2b"],
@@ -386,6 +772,18 @@ pub const PRESETS: &[ModelPreset] = &[
         browser_ready: false,
     },
     ModelPreset {
+        alias: "hermes-3-3b",
+        short_aliases: &["hermes-3b"],
+        category: "pro",
+        display_name: "NousResearch Hermes-3-Llama-3.2-3B (3.2B, Q4_K_M, Agentic)",
+        filename: "Hermes-3-Llama-3.2-3B-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/Hermes-3-Llama-3.2-3B-GGUF/resolve/main/Hermes-3-Llama-3.2-3B-Q4_K_M.gguf",
+        size_mb: 1926,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
+    ModelPreset {
         alias: "qwen2.5-3b",
         short_aliases: &["qwen-3b"],
         category: "pro",
@@ -393,6 +791,18 @@ pub const PRESETS: &[ModelPreset] = &[
         filename: "qwen2.5-3b-instruct-q4_k_m.gguf",
         url: "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf",
         size_mb: 2007,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
+    ModelPreset {
+        alias: "danube3-4b",
+        short_aliases: &["h2o-danube3-4b"],
+        category: "pro",
+        display_name: "H2O.ai Danube3-4B-Chat (4.0B, Q4_K_M)",
+        filename: "h2o-danube3-4b-chat-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/h2o-danube3-4b-chat-GGUF/resolve/main/h2o-danube3-4b-chat-Q4_K_M.gguf",
+        size_mb: 2284,
         quant_summary: "Q4_K + Q6_K",
         recommend_q8_head: true,
         browser_ready: false,
@@ -434,6 +844,18 @@ pub const PRESETS: &[ModelPreset] = &[
         browser_ready: false,
     },
     ModelPreset {
+        alias: "yi-1.5-6b",
+        short_aliases: &["yi-6b", "yi"],
+        category: "pro",
+        display_name: "01.AI Yi-1.5-6B-Chat (6.0B, Q4_K_M)",
+        filename: "Yi-1.5-6B-Chat-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/Yi-1.5-6B-Chat-GGUF/resolve/main/Yi-1.5-6B-Chat-Q4_K_M.gguf",
+        size_mb: 3504,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
+    ModelPreset {
         alias: "mistral-7b",
         short_aliases: &["mistral", "mistral-v0.3"],
         category: "pro",
@@ -446,6 +868,78 @@ pub const PRESETS: &[ModelPreset] = &[
         browser_ready: false,
     },
     ModelPreset {
+        alias: "olmo-2-7b",
+        short_aliases: &["olmo2-7b"],
+        category: "pro",
+        display_name: "AllenAI OLMo-2-1124-7B-Instruct (7.3B, Q4_K_M, Post-Norm)",
+        filename: "OLMo-2-1124-7B-Instruct.Q4_K_M.gguf",
+        url: "https://huggingface.co/mradermacher/OLMo-2-1124-7B-Instruct-GGUF/resolve/main/OLMo-2-1124-7B-Instruct.Q4_K_M.gguf",
+        size_mb: 4265,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
+    ModelPreset {
+        alias: "falcon3-7b",
+        short_aliases: &["falcon-7b"],
+        category: "pro",
+        display_name: "TII Falcon3-7B-Instruct (7.5B, Q4_K_M)",
+        filename: "Falcon3-7B-Instruct-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/Falcon3-7B-Instruct-GGUF/resolve/main/Falcon3-7B-Instruct-Q4_K_M.gguf",
+        size_mb: 4358,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
+    ModelPreset {
+        alias: "qwen2.5-7b",
+        short_aliases: &["qwen-7b"],
+        category: "pro",
+        display_name: "Alibaba Qwen2.5-7B-Instruct (7.6B, Q4_K_M)",
+        filename: "Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/Qwen2.5-7B-Instruct-GGUF/resolve/main/Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+        size_mb: 4466,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
+    ModelPreset {
+        alias: "internlm2.5-7b",
+        short_aliases: &["internlm-7b"],
+        category: "pro",
+        display_name: "Shanghai AI Lab InternLM2.5-7B-Chat (7.7B, Q4_K_M)",
+        filename: "internlm2_5-7b-chat-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/internlm2_5-7b-chat-GGUF/resolve/main/internlm2_5-7b-chat-Q4_K_M.gguf",
+        size_mb: 4494,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
+    ModelPreset {
+        alias: "exaone-3.5-7.8b",
+        short_aliases: &["exaone-7.8b"],
+        category: "pro",
+        display_name: "LG AI Research EXAONE-3.5-7.8B-Instruct (7.8B, Q4_K_M)",
+        filename: "EXAONE-3.5-7.8B-Instruct-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/EXAONE-3.5-7.8B-Instruct-GGUF/resolve/main/EXAONE-3.5-7.8B-Instruct-Q4_K_M.gguf",
+        size_mb: 4550,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
+    ModelPreset {
+        alias: "ministral-8b",
+        short_aliases: &["ministral"],
+        category: "pro",
+        display_name: "Mistral AI Ministral-8B-Instruct-2410 (8.0B, Q4_K_M)",
+        filename: "Ministral-8B-Instruct-2410-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/Ministral-8B-Instruct-2410-GGUF/resolve/main/Ministral-8B-Instruct-2410-Q4_K_M.gguf",
+        size_mb: 4684,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
+    ModelPreset {
         alias: "llama-3.1-8b",
         short_aliases: &["llama3.1", "llama-8b"],
         category: "pro",
@@ -453,6 +947,150 @@ pub const PRESETS: &[ModelPreset] = &[
         filename: "Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf",
         url: "https://huggingface.co/bartowski/Meta-Llama-3.1-8B-Instruct-GGUF/resolve/main/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf",
         size_mb: 4693,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
+    ModelPreset {
+        alias: "dolphin-3.0-8b",
+        short_aliases: &["dolphin-8b"],
+        category: "pro",
+        display_name: "Dolphin 3.0 Llama-3.1-8B (8.0B, Q4_K_M, Uncensored)",
+        filename: "Dolphin3.0-Llama3.1-8B-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/Dolphin3.0-Llama3.1-8B-GGUF/resolve/main/Dolphin3.0-Llama3.1-8B-Q4_K_M.gguf",
+        size_mb: 4693,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
+    ModelPreset {
+        alias: "hermes-3-8b",
+        short_aliases: &["hermes", "hermes-8b"],
+        category: "pro",
+        display_name: "NousResearch Hermes-3-Llama-3.1-8B (8.0B, Q4_K_M, Agentic)",
+        filename: "Hermes-3-Llama-3.1-8B-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/Hermes-3-Llama-3.1-8B-GGUF/resolve/main/Hermes-3-Llama-3.1-8B-Q4_K_M.gguf",
+        size_mb: 4693,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
+    ModelPreset {
+        alias: "nemotron-nano-8b",
+        short_aliases: &["nemotron", "nemotron-8b"],
+        category: "pro",
+        display_name: "NVIDIA Llama-3.1-Nemotron-Nano-8B-v1 (8.0B, Q4_K_M)",
+        filename: "nvidia_Llama-3.1-Nemotron-Nano-8B-v1-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/nvidia_Llama-3.1-Nemotron-Nano-8B-v1-GGUF/resolve/main/nvidia_Llama-3.1-Nemotron-Nano-8B-v1-Q4_K_M.gguf",
+        size_mb: 4693,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
+    ModelPreset {
+        alias: "granite-3.3-8b",
+        short_aliases: &["granite-8b"],
+        category: "pro",
+        display_name: "IBM Granite-3.3-8B-Instruct (8.2B, Q4_K_M, Enterprise)",
+        filename: "ibm-granite_granite-3.3-8b-instruct-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/ibm-granite_granite-3.3-8b-instruct-GGUF/resolve/main/ibm-granite_granite-3.3-8b-instruct-Q4_K_M.gguf",
+        size_mb: 4714,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
+    ModelPreset {
+        alias: "qwen3-8b",
+        short_aliases: &["qwen3-8"],
+        category: "pro",
+        display_name: "Alibaba Qwen3-8B (8.2B, Q4_K_M, Thinking + QK-Norm)",
+        filename: "Qwen_Qwen3-8B-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/Qwen_Qwen3-8B-GGUF/resolve/main/Qwen_Qwen3-8B-Q4_K_M.gguf",
+        size_mb: 4795,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
+    ModelPreset {
+        alias: "yi-1.5-9b",
+        short_aliases: &["yi-9b"],
+        category: "pro",
+        display_name: "01.AI Yi-1.5-9B-Chat (8.8B, Q4_K_M)",
+        filename: "Yi-1.5-9B-Chat-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/Yi-1.5-9B-Chat-GGUF/resolve/main/Yi-1.5-9B-Chat-Q4_K_M.gguf",
+        size_mb: 5082,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
+    ModelPreset {
+        alias: "gemma-2-9b",
+        short_aliases: &["gemma2-9b"],
+        category: "pro",
+        display_name: "Google Gemma-2-9B-IT (9.2B, Q4_K_M, GeGLU + Softcap)",
+        filename: "gemma-2-9b-it-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/gemma-2-9b-it-GGUF/resolve/main/gemma-2-9b-it-Q4_K_M.gguf",
+        size_mb: 5494,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
+    ModelPreset {
+        alias: "gemma-3-12b",
+        short_aliases: &["gemma3-12b"],
+        category: "pro",
+        display_name: "Google Gemma-3-12B-IT (12.2B, Q4_K_M, GeGLU + QK-Norm)",
+        filename: "google_gemma-3-12b-it-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/google_gemma-3-12b-it-GGUF/resolve/main/google_gemma-3-12b-it-Q4_K_M.gguf",
+        size_mb: 6962,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
+    ModelPreset {
+        alias: "mistral-nemo-12b",
+        short_aliases: &["mistral-nemo", "nemo-12b"],
+        category: "pro",
+        display_name: "Mistral x NVIDIA Mistral-Nemo-12B (12.2B, Q4_K_M)",
+        filename: "Mistral-Nemo-Instruct-2407-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/Mistral-Nemo-Instruct-2407-GGUF/resolve/main/Mistral-Nemo-Instruct-2407-Q4_K_M.gguf",
+        size_mb: 7131,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
+    ModelPreset {
+        alias: "qwen2.5-14b",
+        short_aliases: &["qwen-14b"],
+        category: "pro",
+        display_name: "Alibaba Qwen2.5-14B-Instruct (14.8B, Q4_K_M)",
+        filename: "Qwen2.5-14B-Instruct-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/Qwen2.5-14B-Instruct-GGUF/resolve/main/Qwen2.5-14B-Instruct-Q4_K_M.gguf",
+        size_mb: 8572,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
+    ModelPreset {
+        alias: "qwen3-14b",
+        short_aliases: &["qwen3-14"],
+        category: "pro",
+        display_name: "Alibaba Qwen3-14B (14.8B, Q4_K_M, Thinking + QK-Norm)",
+        filename: "Qwen_Qwen3-14B-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/Qwen_Qwen3-14B-GGUF/resolve/main/Qwen_Qwen3-14B-Q4_K_M.gguf",
+        size_mb: 8585,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+        browser_ready: false,
+    },
+    ModelPreset {
+        alias: "phi-4-14b",
+        short_aliases: &["phi4-14b", "phi-14b"],
+        category: "pro",
+        display_name: "Microsoft Phi-4 (14.7B, Q4_K_M, Flagship Reasoning)",
+        filename: "phi-4-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/phi-4-GGUF/resolve/main/phi-4-Q4_K_M.gguf",
+        size_mb: 8634,
         quant_summary: "Q4_K + Q6_K",
         recommend_q8_head: true,
         browser_ready: false,
@@ -719,10 +1357,10 @@ pub fn print_presets_table_filtered(filter: Option<&str>) {
                 term::dim("○ hf     ")
             };
             let bar = term::bar_meter((p.size_mb as f64) / max_mb, 6);
-            let name = term::truncate_plain(p.display_name, 24);
+            let name = term::truncate_plain(p.display_name, 22);
             lines.push(format!(
                 "  {} {} {:>4} MB {} {} {}",
-                term::bold_cyan(&format!("{:<22}", format!("{idx:>2}. {}", p.alias))),
+                term::bold_cyan(&format!("{:<24}", format!("{idx:>2}. {}", p.alias))),
                 term::dim(&format!("{:<14}", term::truncate_plain(p.quant_summary, 14))),
                 p.size_mb,
                 bar,
@@ -833,8 +1471,8 @@ pub fn is_supported_gguf_filename(name: &str) -> bool {
     if !u.ends_with(".GGUF") || u.contains("MMPROJ") || u.contains("IMATRIX") {
         return false;
     }
-    // Unsupported IQ1/IQ2/IQ3/IQ4 nonlinear lookup formats are flagged false (native K-quants & standard quants true)
-    !(u.contains("IQ1_") || u.contains("IQ2_") || u.contains("IQ3_") || u.contains("IQ4_"))
+    // Allow all supported standard, K-quant, ternary, and IQ4_NL formats; exclude unsupported IQ1/IQ2/IQ3/IQ4_XS
+    !(u.contains("IQ1_") || u.contains("IQ2_") || u.contains("IQ3_") || u.contains("IQ4_XS"))
 }
 
 pub fn parse_hf_tree_gguf_json(json_text: &str) -> io::Result<Vec<HfGgufFile>> {
@@ -985,9 +1623,29 @@ mod tests {
 
     #[test]
     fn preset_lookup_canonical_and_short_aliases() {
-        assert_eq!(PRESETS.len(), 34);
+        assert_eq!(PRESETS.len(), 87);
+        // Ensure zero duplicate canonical aliases, short aliases, or local cache filenames!
+        let mut seen_names = std::collections::HashSet::new();
+        let mut seen_files = std::collections::HashSet::new();
+        for p in PRESETS {
+            assert!(seen_names.insert(p.alias), "duplicate canonical alias: {}", p.alias);
+            assert!(seen_files.insert(p.filename), "duplicate cache filename: {}", p.filename);
+            assert!(CATEGORIES.iter().any(|(c, _)| *c == p.category), "unknown category: {}", p.category);
+            for &sa in p.short_aliases {
+                assert!(seen_names.insert(sa), "duplicate short alias: {sa}");
+            }
+        }
         assert_eq!(find_preset("bitnet-2b").unwrap().filename, "ggml-model-i2_s.gguf");
         assert_eq!(find_preset("BITNET").unwrap().alias, "bitnet-2b");
+        assert_eq!(find_preset("falcon-1.58").unwrap().alias, "falcon3-1b-1.58bit");
+        assert_eq!(find_preset("olmo2").unwrap().alias, "olmo-2-1b");
+        assert_eq!(find_preset("smollm3").unwrap().alias, "smollm3-3b");
+        assert_eq!(find_preset("exaone").unwrap().alias, "exaone-3.5-2.4b");
+        assert_eq!(find_preset("internlm2").unwrap().alias, "internlm2.5-1.8b");
+        assert_eq!(find_preset("medgemma").unwrap().alias, "medgemma-4b");
+        assert_eq!(find_preset("nemotron").unwrap().alias, "nemotron-nano-8b");
+        assert_eq!(find_preset("phi-4-14b").unwrap().alias, "phi-4-14b");
+        assert_eq!(find_preset("qwen3-browser").unwrap().alias, "qwen3-0.6b-q2k");
         assert_eq!(find_preset("gemma-3-270m").unwrap().browser_ready, true);
         assert_eq!(find_preset("danube3").unwrap().alias, "danube3-500m");
         assert_eq!(find_preset("deepseek").unwrap().alias, "deepseek-r1-1.5b");
@@ -1010,10 +1668,11 @@ mod tests {
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].repo_id, "unsloth/gemma-3-270m-it-GGUF");
         assert_eq!(parsed[0].downloads, 79470);
-        let tree = parse_hf_tree_gguf_json(r#"[{"path":"model-IQ3_M.gguf","size":100},{"path":"model-Q4_K_M.gguf","lfs":{"size":241000000}}]"#).unwrap();
-        assert_eq!(tree.len(), 2);
+        let tree = parse_hf_tree_gguf_json(r#"[{"path":"model-IQ3_M.gguf","size":100},{"path":"model-IQ4_NL.gguf","size":180},{"path":"model-Q4_K_M.gguf","lfs":{"size":241000000}}]"#).unwrap();
+        assert_eq!(tree.len(), 3);
         assert!(tree[0].supported_quant);
-        assert_eq!(tree[0].path, "model-Q4_K_M.gguf");
+        assert!(tree[1].supported_quant);
+        assert!(!tree[2].supported_quant);
         assert!(!cache_dir().as_os_str().is_empty());
     }
 }

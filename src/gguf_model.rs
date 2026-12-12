@@ -71,6 +71,17 @@ fn rms_norm_in_place_per_head(vec: &mut [f32], w: &[f32], n_heads: usize, head_d
     }
 }
 
+#[inline]
+fn rms_norm_in_place_qk(vec: &mut [f32], w: &[f32], n_heads: usize, head_dim: usize, eps: f32) {
+    if w.len() == n_heads * head_dim && n_heads > 1 {
+        // Full-vector QK-Norm (AllenAI OLMo 2: weight has shape [q_dim] / [kv_dim])
+        rms_norm_in_place_per_head(vec, w, 1, w.len(), eps);
+    } else {
+        // Per-head QK-Norm (Qwen3 / Gemma 3: weight has shape [head_dim])
+        rms_norm_in_place_per_head(vec, w, n_heads, head_dim, eps);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct GgufModelConfig {
     pub arch: String,
@@ -97,7 +108,7 @@ pub struct GgufModelConfig {
 }
 
 pub struct GgufLayer {
-    pub attn_norm: Vec<f32>,
+    pub attn_norm: Option<Vec<f32>>,
     pub attn_sub_norm: Option<Vec<f32>>,
     pub attn_q_norm: Option<Vec<f32>>,
     pub attn_k_norm: Option<Vec<f32>>,
@@ -109,13 +120,14 @@ pub struct GgufLayer {
     pub k_bias: Option<Vec<f32>>,
     pub v_bias: Option<Vec<f32>>,
     pub wo: LinearLayer,
-    pub ffn_norm: Vec<f32>,
+    pub ffn_norm: Option<Vec<f32>>,
     pub ffn_sub_norm: Option<Vec<f32>>,
     pub post_ffn_norm: Option<Vec<f32>>,
     pub w_gate: LinearLayer,
     pub w_up: LinearLayer,
     pub w_down: LinearLayer,
     pub is_local_swa: bool,
+    pub skip_rope: bool,
 }
 
 /// Precomputed RoPE `(cos, sin)` lookup table (eliminates ~48,000 `powf`/`sin_cos` calls per token
@@ -909,7 +921,14 @@ impl GgufBitnetModel {
             || arch == "qwen3"
             || arch == "phi3"
             || arch == "phi2"
+            || arch == "exaone"
+            || arch == "olmo2"
             || is_gemma;
+        let no_rope_layer_step = if arch == "smollm3" {
+            get_u32("rope.no_rope_layer_step").unwrap_or(4)
+        } else {
+            get_u32("rope.no_rope_layer_step").unwrap_or(0)
+        };
         let embed_scale = if is_gemma {
             (d_model as f32).sqrt()
         } else {
@@ -990,8 +1009,9 @@ impl GgufBitnetModel {
             } else {
                 false
             };
+            let skip_rope = no_rope_layer_step > 0 && ((l + 1) % no_rope_layer_step == 0);
             Ok(GgufLayer {
-                attn_norm: gguf.read_tensor_f32(&format!("{pfx}.attn_norm.weight"))?,
+                attn_norm: gguf.read_tensor_f32(&format!("{pfx}.attn_norm.weight")).ok(),
                 attn_sub_norm: gguf.read_tensor_f32(&format!("{pfx}.attn_sub_norm.weight")).ok(),
                 attn_q_norm: gguf.read_tensor_f32(&format!("{pfx}.attn_q_norm.weight")).ok(),
                 attn_k_norm: gguf.read_tensor_f32(&format!("{pfx}.attn_k_norm.weight")).ok(),
@@ -1003,13 +1023,14 @@ impl GgufBitnetModel {
                 k_bias: gguf.read_tensor_f32(&format!("{pfx}.attn_k.bias")).ok(),
                 v_bias: gguf.read_tensor_f32(&format!("{pfx}.attn_v.bias")).ok(),
                 wo: load_mat(&format!("{pfx}.attn_output.weight"))?,
-                ffn_norm: gguf.read_tensor_f32(&format!("{pfx}.ffn_norm.weight"))?,
+                ffn_norm: gguf.read_tensor_f32(&format!("{pfx}.ffn_norm.weight")).ok(),
                 ffn_sub_norm: gguf.read_tensor_f32(&format!("{pfx}.ffn_sub_norm.weight")).ok(),
                 post_ffn_norm: gguf.read_tensor_f32(&format!("{pfx}.post_ffw_norm.weight")).ok(),
                 w_gate,
                 w_up,
                 w_down: load_mat(&format!("{pfx}.ffn_down.weight"))?,
                 is_local_swa,
+                skip_rope,
             })
         };
 
@@ -1258,22 +1279,27 @@ impl GgufBitnetModel {
         }
 
         for (li, blk) in self.layers.iter().enumerate() {
-            for b in 0..batch {
-                rms_norm_weighted(
-                    &x[b * d..(b + 1) * d],
-                    &blk.attn_norm,
-                    self.cfg.rms_eps,
-                    &mut xn[b * d..(b + 1) * d],
-                );
-            }
-            pool.linear_gemm_batched_triple(&blk.wq, &blk.wk, &blk.wv, &xn, &mut q, &mut k, &mut v, batch);
+            let attn_in = if let Some(an) = &blk.attn_norm {
+                for b in 0..batch {
+                    rms_norm_weighted(
+                        &x[b * d..(b + 1) * d],
+                        an,
+                        self.cfg.rms_eps,
+                        &mut xn[b * d..(b + 1) * d],
+                    );
+                }
+                &xn
+            } else {
+                &x
+            };
+            pool.linear_gemm_batched_triple(&blk.wq, &blk.wk, &blk.wv, attn_in, &mut q, &mut k, &mut v, batch);
 
             let rope_ref = if blk.is_local_swa {
                 self.rope_local.as_ref().unwrap_or(&self.rope)
             } else {
                 &self.rope
             };
-            // Apply optional Q/K/V biases (Qwen2), QK-Norm (Gemma 3/Qwen3), RoPE & append all B tokens to KV cache
+            // Apply optional Q/K/V biases (Qwen2), QK-Norm (Gemma 3/Qwen3/OLMo2), RoPE (unless NoPE) & append to KV cache
             for b in 0..batch {
                 let q_b = &mut q[b * q_dim..(b + 1) * q_dim];
                 let k_b = &mut k[b * kv_dim..(b + 1) * kv_dim];
@@ -1288,14 +1314,16 @@ impl GgufBitnetModel {
                     for i in 0..kv_dim { v_b[i] += vb[i]; }
                 }
                 if let Some(qn) = &blk.attn_q_norm {
-                    rms_norm_in_place_per_head(q_b, qn, self.cfg.n_heads, head_dim, self.cfg.rms_eps);
+                    rms_norm_in_place_qk(q_b, qn, self.cfg.n_heads, head_dim, self.cfg.rms_eps);
                 }
                 if let Some(kn) = &blk.attn_k_norm {
-                    rms_norm_in_place_per_head(k_b, kn, self.cfg.n_kv_heads, head_dim, self.cfg.rms_eps);
+                    rms_norm_in_place_qk(k_b, kn, self.cfg.n_kv_heads, head_dim, self.cfg.rms_eps);
                 }
                 let pos = base_pos + b;
-                rope_ref.apply(q_b, self.cfg.n_heads, pos, self.cfg.neox_rope);
-                rope_ref.apply(k_b, self.cfg.n_kv_heads, pos, self.cfg.neox_rope);
+                if !blk.skip_rope {
+                    rope_ref.apply(q_b, self.cfg.n_heads, pos, self.cfg.neox_rope);
+                    rope_ref.apply(k_b, self.cfg.n_kv_heads, pos, self.cfg.neox_rope);
+                }
                 cache.push_kv(
                     li,
                     k_b,
@@ -1368,15 +1396,20 @@ impl GgufBitnetModel {
                 }
             }
 
-            for b in 0..batch {
-                rms_norm_weighted(
-                    &x[b * d..(b + 1) * d],
-                    &blk.ffn_norm,
-                    self.cfg.rms_eps,
-                    &mut xn[b * d..(b + 1) * d],
-                );
-            }
-            pool.linear_gemm_batched_pair(&blk.w_gate, &blk.w_up, &xn, &mut gate, &mut up, batch);
+            let ffn_in = if let Some(fnm) = &blk.ffn_norm {
+                for b in 0..batch {
+                    rms_norm_weighted(
+                        &x[b * d..(b + 1) * d],
+                        fnm,
+                        self.cfg.rms_eps,
+                        &mut xn[b * d..(b + 1) * d],
+                    );
+                }
+                &xn
+            } else {
+                &x
+            };
+            pool.linear_gemm_batched_pair(&blk.w_gate, &blk.w_up, ffn_in, &mut gate, &mut up, batch);
             for i in 0..batch * d_ff {
                 let act = match self.cfg.ffn_act {
                     FfnActivation::ReLU2 => {
@@ -1496,8 +1529,13 @@ impl GgufBitnetModel {
         cache.tokens.push(token_id);
 
         for (li, blk) in self.layers.iter().enumerate() {
-            rms_norm_weighted(&sc.x, &blk.attn_norm, self.cfg.rms_eps, &mut sc.xn);
-            pool.linear_gemv_triple(&blk.wq, &blk.wk, &blk.wv, &sc.xn, &mut sc.q, &mut sc.k, &mut sc.v);
+            let attn_in = if let Some(an) = &blk.attn_norm {
+                rms_norm_weighted(&sc.x, an, self.cfg.rms_eps, &mut sc.xn);
+                &sc.xn
+            } else {
+                &sc.x
+            };
+            pool.linear_gemv_triple(&blk.wq, &blk.wk, &blk.wv, attn_in, &mut sc.q, &mut sc.k, &mut sc.v);
             if let Some(qb) = &blk.q_bias {
                 for i in 0..q_dim { sc.q[i] += qb[i]; }
             }
@@ -1508,10 +1546,10 @@ impl GgufBitnetModel {
                 for i in 0..kv_dim { sc.v[i] += vb[i]; }
             }
             if let Some(qn) = &blk.attn_q_norm {
-                rms_norm_in_place_per_head(&mut sc.q, qn, self.cfg.n_heads, head_dim, self.cfg.rms_eps);
+                rms_norm_in_place_qk(&mut sc.q, qn, self.cfg.n_heads, head_dim, self.cfg.rms_eps);
             }
             if let Some(kn) = &blk.attn_k_norm {
-                rms_norm_in_place_per_head(&mut sc.k, kn, self.cfg.n_kv_heads, head_dim, self.cfg.rms_eps);
+                rms_norm_in_place_qk(&mut sc.k, kn, self.cfg.n_kv_heads, head_dim, self.cfg.rms_eps);
             }
 
             let rope_ref = if blk.is_local_swa {
@@ -1519,8 +1557,10 @@ impl GgufBitnetModel {
             } else {
                 &self.rope
             };
-            rope_ref.apply(&mut sc.q, self.cfg.n_heads, pos, self.cfg.neox_rope);
-            rope_ref.apply(&mut sc.k, self.cfg.n_kv_heads, pos, self.cfg.neox_rope);
+            if !blk.skip_rope {
+                rope_ref.apply(&mut sc.q, self.cfg.n_heads, pos, self.cfg.neox_rope);
+                rope_ref.apply(&mut sc.k, self.cfg.n_kv_heads, pos, self.cfg.neox_rope);
+            }
 
             cache.push_kv(li, &sc.k[..kv_dim], &sc.v[..kv_dim], self.cfg.n_kv_heads, head_dim);
 
@@ -1567,8 +1607,13 @@ impl GgufBitnetModel {
                 }
             }
 
-            rms_norm_weighted(&sc.x, &blk.ffn_norm, self.cfg.rms_eps, &mut sc.xn);
-            pool.linear_gemv_pair(&blk.w_gate, &blk.w_up, &sc.xn, &mut sc.gate, &mut sc.up);
+            let ffn_in = if let Some(fnm) = &blk.ffn_norm {
+                rms_norm_weighted(&sc.x, fnm, self.cfg.rms_eps, &mut sc.xn);
+                &sc.xn
+            } else {
+                &sc.x
+            };
+            pool.linear_gemv_pair(&blk.w_gate, &blk.w_up, ffn_in, &mut sc.gate, &mut sc.up);
             for i in 0..self.cfg.d_ff {
                 let act = match self.cfg.ffn_act {
                     FfnActivation::ReLU2 => {
@@ -2087,5 +2132,108 @@ mod tests {
         let mut cache = GgufKvCache::new(1);
         model.prefill_incremental(&ids, &mut cache, &mut sc, &pool);
         assert!(sc.logits.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn gguf_olmo2_postnorm_full_qknorm_and_smollm3_nope_end_to_end() {
+        let tok = BpeTokenizer::demo_bpe();
+        let d_model = 64usize;
+        let n_heads = 4usize;
+        let n_kv_heads = 2usize;
+        let kv_dim = 32usize;
+        let d_ff = 128usize;
+        let vocab_size = tok.vocab.len();
+        let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+
+        // 1. AllenAI OLMo-2: post-norm only (no attn_norm/ffn_norm!) + full-vector [q_dim]/[kv_dim] QK-Norm
+        let mut w = GgufWriter::new();
+        w.add_kv("general.architecture", GgufValue::Str("olmo2".into()));
+        w.add_kv("general.name", GgufValue::Str("olmo2-postnorm-test".into()));
+        w.add_kv("olmo2.block_count", GgufValue::U32(1));
+        w.add_kv("olmo2.embedding_length", GgufValue::U32(d_model as u32));
+        w.add_kv("olmo2.attention.head_count", GgufValue::U32(n_heads as u32));
+        w.add_kv("olmo2.attention.head_count_kv", GgufValue::U32(n_kv_heads as u32));
+        w.add_kv("olmo2.feed_forward_length", GgufValue::U32(d_ff as u32));
+        w.add_kv("tokenizer.ggml.model", GgufValue::Str("gpt2".into()));
+        w.add_kv("tokenizer.ggml.bos_token_id", GgufValue::U32(tok.bos_id));
+        w.add_kv("tokenizer.ggml.eos_token_id", GgufValue::U32(tok.eos_id));
+        w.add_kv("tokenizer.ggml.tokens", GgufValue::Array(8, tok.vocab.iter().cloned().map(GgufValue::Str).collect()));
+        w.add_kv("tokenizer.ggml.merges", GgufValue::Array(8, tok.merges_as_strings().into_iter().map(GgufValue::Str).collect()));
+
+        let emb = synthetic_fp32_weights(vocab_size, d_model, 0.15, 91);
+        w.add_tensor("token_embd.weight", vec![d_model as u64, vocab_size as u64], GgmlType::F32, f32_bytes(&emb));
+        let ones_d = vec![1.0f32; d_model];
+        let ones_kv = vec![1.0f32; kv_dim];
+        w.add_tensor("output_norm.weight", vec![d_model as u64], GgmlType::F32, f32_bytes(&ones_d));
+        w.add_tensor("blk.0.post_attention_norm.weight", vec![d_model as u64], GgmlType::F32, f32_bytes(&ones_d));
+        w.add_tensor("blk.0.post_ffw_norm.weight", vec![d_model as u64], GgmlType::F32, f32_bytes(&ones_d));
+        w.add_tensor("blk.0.attn_q_norm.weight", vec![d_model as u64], GgmlType::F32, f32_bytes(&ones_d));
+        w.add_tensor("blk.0.attn_k_norm.weight", vec![kv_dim as u64], GgmlType::F32, f32_bytes(&ones_kv));
+        let add_f32 = |w: &mut GgufWriter, name: &str, rows: usize, cols: usize, seed: u64| {
+            let wf = synthetic_fp32_weights(rows, cols, 0.1, seed);
+            w.add_tensor(name, vec![cols as u64, rows as u64], GgmlType::F32, f32_bytes(&wf));
+        };
+        add_f32(&mut w, "blk.0.attn_q.weight", d_model, d_model, 92);
+        add_f32(&mut w, "blk.0.attn_k.weight", kv_dim, d_model, 93);
+        add_f32(&mut w, "blk.0.attn_v.weight", kv_dim, d_model, 94);
+        add_f32(&mut w, "blk.0.attn_output.weight", d_model, d_model, 95);
+        add_f32(&mut w, "blk.0.ffn_gate.weight", d_ff, d_model, 96);
+        add_f32(&mut w, "blk.0.ffn_up.weight", d_ff, d_model, 97);
+        add_f32(&mut w, "blk.0.ffn_down.weight", d_model, d_ff, 98);
+
+        let gguf = GgufFile::parse(&w.to_bytes()).unwrap();
+        let model = GgufBitnetModel::from_gguf(&gguf).unwrap();
+        assert!(model.layers[0].attn_norm.is_none());
+        assert!(model.layers[0].ffn_norm.is_none());
+        assert_eq!(model.layers[0].attn_q_norm.as_ref().unwrap().len(), d_model);
+        assert_eq!(model.layers[0].attn_k_norm.as_ref().unwrap().len(), kv_dim);
+
+        let ids = model.tokenizer.encode("Tryte BitNet 1.58", true);
+        let pool = TmacPool::new(2);
+        let mut sc_b = ForwardScratch::new(&model.cfg);
+        let mut cache_b = GgufKvCache::new(1);
+        model.prefill_incremental(&ids, &mut cache_b, &mut sc_b, &pool);
+        assert!(sc_b.logits.iter().all(|v| v.is_finite()));
+
+        // Batched prefill matches single-token forward on OLMo-2 post-norm + full-dim QK-Norm!
+        let mut sc_t = ForwardScratch::new(&model.cfg);
+        let mut cache_t = GgufKvCache::new(1);
+        for (pos, &tid) in ids.iter().enumerate() {
+            model.forward_token_pooled(tid, pos, &mut cache_t, &mut sc_t, &pool, pos + 1 == ids.len());
+        }
+        for i in 0..sc_b.logits.len() {
+            assert!((sc_b.logits[i] - sc_t.logits[i]).abs() < 1e-2, "OLMo2 batch vs token mismatch at {i}");
+        }
+
+        // 2. SmolLM3 NoPE layer check: every 4th layer skips RoPE!
+        let mut ws = GgufWriter::new();
+        ws.add_kv("general.architecture", GgufValue::Str("smollm3".into()));
+        ws.add_kv("smollm3.block_count", GgufValue::U32(4));
+        ws.add_kv("smollm3.embedding_length", GgufValue::U32(d_model as u32));
+        ws.add_kv("smollm3.attention.head_count", GgufValue::U32(n_heads as u32));
+        ws.add_kv("smollm3.attention.head_count_kv", GgufValue::U32(n_kv_heads as u32));
+        ws.add_kv("smollm3.feed_forward_length", GgufValue::U32(d_ff as u32));
+        ws.add_kv("tokenizer.ggml.model", GgufValue::Str("gpt2".into()));
+        ws.add_kv("tokenizer.ggml.tokens", GgufValue::Array(8, tok.vocab.iter().cloned().map(GgufValue::Str).collect()));
+        ws.add_kv("tokenizer.ggml.merges", GgufValue::Array(8, tok.merges_as_strings().into_iter().map(GgufValue::Str).collect()));
+        ws.add_tensor("token_embd.weight", vec![d_model as u64, vocab_size as u64], GgmlType::F32, f32_bytes(&emb));
+        ws.add_tensor("output_norm.weight", vec![d_model as u64], GgmlType::F32, f32_bytes(&ones_d));
+        for l in 0..4 {
+            let pfx = format!("blk.{l}");
+            ws.add_tensor(format!("{pfx}.attn_norm.weight"), vec![d_model as u64], GgmlType::F32, f32_bytes(&ones_d));
+            ws.add_tensor(format!("{pfx}.ffn_norm.weight"), vec![d_model as u64], GgmlType::F32, f32_bytes(&ones_d));
+            add_f32(&mut ws, &format!("{pfx}.attn_q.weight"), d_model, d_model, 200 + l * 10);
+            add_f32(&mut ws, &format!("{pfx}.attn_k.weight"), kv_dim, d_model, 201 + l * 10);
+            add_f32(&mut ws, &format!("{pfx}.attn_v.weight"), kv_dim, d_model, 202 + l * 10);
+            add_f32(&mut ws, &format!("{pfx}.attn_output.weight"), d_model, d_model, 203 + l * 10);
+            add_f32(&mut ws, &format!("{pfx}.ffn_gate.weight"), d_ff, d_model, 204 + l * 10);
+            add_f32(&mut ws, &format!("{pfx}.ffn_up.weight"), d_ff, d_model, 205 + l * 10);
+            add_f32(&mut ws, &format!("{pfx}.ffn_down.weight"), d_model, d_ff, 206 + l * 10);
+        }
+        let s_model = GgufBitnetModel::from_gguf(&GgufFile::parse(&ws.to_bytes()).unwrap()).unwrap();
+        assert!(!s_model.layers[0].skip_rope);
+        assert!(!s_model.layers[1].skip_rope);
+        assert!(!s_model.layers[2].skip_rope);
+        assert!(s_model.layers[3].skip_rope);
     }
 }

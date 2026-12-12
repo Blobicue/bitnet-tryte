@@ -99,6 +99,7 @@ impl BpeTokenizer {
             .get("<|eot_id|>")
             .copied()
             .or_else(|| token_to_id.get("<end_of_turn>").copied())
+            .or_else(|| token_to_id.get("[|endofturn|]").copied())
             .or_else(|| token_to_id.get("<|end|>").copied())
             .or_else(|| token_to_id.get("<｜end▁of▁sentence｜>").copied())
             .or_else(|| {
@@ -134,16 +135,17 @@ impl BpeTokenizer {
             .unwrap_or("gpt2");
         let is_gpt2_style = model_kind == "gpt2" || (!merge_ranks.is_empty() && model_kind != "llama");
 
-        // Collect special control tokens (`<|...|>`, `<｜...｜>`, Gemma, Mistral `[INST]`, `<s>`/`</s>`)
+        // Collect special control tokens (`<|...|>`, `[|...|]`, `<｜...｜>`, Gemma, Mistral `[INST]`, `<s>`/`</s>`)
         let mut special_tokens: Vec<(String, u32)> = Vec::new();
         for (i, tok) in vocab.iter().enumerate() {
             let is_pipe_special = tok.len() >= 5 && tok.starts_with("<|") && tok.ends_with("|>");
+            let is_exaone_special = tok.len() >= 5 && tok.starts_with("[|") && tok.ends_with("|]");
             let is_deepseek_special = tok.starts_with("<｜") && tok.ends_with("｜>");
             let is_known_special = matches!(
                 tok.as_str(),
                 "<start_of_turn>" | "<end_of_turn>" | "<bos>" | "<eos>" | "<s>" | "</s>" | "[INST]" | "[/INST]"
             );
-            if is_pipe_special || is_deepseek_special || is_known_special {
+            if is_pipe_special || is_exaone_special || is_deepseek_special || is_known_special {
                 special_tokens.push((tok.clone(), i as u32));
             }
         }
@@ -255,6 +257,9 @@ impl BpeTokenizer {
         let has_phi3_turns = self.token_to_id.contains_key("<|user|>")
             && self.token_to_id.contains_key("<|assistant|>")
             && self.token_to_id.contains_key("<|end|>");
+        let has_exaone_turns = self.token_to_id.contains_key("[|user|]")
+            && self.token_to_id.contains_key("[|assistant|]")
+            && self.token_to_id.contains_key("[|endofturn|]");
         let has_zephyr_turns = self.token_to_id.contains_key("<|user|>")
             && self.token_to_id.contains_key("<|assistant|>");
         let has_mistral_inst = self.token_to_id.contains_key("[INST]")
@@ -360,22 +365,50 @@ impl BpeTokenizer {
             s.push_str("<|im_start|>user\n");
             s.push_str(user_msg);
             s.push_str("<|im_end|>\n<|im_start|>assistant\n");
+        } else if has_exaone_turns {
+            if !system.is_empty() && self.token_to_id.contains_key("[|system|]") {
+                s.push_str("[|system|]");
+                s.push_str(system);
+                s.push_str("[|endofturn|]\n");
+            }
+            for (u, a) in history {
+                s.push_str("[|user|]");
+                s.push_str(u);
+                s.push_str("\n[|assistant|]");
+                s.push_str(a);
+                s.push_str("[|endofturn|]\n");
+            }
+            s.push_str("[|user|]");
+            s.push_str(user_msg);
+            s.push_str("\n[|assistant|]");
         } else if has_zephyr_turns {
+            let has_s_end = self.token_to_id.contains_key("</s>");
+            let eot = if has_s_end {
+                "</s>"
+            } else if self.token_to_id.contains_key("<|endoftext|>") {
+                "<|endoftext|>"
+            } else {
+                ""
+            };
             if !system.is_empty() && self.token_to_id.contains_key("<|system|>") {
                 s.push_str("<|system|>\n");
                 s.push_str(system);
-                s.push_str("</s>\n");
+                if has_s_end { s.push_str(eot); }
+                s.push('\n');
             }
             for (u, a) in history {
                 s.push_str("<|user|>\n");
                 s.push_str(u);
-                s.push_str("</s>\n<|assistant|>\n");
+                if has_s_end { s.push_str(eot); }
+                s.push_str("\n<|assistant|>\n");
                 s.push_str(a);
-                s.push_str("</s>\n");
+                s.push_str(eot);
+                s.push('\n');
             }
             s.push_str("<|user|>\n");
             s.push_str(user_msg);
-            s.push_str("</s>\n<|assistant|>\n");
+            if has_s_end { s.push_str(eot); }
+            s.push_str("\n<|assistant|>\n");
         } else if has_mistral_inst {
             let mut sys_pending = !system.is_empty();
             for (u, a) in history {

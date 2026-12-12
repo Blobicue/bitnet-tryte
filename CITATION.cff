@@ -2,21 +2,22 @@ cff-version: 1.2.0
 message: "If you use bitnet-tryte in research or software, please cite it as below."
 type: software
 title: "bitnet-tryte: Zero-Dependency Pure-Rust 1.58-Bit BitNet & Universal GGUF Inference Engine"
-version: 0.13.0
+version: 0.14.0
 doi: "10.5281/zenodo.25087354"
 date-released: 2026-12-12
 license: MIT
 repository-code: "https://github.com/Blobicue/bitnet-tryte"
 url: "https://blobicue.github.io/bitnet-tryte/"
 abstract: >-
-  Zero-dependency pure-Rust 1.58-bit balanced-ternary BitNet and Live
-  HuggingFace GGUF Hub (34 presets + `bitnet-tryte search` + Browser HF search,
-  Gemma 2/3, Qwen2.5/Qwen3, DeepSeek-R1, Phi-3.5/4, IBM Granite-3.3, Falcon3,
-  H2O-Danube3, Llama-3.1/3.2, Mistral-7B, TinyLlama, SmolLM2) featuring an
-  Ollama-style Multi-Model OpenAI HTTP/SSE hot-swap router, split-view
-  PowerShell Control Center, Ed25519-signed P2P .tchain model blockchain
-  (with browser Tab 4 live model embedding), packed WebGPU Q4_32/Q8_32 WGSL
-  compute shaders, WASM simd128 fallback, and ARM64 NEON/x86_64 AVX2 SIMD.
+  Zero-dependency pure-Rust 1.58-bit balanced-ternary BitNet and 87-Model
+  HuggingFace GGUF Hub across 20+ AI labs (BitNet-2B, Falcon3 1.58-bit,
+  AllenAI OLMo 2, HuggingFace SmolLM3, LG EXAONE, InternLM2.5, Google Gemma
+  2/3 & MedGemma, Alibaba Qwen2.5/Qwen3, DeepSeek-R1/Coder, Microsoft Phi-3.5/4,
+  IBM Granite-3.3, NVIDIA Nemotron, Mistral/Ministral/Nemo, Meta Llama-3.1/3.2,
+  Dolphin 3.0, Hermes-3, EuroLLM, Salamandra, Yi-1.5, H2O-Danube3) featuring
+  an Ollama-style Multi-Model OpenAI HTTP/SSE hot-swap router, split-view
+  PowerShell Control Center, Ed25519-signed P2P .tchain model blockchain,
+  packed WebGPU Q4_32/Q8_32 WGSL compute shaders, WASM simd128, and NEON/AVX2 SIMD.
 authors:
   - family-names: "Cruise"
     given-names: "Owen"

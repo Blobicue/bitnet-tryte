@@ -19,10 +19,25 @@ const PRESETS = {
     sizeMB: 258.1,
     url: 'https://huggingface.co/bartowski/SmolLM2-360M-Instruct-GGUF/resolve/main/SmolLM2-360M-Instruct-Q4_K_M.gguf',
   },
+  'qwen3-06b-q2k': {
+    name: 'Alibaba Qwen3-0.6B (Q2_K, Ultra-Fast Thinking)',
+    sizeMB: 283.0,
+    url: 'https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q2_K.gguf',
+  },
   'danube3-500m': {
     name: 'H2O-Danube3-500M-Chat (Q4_K_M, Llama)',
     sizeMB: 303.2,
     url: 'https://huggingface.co/bartowski/h2o-danube3-500m-chat-GGUF/resolve/main/h2o-danube3-500m-chat-Q4_K_M.gguf',
+  },
+  'qwen25-05b-q2k': {
+    name: 'Qwen2.5-0.5B-Instruct (Q2_K, Edge)',
+    sizeMB: 323.0,
+    url: 'https://huggingface.co/bartowski/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/Qwen2.5-0.5B-Instruct-Q2_K.gguf',
+  },
+  'bitnet-large-07b': {
+    name: '1bitLLM BitNet-b1.58-Large (0.7B, Q4_K_M)',
+    sizeMB: 430.0,
+    url: 'https://huggingface.co/RichardErkhov/1bitLLM_-_bitnet_b1_58-large-gguf/resolve/main/bitnet_b1_58-large.Q4_K_M.gguf',
   },
   'tinyllama-q2k': {
     name: 'TinyLlama-1.1B-Chat (Q2_K, 1.1B)',
@@ -49,6 +64,21 @@ const PRESETS = {
     sizeMB: 554.0,
     url: 'https://huggingface.co/unsloth/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q2_K.gguf',
   },
+  'dolphin-30-1b-q2k': {
+    name: 'Dolphin 3.0 Llama-3.2-1B (Q2_K, Uncensored)',
+    sizeMB: 554.0,
+    url: 'https://huggingface.co/bartowski/Dolphin3.0-Llama3.2-1B-GGUF/resolve/main/Dolphin3.0-Llama3.2-1B-Q2_K.gguf',
+  },
+  'olmo-2-1b-q2k': {
+    name: 'AllenAI OLMo-2-0425-1B-Instruct (Q2_K, Post-Norm)',
+    sizeMB: 604.0,
+    url: 'https://huggingface.co/unsloth/OLMo-2-0425-1B-Instruct-GGUF/resolve/main/OLMo-2-0425-1B-Instruct-Q2_K.gguf',
+  },
+  'gemma-3-1b-q2k': {
+    name: 'Google Gemma-3-1B-IT (Q2_K, Browser 1B)',
+    sizeMB: 658.0,
+    url: 'https://huggingface.co/unsloth/gemma-3-1b-it-GGUF/resolve/main/gemma-3-1b-it-Q2_K.gguf',
+  },
   'gemma-3-1b': {
     name: 'Google Gemma-3-1B-IT (Q4_K_M — WebGPU Q4_32)',
     sizeMB: 806.0,
@@ -58,6 +88,21 @@ const PRESETS = {
     name: 'Meta Llama-3.2-1B-Instruct (Q4_K_M — WebGPU Q4_32)',
     sizeMB: 808.0,
     url: 'https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q4_K_M.gguf',
+  },
+  'deepseek-coder-13b': {
+    name: 'DeepSeek-Coder-1.3B-Instruct (Q4_K_M — WebGPU Q4_32)',
+    sizeMB: 833.0,
+    url: 'https://huggingface.co/TheBloke/deepseek-coder-1.3b-instruct-GGUF/resolve/main/deepseek-coder-1.3b-instruct.Q4_K_M.gguf',
+  },
+  'olmo-2-1b': {
+    name: 'AllenAI OLMo-2-0425-1B-Instruct (Q4_K_M — WebGPU Q4_32)',
+    sizeMB: 892.0,
+    url: 'https://huggingface.co/unsloth/OLMo-2-0425-1B-Instruct-GGUF/resolve/main/OLMo-2-0425-1B-Instruct-Q4_K_M.gguf',
+  },
+  'eurollm-17b': {
+    name: 'EuroLLM-1.7B-Instruct (Q4_K_M, 35 EU Langs — WebGPU Q4_32)',
+    sizeMB: 997.0,
+    url: 'https://huggingface.co/mradermacher/EuroLLM-1.7B-Instruct-GGUF/resolve/main/EuroLLM-1.7B-Instruct.Q4_K_M.gguf',
   },
   'deepseek-r1-15b': {
     name: 'DeepSeek-R1-Distill-Qwen-1.5B (Q4_K_M — WebGPU Q4_32)',
