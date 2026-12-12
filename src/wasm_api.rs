@@ -1250,6 +1250,7 @@ fn chain_summary_json(chain: &ModelChain, total_bytes: usize) -> String {
     let rep = chain.verify();
     let models = chain.list_models();
     let receipts = chain.list_receipts();
+    let exec_receipts = chain.list_exec_receipts();
 
     let blocks_json: Vec<String> = chain
         .blocks
@@ -1302,22 +1303,43 @@ fn chain_summary_json(chain: &ModelChain, total_bytes: usize) -> String {
             )
         })
         .collect();
+    let exec_receipts_json: Vec<String> = exec_receipts
+        .iter()
+        .map(|er| {
+            format!(
+                "{{\"height\":{},\"tool\":{},\"command_preview\":{},\"receipt_sha256\":{},\"pre_fs_root\":{},\"post_fs_root\":{},\"exit_code\":{},\"instructions_used\":{},\"signed\":{},\"signer_pubkey\":{}}}",
+                er.block_height,
+                json_escape(&er.tool),
+                json_escape(&er.command_preview),
+                json_escape(&er.receipt_sha256),
+                json_escape(&er.pre_fs_root),
+                json_escape(&er.post_fs_root),
+                er.exit_code,
+                er.instructions_used,
+                er.signer_pubkey.is_some() && er.signature.is_some(),
+                json_escape(er.signer_pubkey.as_deref().unwrap_or("")),
+            )
+        })
+        .collect();
     let errs_json: Vec<String> = rep.errors.iter().map(|e| json_escape(e)).collect();
 
     format!(
-        "{{\"valid\":{},\"block_count\":{},\"model_count\":{},\"receipt_count\":{},\"signed_models\":{},\"signed_receipts\":{},\"chain_bytes\":{total_bytes},\"total_model_bytes\":{},\"tip_hash\":{},\"errors\":[{}],\"blocks\":[{}],\"models\":[{}],\"receipts\":[{}]}}",
+        "{{\"valid\":{},\"block_count\":{},\"model_count\":{},\"receipt_count\":{},\"exec_receipt_count\":{},\"signed_models\":{},\"signed_receipts\":{},\"signed_exec_receipts\":{},\"chain_bytes\":{total_bytes},\"total_model_bytes\":{},\"tip_hash\":{},\"errors\":[{}],\"blocks\":[{}],\"models\":[{}],\"receipts\":[{}],\"exec_receipts\":[{}]}}",
         rep.valid,
         rep.block_count,
         rep.model_count,
         rep.receipt_count,
+        rep.exec_receipt_count,
         rep.signed_models,
         rep.signed_receipts,
+        rep.signed_exec_receipts,
         rep.total_model_bytes,
         json_escape(&rep.tip_hash),
         errs_json.join(","),
         blocks_json.join(","),
         models_json.join(","),
         receipts_json.join(","),
+        exec_receipts_json.join(","),
     )
 }
 
@@ -1375,18 +1397,24 @@ pub unsafe extern "C" fn wasm_chain_inspect_verify(ptr: *const u8, len: usize) -
     }
 }
 
-/// Flip 1 single bit inside a weight shard of the active `CHAIN_BUF` and verify tamper detection!
+/// Flip 1 single bit inside a weight shard (or the latest non-genesis receipt/vault block)
+/// of the active `CHAIN_BUF` and verify tamper detection!
 #[no_mangle]
 pub extern "C" fn wasm_chain_tamper_test() -> usize {
     let bytes = CHAIN_BUF.with(|b| b.borrow().clone());
     match ModelChain::from_bytes(&bytes) {
         Ok(mut chain) => {
-            if let Some(blk) = chain
+            let target_idx = chain
                 .blocks
-                .iter_mut()
-                .find(|b| b.kind == crate::chain::BlockKind::ModelShard || b.kind == crate::chain::BlockKind::ModelInline)
-            {
-                if let Some(last) = blk.payload.last_mut() {
+                .iter()
+                .position(|b| {
+                    b.kind == crate::chain::BlockKind::ModelShard
+                        || b.kind == crate::chain::BlockKind::ModelInline
+                })
+                .or_else(|| chain.blocks.iter().rposition(|b| b.height > 0 && !b.payload.is_empty()))
+                .or_else(|| chain.blocks.iter().rposition(|b| !b.payload.is_empty()));
+            if let Some(idx) = target_idx {
+                if let Some(last) = chain.blocks[idx].payload.last_mut() {
                     *last ^= 0x01;
                 }
             }
@@ -1484,6 +1512,77 @@ pub unsafe extern "C" fn wasm_chain_append_receipt(
                 0.0,
                 prompt_tokens,
                 generated_tokens,
+                Some(&kp),
+            );
+            let raw = chain.to_bytes();
+            let len = raw.len();
+            CHAIN_BUF.with(|b| *b.borrow_mut() = raw);
+            set_result(chain_summary_json(&chain, len))
+        }
+        Err(e) => set_result(format!("{{\"valid\":false,\"error\":{}}}", json_escape(&e.to_string()))),
+    }
+}
+
+/// Append a real Ed25519-signed trytebox Linux sandbox execution receipt (`BlockKind::ExecReceipt = 6`)
+/// onto the active in-browser `.tchain` (or auto-initialize a new genesis `.tchain` if none exists yet).
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn wasm_chain_append_exec_receipt(
+    tool_ptr: *const u8,
+    tool_len: usize,
+    cmd_ptr: *const u8,
+    cmd_len: usize,
+    receipt_sha_ptr: *const u8,
+    receipt_sha_len: usize,
+    pre_root_ptr: *const u8,
+    pre_root_len: usize,
+    post_root_ptr: *const u8,
+    post_root_len: usize,
+    exit_code: i32,
+    insns_lo: u32,
+    insns_hi: u32,
+) -> usize {
+    let safe_str = |p: *const u8, l: usize| -> String {
+        if l == 0 || p.is_null() {
+            String::new()
+        } else {
+            String::from_utf8_lossy(std::slice::from_raw_parts(p, l)).into_owned()
+        }
+    };
+    let tool = safe_str(tool_ptr, tool_len);
+    let cmd = safe_str(cmd_ptr, cmd_len);
+    let receipt_sha = safe_str(receipt_sha_ptr, receipt_sha_len);
+    let pre_root = safe_str(pre_root_ptr, pre_root_len);
+    let post_root = safe_str(post_root_ptr, post_root_len);
+    let instructions_used = (insns_lo as u64) | ((insns_hi as u64) << 32);
+
+    let is_hex64 = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if !crate::chain::is_valid_exec_tool_name(&tool)
+        || !is_hex64(&receipt_sha)
+        || !is_hex64(&pre_root)
+        || !is_hex64(&post_root)
+        || instructions_used > 9_007_199_254_740_991
+    {
+        return set_result(r#"{"valid":false,"error":"invalid exec receipt parameters"}"#.into());
+    }
+
+    let bytes = CHAIN_BUF.with(|b| b.borrow().clone());
+    let chain_res = if bytes.is_empty() {
+        Ok(ModelChain::new(4, "bitnet-tryte browser receipt ledger"))
+    } else {
+        ModelChain::from_bytes(&bytes)
+    };
+    match chain_res {
+        Ok(mut chain) => {
+            let kp = Ed25519Keypair::from_seed([0x5Au8; 32]);
+            chain.record_exec_receipt_signed(
+                &tool,
+                &cmd,
+                &receipt_sha,
+                &pre_root,
+                &post_root,
+                exit_code,
+                instructions_used,
                 Some(&kp),
             );
             let raw = chain.to_bytes();
@@ -2351,6 +2450,73 @@ pub unsafe extern "C" fn wasm_shard_matvec(
     })
 }
 
+/// Fused Multi-Matrix WASM `simd128` Q8_32 matvec (`v0.23.0`): quantizes `x` ONCE and executes
+/// up to 3 sharded projections (`Q+K+V` or `Gate+Up`) back-to-back in a single worker dispatch,
+/// cutting SharedArrayBuffer `Atomics` barriers from 7 -> 4 per layer!
+#[no_mangle]
+pub unsafe extern "C" fn wasm_shard_matvec_multi(
+    count: usize,
+    s0: usize,
+    s1: usize,
+    s2: usize,
+    x_ptr: *const f32,
+    x_len: usize,
+    y0_ptr: *mut f32,
+    y1_ptr: *mut f32,
+    y2_ptr: *mut f32,
+) -> usize {
+    let x = std::slice::from_raw_parts(x_ptr, x_len);
+    let slots = [s0, s1, s2];
+    let yptrs = [y0_ptr, y1_ptr, y2_ptr];
+    let n = count.min(3);
+    if n == 0 {
+        return 0;
+    }
+    SHARD_MATS.with(|c| {
+        let mats = c.borrow();
+        let first = match mats.get(slots[0]).and_then(|o| o.as_ref()) {
+            Some(m) => m,
+            None => return 0,
+        };
+        let cols_pad = first.cols_pad;
+        let n_groups = cols_pad / 32;
+        SHARD_XQ.with(|xq_cell| {
+            SHARD_XS.with(|xs_cell| {
+                let mut xq = xq_cell.borrow_mut();
+                let mut xs = xs_cell.borrow_mut();
+                quantize_x_q8_32(x, cols_pad, &mut xq, &mut xs);
+                let xq_ptr = xq.as_ptr();
+                let mut total_rows = 0usize;
+                for idx in 0..n {
+                    let Some(mat) = mats.get(slots[idx]).and_then(|o| o.as_ref()) else {
+                        continue;
+                    };
+                    if mat.rows == 0 || yptrs[idx].is_null() {
+                        continue;
+                    }
+                    let y = std::slice::from_raw_parts_mut(yptrs[idx], mat.rows);
+                    let qs_ptr = mat.qs.as_ptr();
+                    for r in 0..mat.rows {
+                        let row_q_off = r * mat.cols_pad;
+                        let row_s_off = r * n_groups;
+                        let mut acc = 0.0f32;
+                        for g in 0..n_groups {
+                            let dot = dot_i8x32_simd(
+                                qs_ptr.add(row_q_off + g * 32),
+                                xq_ptr.add(g * 32),
+                            );
+                            acc += (dot as f32) * mat.scales[row_s_off + g] * xs[g];
+                        }
+                        y[r] = acc;
+                    }
+                    total_rows += mat.rows;
+                }
+                total_rows
+            })
+        })
+    })
+}
+
 /// Dequantize a single local row from a sharded Q8_32 embedding slot into `out_ptr[0..out_len]`.
 #[no_mangle]
 pub unsafe extern "C" fn wasm_shard_dequant_row(
@@ -2377,6 +2543,50 @@ pub unsafe extern "C" fn wasm_shard_dequant_row(
         }
         out.len()
     })
+}
+
+thread_local! {
+    static TTS_WAV_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Zero-crate pure-Rust Formant TTS inside Browser WASM (`v0.23.0`).
+/// Synthesizes `text_ptr[0..text_len]` with voice `voice_ptr[0..voice_len]` at `speed`
+/// into an internal 22,050 Hz PCM16 WAV buffer (read via `wasm_tts_wav_ptr`/`wasm_tts_wav_len`).
+#[no_mangle]
+pub unsafe extern "C" fn wasm_tts_synthesize(
+    text_ptr: *const u8,
+    text_len: usize,
+    voice_ptr: *const u8,
+    voice_len: usize,
+    speed: f32,
+) -> usize {
+    let text = std::str::from_utf8(std::slice::from_raw_parts(text_ptr, text_len)).unwrap_or("");
+    let voice = if !voice_ptr.is_null() && voice_len > 0 {
+        std::str::from_utf8(std::slice::from_raw_parts(voice_ptr, voice_len)).unwrap_or("alloy")
+    } else {
+        "alloy"
+    };
+    let (wav, st) = crate::tts::synthesize_wav(text, voice, speed);
+    let n_bytes = wav.len();
+    TTS_WAV_BUF.with(|b| *b.borrow_mut() = wav);
+    set_result(format!(
+        "{{\"bytes\":{n_bytes},\"sample_rate\":{},\"samples\":{},\"duration_s\":{:.3},\"phonemes\":{},\"voice\":{}}}",
+        st.sample_rate,
+        st.samples,
+        st.duration_s,
+        st.phonemes,
+        json_escape(&st.voice),
+    ))
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_tts_wav_ptr() -> *const u8 {
+    TTS_WAV_BUF.with(|b| b.borrow().as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_tts_wav_len() -> usize {
+    TTS_WAV_BUF.with(|b| b.borrow().len())
 }
 
 #[cfg(test)]

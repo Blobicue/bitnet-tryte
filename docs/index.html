@@ -137,6 +137,13 @@
   .rag-pills { display: flex; gap: 5px; flex-wrap: wrap; }
   .rag-doc-pill { font-family: var(--mono); font-size: 10.5px; padding: 2px 7px; border-radius: 6px; background: rgba(52, 211, 153, 0.1); border: 1px solid rgba(52, 211, 153, 0.32); color: var(--emerald); }
   .agent-step { font-family: var(--mono); font-size: 11px; padding: 5px 8px; margin: 4px 0; border-radius: 7px; background: rgba(14, 165, 233, 0.08); border-left: 3px solid var(--cyan); color: #cbd5e1; white-space: pre-wrap; }
+  .agent-step-foot { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 5px; padding-top: 4px; border-top: 1px dashed rgba(56, 189, 248, 0.25); }
+  .sandbox-drawer { background: #070b13; border: 1px solid rgba(56, 189, 248, 0.32); border-radius: 10px; padding: 8px 10px; margin-bottom: 10px; display: none; flex-direction: column; gap: 7px; }
+  .sandbox-drawer.open { display: flex; }
+  .sandbox-hdr { display: flex; justify-content: space-between; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; }
+  .sandbox-term { background: #04060b; border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-family: var(--mono); font-size: 11.5px; line-height: 1.45; color: #cbd5e1; max-height: 185px; overflow-y: auto; white-space: pre-wrap; margin: 0; }
+  .sandbox-row { display: flex; gap: 6px; align-items: center; }
+  .sandbox-row input { flex: 1; font-family: var(--mono); font-size: 12px; padding: 5px 8px; }
   .vis-preview { display: none; align-items: center; gap: 8px; padding: 6px 8px; margin-bottom: 8px; border-radius: 9px; background: rgba(167, 139, 250, 0.09); border: 1px solid rgba(167, 139, 250, 0.38); font-family: var(--mono); font-size: 11px; color: #ddd6fe; }
   .vis-preview img { width: 42px; height: 42px; object-fit: cover; border-radius: 6px; border: 1px solid var(--border); }
   .msg.sys { align-self: center; font-family: var(--mono); font-size: 12px; color: var(--muted); background: transparent; padding: 4px; }
@@ -168,8 +175,8 @@
       <div class="brand">
         <div class="logo">{-1}</div>
         <div>
-          <h1>bitnet-tryte <span id="ver" style="color:var(--cyan);font-family:var(--mono);font-size:15px;">v0.22.0</span></h1>
-          <div class="subtitle">Zero-Dependency Pure-Rust 1.58-Bit BitNet, Streaming WebGPU 3B LLMs (Q4_32 + Q8 KV 4K), Multi-Core WASM (SAB), Live Webcam SigLIP Vision, Whisper Voice, Model Arena &amp; Trust-Anchored <code>.tchain</code> Mesh</div>
+          <h1>bitnet-tryte <span id="ver" style="color:var(--cyan);font-family:var(--mono);font-size:15px;">v0.23.0</span></h1>
+          <div class="subtitle">Zero-Dependency Pure-Rust 1.58-Bit BitNet, Native Vulkan SPIR-V GPU, Streaming WebGPU 3B (Q4_32 + Q8 KV 4K), Fused Multi-Core WASM (SAB), Vision, Whisper STT + Formant TTS &amp; Trust-Anchored <code>.tchain</code></div>
         </div>
       </div>
       <div class="links">
@@ -255,7 +262,7 @@
             <option value="webgpu-q4">Engine: Streaming WebGPU Q4_32 + Q8 KV (4K ctx, Lowest VRAM)</option>
             <option value="webgpu-f32kv">Engine: Streaming WebGPU Q4_32 + F32 KV (Lossless KV)</option>
             <option value="webgpu-q8">Engine: Streaming WebGPU Q8_32 + Q8 KV (Max Weight Precision)</option>
-            <option value="wasm-mt">Engine: Multi-Core WASM simd128 (SharedArrayBuffer + Atomics)</option>
+            <option value="wasm-mt">Engine: Fused Multi-Core WASM simd128 (SharedArrayBuffer + Atomics)</option>
             <option value="wasm">Engine: Single-Thread WASM simd128 (CPU Fallback)</option>
           </select>
         </div>
@@ -322,8 +329,9 @@
             </select>
             <label style="font-size:11.5px;color:var(--muted);">Temp <input id="chat-temp" type="number" step="0.1" min="0" max="1.5" value="0.2" style="width:52px;padding:4px 5px;font-size:12px;" /></label>
             <label style="font-size:11.5px;color:var(--muted);">Max <input id="chat-max" type="number" min="16" max="512" value="128" style="width:56px;padding:4px 5px;font-size:12px;" /></label>
-            <label style="font-size:11px;color:var(--cyan);display:inline-flex;align-items:center;gap:4px;cursor:pointer;" title="Run multi-step local tool calling (calc, list_files, read_file, search_text, verify_tchain) in Browser Tab 1"><input id="agent-mode-toggle" type="checkbox" /> &#x1F916; Agent</label>
-            <label style="font-size:11px;color:var(--emerald);display:inline-flex;align-items:center;gap:4px;cursor:pointer;" title="Automatically append a verified Ed25519 .tchain inference receipt to each reply"><input id="auto-sign-chain" type="checkbox" checked /> Sign .tchain</label>
+            <label style="font-size:11px;color:var(--cyan);display:inline-flex;align-items:center;gap:4px;cursor:pointer;" title="Run multi-step local tool calling (shell_exec, python_exec, fs_read, fs_write, vm_rollback, calc, list_files, read_file, search_text, verify_tchain) in Browser Tab 1"><input id="agent-mode-toggle" type="checkbox" /> &#x1F916; Agent</label>
+            <button class="btn" id="btn-sandbox-toggle" style="padding:4px 7px;font-size:11px;border-color:rgba(56,189,248,0.45);color:var(--cyan);" title="Toggle the 0-crate WASM Alpine Linux + Python 3.14 trytebox sandbox drawer">&#x1F427; Sandbox</button>
+            <label style="font-size:11px;color:var(--emerald);display:inline-flex;align-items:center;gap:4px;cursor:pointer;" title="Automatically append a verified Ed25519 .tchain inference &amp; execution receipt to each reply"><input id="auto-sign-chain" type="checkbox" checked /> Sign .tchain</label>
             <button class="btn" id="btn-export-md" style="padding:4px 7px;font-size:11px;" title="Export chat transcript as Markdown">Export MD</button>
             <button class="btn" id="btn-export-json" style="padding:4px 7px;font-size:11px;" title="Export chat transcript + metadata as JSON">JSON</button>
             <button class="btn" id="btn-chat-reset" style="padding:4px 8px;font-size:11.5px;">Reset KV</button>
@@ -345,6 +353,26 @@
             </div>
           </div>
           <div class="rag-pills" id="rag-pills" style="display:none;"></div>
+        </div>
+        <div class="sandbox-drawer" id="sandbox-drawer">
+          <div class="sandbox-hdr">
+            <span style="font-weight:600;color:var(--cyan);">&#x1F427; trytebox Linux Sandbox <span id="tb-status" style="font-family:var(--mono);font-weight:400;font-size:11px;color:var(--muted);">(RV64GC WASM · Idle · RO /inputs + COW /workspace)</span></span>
+            <div style="display:flex;gap:5px;flex-wrap:wrap;">
+              <button class="btn" id="btn-tb-boot" style="padding:3px 7px;font-size:11px;" title="Boot Alpine Linux VM and sync Tab 1 docs into read-only /inputs">Boot VM</button>
+              <button class="btn" id="btn-tb-tier2" style="padding:3px 7px;font-size:11px;" title="Load pre-warmed Tier 2 layer (Python 3.14, SQLite 3.54, jq 1.8, Git 2.56)">+ Tier 2 (Py/Git)</button>
+              <button class="btn" id="btn-tb-rollback" style="padding:3px 7px;font-size:11px;" disabled title="Undo the last mutating sandbox step via instant COW snapshot">&#x21A9; Rollback</button>
+              <button class="btn" id="btn-tb-diff" style="padding:3px 7px;font-size:11px;" disabled title="Show modified files in /workspace since baseline">&#x1F4C4; Diff</button>
+              <button class="btn" id="btn-tb-export" style="padding:3px 7px;font-size:11px;" disabled title="Export /workspace changes as a deterministic .tar archive">&#x1F4E6; Export .tar</button>
+            </div>
+          </div>
+          <pre id="tb-term" class="sandbox-term">trytebox ready (0-crate Rust RV64GC Linux ABI in WebAssembly, 100% airgapped offline).
+Click "Boot VM" or run a command below. Tab 1 uploaded docs are auto-mounted read-only at /inputs/.</pre>
+          <div class="sandbox-row">
+            <span style="font-family:var(--mono);font-size:12px;color:var(--emerald);">$</span>
+            <input id="tb-cmd" type="text" placeholder="uname -a; ls /inputs /workspace; python3 -c 'print(6*7)'" />
+            <button class="btn primary" id="btn-tb-run" style="padding:4px 9px;font-size:11.5px;">Run sh</button>
+            <button class="btn" id="btn-tb-py" style="padding:4px 9px;font-size:11.5px;" title="Run input directly as Python 3.14 code">Run py</button>
+          </div>
         </div>
         <div class="vis-preview" id="vis-preview" style="flex-wrap:wrap;">
           <div id="vis-thumbs" style="display:flex;gap:6px;align-items:center;"></div>
@@ -644,7 +672,12 @@
   const te = new TextEncoder();
 
   function escapeHtml(s) {
-    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    return String(s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
 
   function formatInlineMd(text) {
@@ -743,6 +776,305 @@
       wasm.wasm_free(pp, pU8.byteLength || 1);
       wasm.wasm_free(op, oU8.byteLength || 1);
     }
+  }
+
+  function signExecReceiptIntoChain(tool, cmdPreview, receipt) {
+    if (!wasm || !receipt || !wasm.wasm_chain_append_exec_receipt) return null;
+    const tU8 = te.encode(String(tool || 'shell_exec'));
+    const cU8 = te.encode(String(cmdPreview || '').slice(0, 160));
+    const rU8 = te.encode(String(receipt.receipt_sha256 || ''));
+    const preU8 = te.encode(String(receipt.pre_fs_root || ''));
+    const postU8 = te.encode(String(receipt.post_fs_root || ''));
+    const tp = wasm.wasm_alloc(tU8.byteLength || 1) >>> 0;
+    const cp = wasm.wasm_alloc(cU8.byteLength || 1) >>> 0;
+    const rp = wasm.wasm_alloc(rU8.byteLength || 1) >>> 0;
+    const prep = wasm.wasm_alloc(preU8.byteLength || 1) >>> 0;
+    const postp = wasm.wasm_alloc(postU8.byteLength || 1) >>> 0;
+    try {
+      if (tU8.byteLength) new Uint8Array(wasm.memory.buffer, tp, tU8.byteLength).set(tU8);
+      if (cU8.byteLength) new Uint8Array(wasm.memory.buffer, cp, cU8.byteLength).set(cU8);
+      if (rU8.byteLength) new Uint8Array(wasm.memory.buffer, rp, rU8.byteLength).set(rU8);
+      if (preU8.byteLength) new Uint8Array(wasm.memory.buffer, prep, preU8.byteLength).set(preU8);
+      if (postU8.byteLength) new Uint8Array(wasm.memory.buffer, postp, postU8.byteLength).set(postU8);
+      const insns = Number(receipt.instructions_used || 0);
+      const insnsLo = insns >>> 0;
+      const insnsHi = Math.floor(insns / 4294967296) >>> 0;
+      wasm.wasm_chain_append_exec_receipt(
+        tp, tU8.byteLength,
+        cp, cU8.byteLength,
+        rp, rU8.byteLength,
+        prep, preU8.byteLength,
+        postp, postU8.byteLength,
+        Number(receipt.exit_code || 0) | 0,
+        insnsLo,
+        insnsHi
+      );
+      const rep = readResultJson();
+      const ptr = wasm.wasm_chain_bytes_ptr() >>> 0;
+      const len = wasm.wasm_chain_bytes_len() >>> 0;
+      if (len > 0) {
+        activeChainBytes = new Uint8Array(wasm.memory.buffer, ptr, len).slice();
+        mainChainSynced = true;
+        ['btn-chain-tamper', 'btn-chain-dl'].forEach((id) => { if ($(id)) $(id).disabled = !rep.valid; });
+        renderChainReport(rep, `trytebox Signed ExecReceipt (${tool})`);
+      }
+      const execRcpt = rep && rep.exec_receipts && rep.exec_receipts.length
+        ? rep.exec_receipts[rep.exec_receipts.length - 1]
+        : null;
+      return { rep, execRcpt };
+    } finally {
+      wasm.wasm_free(tp, tU8.byteLength || 1);
+      wasm.wasm_free(cp, cU8.byteLength || 1);
+      wasm.wasm_free(rp, rU8.byteLength || 1);
+      wasm.wasm_free(prep, preU8.byteLength || 1);
+      wasm.wasm_free(postp, postU8.byteLength || 1);
+    }
+  }
+
+  // =========================================================================
+  // trytebox 0-crate RV64GC Linux Sandbox Manager (Web Worker + IndexedDB)
+  // =========================================================================
+  let tbMod = null;
+  let tbClient = null;
+  let tbInitPromise = null;
+  let tbReady = false;
+  let tbTier2Loaded = false;
+
+  function tbLog(line) {
+    const el = $('tb-term');
+    if (!el) return;
+    const next = (el.textContent ? el.textContent + '\n' : '') + String(line);
+    // Keep terminal log bounded so massive command stdout cannot freeze DOM
+    el.textContent = next.length > 24000 ? '...(truncated)...\n' + next.slice(-24000) : next;
+    el.scrollTop = el.scrollHeight;
+  }
+
+  function setTbStatus(txt, color = 'var(--muted)') {
+    const el = $('tb-status');
+    if (!el) return;
+    el.textContent = `(${txt})`;
+    el.style.color = color;
+  }
+
+  function enableTbControls(ready) {
+    ['btn-tb-rollback', 'btn-tb-diff', 'btn-tb-export'].forEach((id) => {
+      if ($(id)) $(id).disabled = !ready;
+    });
+  }
+
+  async function syncRagInputsToTrytebox() {
+    if (!tbClient || !tbReady) return 0;
+    const files = {};
+    for (const [name, txt] of ragDocTextMap.entries()) {
+      const clean = String(name || 'doc.txt')
+        .replace(/^\/+/, '')
+        .split('/')
+        .filter((p) => p && p !== '.' && p !== '..')
+        .join('/') || 'doc.txt';
+      files[clean] = String(txt || '');
+    }
+    const res = await tbClient.call('mount_inputs', { files, replace: true });
+    return res && res.mounted ? res.mounted : Object.keys(files).length;
+  }
+
+  async function ensureTrytebox() {
+    if (tbReady && tbClient) return tbClient;
+    if (tbInitPromise) return tbInitPromise;
+    tbInitPromise = (async () => {
+      try {
+        setTbStatus('Loading trytebox SDK...', 'var(--cyan)');
+        tbMod = await import('./trytebox/trytebox-client.js');
+        let manifest = null;
+        try {
+          const mRes = await fetch(new URL('./trytebox/manifest.json', location.href).href);
+          if (mRes.ok) manifest = await mRes.json();
+        } catch (_) {}
+
+        const workerUrl = new URL('./trytebox/trytebox-worker.js', location.href).href;
+        const wasmFile = (manifest && manifest.wasm && manifest.wasm.file) || 'trytebox_wasm.wasm';
+        const wasmUrl = new URL(`./trytebox/${wasmFile}`, location.href).href;
+        const wasmSha256 = (manifest && manifest.wasm && manifest.wasm.sha256) || null;
+        const baseFile = (manifest && manifest.base && manifest.base.file) || 'alpine-minirootfs-riscv64.tar.gz';
+        const baseSha256 = (manifest && manifest.base && manifest.base.sha256) || null;
+        const tier2File = (manifest && manifest.tier2 && manifest.tier2.file) || 'trytebox-tier2-riscv64.tar.gz';
+        const tier2Sha256 = (manifest && manifest.tier2 && manifest.tier2.sha256) || null;
+
+        tbClient = new tbMod.TryteboxClient(workerUrl, {
+          onProgress: (p) => {
+            if (p.stage === 'tier2') {
+              if (p.status === 'ready' || p.status === 'cache-hit') {
+                tbTier2Loaded = true;
+                setTbStatus(`Alpine + Tier 2 Ready (${p.status})`, 'var(--emerald)');
+              } else {
+                setTbStatus(`Tier 2 ${p.status}...`, 'var(--cyan)');
+              }
+            } else {
+              setTbStatus(`${p.stage}: ${p.status}`, 'var(--cyan)');
+            }
+          },
+        });
+
+        const info = await tbClient.init({
+          wasmUrl,
+          wasmSha256,
+          baseUrl: new URL(`./trytebox/${baseFile}`, location.href).href,
+          baseSha256,
+          tier2Url: new URL(`./trytebox/${tier2File}`, location.href).href,
+          tier2Sha256,
+          ramMb: 128,
+          deterministic: true,
+        });
+        tbReady = true;
+        enableTbControls(true);
+        const mounted = await syncRagInputsToTrytebox();
+        setTbStatus(`Alpine Ready · ${info.baseEntries} entries · /inputs=${mounted}`, 'var(--emerald)');
+        tbLog(`[trytebox] Booted Alpine Linux VM #${info.vmId} (${info.baseEntries} entries, fs_root=${info.fs_root.slice(0, 12)}, /inputs=${mounted} doc(s))`);
+        return tbClient;
+      } catch (err) {
+        tbInitPromise = null;
+        setTbStatus(`Error: ${err.message}`, '#f87171');
+        tbLog(`[trytebox] Boot error: ${err.message}`);
+        throw err;
+      }
+    })();
+    return tbInitPromise;
+  }
+
+  async function runDrawerTrytebox(toolName, inputStr) {
+    const trimmed = String(inputStr || '').trim();
+    if (!trimmed) return;
+    try {
+      const client = await ensureTrytebox();
+      await syncRagInputsToTrytebox();
+      tbLog(toolName === 'python_exec' ? `>>> ${trimmed}` : `$ ${trimmed}`);
+      const res = await tbMod.dispatchAgentTool(
+        client,
+        toolName,
+        toolName === 'python_exec' ? { code: trimmed } : { command: trimmed }
+      );
+      if (toolName === 'python_exec' || /\b(python3?|sqlite3|jq|git)\b/.test(trimmed)) {
+        tbTier2Loaded = true;
+        setTbStatus('Alpine + Python 3.14 / SQLite / jq / Git Ready', 'var(--emerald)');
+      }
+      tbLog(res.text);
+      if ($('auto-sign-chain') && $('auto-sign-chain').checked && wasm && res.receipt) {
+        const signed = signExecReceiptIntoChain(toolName, trimmed, res.receipt);
+        if (signed && signed.execRcpt && signed.rep && signed.rep.valid) {
+          tbLog(`  ⛓ .tchain #${signed.execRcpt.height} · exec=${signed.execRcpt.receipt_sha256.slice(0, 12)}.. ✓Ed25519`);
+        }
+      }
+    } catch (err) {
+      tbLog(`[error] ${err.message}`);
+    }
+  }
+
+  if ($('btn-sandbox-toggle')) {
+    $('btn-sandbox-toggle').addEventListener('click', () => {
+      const d = $('sandbox-drawer');
+      if (!d) return;
+      d.classList.toggle('open');
+      if (d.classList.contains('open') && tbReady) {
+        syncRagInputsToTrytebox().catch(() => {});
+      }
+    });
+  }
+  if ($('btn-tb-boot')) {
+    $('btn-tb-boot').addEventListener('click', async () => {
+      try {
+        await ensureTrytebox();
+        const n = await syncRagInputsToTrytebox();
+        tbLog(`[trytebox] Synced ${n} Tab 1 file(s) into read-only /inputs/`);
+      } catch (_) {}
+    });
+  }
+  if ($('btn-tb-tier2')) {
+    $('btn-tb-tier2').addEventListener('click', async () => {
+      try {
+        const client = await ensureTrytebox();
+        setTbStatus('Loading Tier 2 (18.9 MB cached)...', 'var(--cyan)');
+        const r = await client.loadTier2();
+        tbTier2Loaded = true;
+        setTbStatus('Alpine + Python 3.14 / SQLite / jq / Git Ready', 'var(--emerald)');
+        tbLog(`[trytebox] Tier 2 loaded (fs_root=${(r.fs_root || '').slice(0, 12)}) — python3, sqlite3, jq, git ready.`);
+      } catch (err) {
+        tbLog(`[trytebox] Tier 2 error: ${err.message}`);
+      }
+    });
+  }
+  if ($('btn-tb-rollback')) {
+    $('btn-tb-rollback').addEventListener('click', async () => {
+      try {
+        const client = await ensureTrytebox();
+        const r = await client.rollback(1);
+        tbLog(`[trytebox] ↩ Rolled back ${r.steps} step(s) (fs_root=${(r.fs_root || '').slice(0, 12)})`);
+      } catch (err) {
+        tbLog(`[trytebox] Rollback: ${err.message}`);
+      }
+    });
+  }
+  if ($('btn-tb-diff')) {
+    $('btn-tb-diff').addEventListener('click', async () => {
+      try {
+        const client = await ensureTrytebox();
+        const r = await client.fsDiff(0, '/workspace');
+        const changes = (r && r.changes) || [];
+        if (!changes.length) {
+          tbLog('[trytebox] /workspace diff: (clean — no modified files)');
+        } else {
+          tbLog('[trytebox] /workspace diff:\n' + changes.map((c) => `  ${c.kind || 'M'} ${c.path}`).join('\n'));
+        }
+      } catch (err) {
+        tbLog(`[trytebox] Diff error: ${err.message}`);
+      }
+    });
+  }
+  if ($('btn-tb-export')) {
+    $('btn-tb-export').addEventListener('click', async () => {
+      try {
+        const client = await ensureTrytebox();
+        const r = await client.exportWorkspaceTar('/workspace', 0);
+        const tar = r && r.tar;
+        if (!tar || !tar.byteLength) {
+          tbLog('[trytebox] Export: /workspace is empty');
+          return;
+        }
+        const blob = new Blob([tar], { type: 'application/x-tar' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = 'trytebox-workspace.tar';
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+        tbLog(`[trytebox] Exported trytebox-workspace.tar (${tar.byteLength} B)`);
+      } catch (err) {
+        tbLog(`[trytebox] Export error: ${err.message}`);
+      }
+    });
+  }
+  if ($('btn-tb-run')) {
+    $('btn-tb-run').addEventListener('click', () => {
+      const inp = $('tb-cmd');
+      if (!inp) return;
+      const cmd = inp.value;
+      inp.value = '';
+      runDrawerTrytebox('shell_exec', cmd);
+    });
+  }
+  if ($('btn-tb-py')) {
+    $('btn-tb-py').addEventListener('click', () => {
+      const inp = $('tb-cmd');
+      if (!inp) return;
+      const code = inp.value;
+      inp.value = '';
+      runDrawerTrytebox('python_exec', code);
+    });
+  }
+  if ($('tb-cmd')) {
+    $('tb-cmd').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        $('btn-tb-run').click();
+      }
+    });
   }
 
   function embedBatchViaWorker(texts) {
@@ -951,25 +1283,36 @@
     return val;
   }
 
-  function executeBrowserAgentTool(name, args) {
+  async function executeBrowserAgentTool(name, args) {
     args = args || {};
+    if (name === 'shell_exec' || name === 'python_exec' || name === 'fs_read' || name === 'fs_write' || name === 'vm_rollback') {
+      const client = await ensureTrytebox();
+      await syncRagInputsToTrytebox();
+      const res = await tbMod.dispatchAgentTool(client, name, args);
+      if (name === 'python_exec' || (name === 'shell_exec' && /\b(python3?|sqlite3|jq|git)\b/.test(String(args.command || '')))) {
+        tbTier2Loaded = true;
+        setTbStatus('Alpine + Python 3.14 / SQLite / jq / Git Ready', 'var(--emerald)');
+      }
+      tbLog(`[agent:${name}] ${JSON.stringify(args)}\n${res.text}`);
+      return { text: res.text, receipt: res.receipt || null, sandboxMutating: name === 'shell_exec' || name === 'python_exec' || name === 'fs_write' };
+    }
     if (name === 'calc') {
       const expr = String(args.expression || '');
       const val = safeEvalCalcJs(expr);
-      return `${expr} = ${Number.isInteger(val) ? val : val.toFixed(6)}`;
+      return { text: `${expr} = ${Number.isInteger(val) ? val : val.toFixed(6)}`, receipt: null };
     }
     if (name === 'list_files') {
       const names = Array.from(ragDocTextMap.keys());
-      return names.length ? names.join('\n') : '(no files uploaded in Tab 1 yet)';
+      return { text: names.length ? names.join('\n') : '(no files uploaded in Tab 1 yet)', receipt: null };
     }
     if (name === 'read_file') {
       const target = String(args.path || '');
       const txt = ragDocTextMap.get(target) || Array.from(ragDocTextMap.entries()).find(([k]) => k.endsWith(target))?.[1];
-      if (!txt) return `File not found: ${target}`;
+      if (!txt) return { text: `File not found: ${target}`, receipt: null };
       const lines = txt.split('\n');
       const s = Math.max(1, Number(args.start_line) || 1);
       const e = Math.min(lines.length, Math.max(s, Number(args.end_line) || s + 40));
-      return lines.slice(s - 1, e).map((l, idx) => `${s + idx}: ${l}`).join('\n');
+      return { text: lines.slice(s - 1, e).map((l, idx) => `${s + idx}: ${l}`).join('\n'), receipt: null };
     }
     if (name === 'search_text') {
       const q = String(args.query || '').toLowerCase();
@@ -985,21 +1328,21 @@
           }
         }
       }
-      return hits.length ? hits.join('\n') : `No matches for '${args.query}'`;
+      return { text: hits.length ? hits.join('\n') : `No matches for '${args.query}'`, receipt: null };
     }
     if (name === 'verify_tchain') {
-      if (!wasm || !activeChainBytes) return 'No active .tchain in memory yet (mine or sign a receipt first).';
+      if (!wasm || !activeChainBytes) return { text: 'No active .tchain in memory yet (mine or sign a receipt first).', receipt: null };
       const ptr = wasm.wasm_alloc(activeChainBytes.byteLength) >>> 0;
       try {
         new Uint8Array(wasm.memory.buffer, ptr, activeChainBytes.byteLength).set(activeChainBytes);
         wasm.wasm_chain_inspect_verify(ptr, activeChainBytes.byteLength);
         const r = readResultJson();
-        return `valid=${r.valid} blocks=${r.block_count} models=${r.model_count} receipts=${r.receipt_count} signed_receipts=${r.signed_receipts} tip=${(r.tip_hash || '').slice(0, 16)}`;
+        return { text: `valid=${r.valid} blocks=${r.block_count} models=${r.model_count} receipts=${r.receipt_count} exec_receipts=${r.exec_receipt_count || 0} signed_receipts=${r.signed_receipts} tip=${(r.tip_hash || '').slice(0, 16)}`, receipt: null };
       } finally {
         wasm.wasm_free(ptr, activeChainBytes.byteLength);
       }
     }
-    return `Unknown tool: ${name}`;
+    return { text: `Unknown tool: ${name}`, receipt: null };
   }
 
   function requestAgentStep(system, history, user, maxTokens = 96) {
@@ -1020,7 +1363,15 @@
         if (obj && typeof obj.name === 'string') return obj;
       } catch (_) {}
     }
-    // Fallback for ultra-compact 135M models that emit function-call style `calc("(42 * 17) + 19")`
+    // Fallback for ultra-compact 135M-1B models that emit function-call style tool invocations
+    const mShell = s.match(/\bshell_exec\s*\(\s*["'`]([^"'`]+)["'`]\s*\)/i);
+    if (mShell) return { name: 'shell_exec', arguments: { command: mShell[1].trim() } };
+    const mPy = s.match(/\bpython_exec\s*\(\s*["'`]([^"'`]+)["'`]\s*\)/i);
+    if (mPy) return { name: 'python_exec', arguments: { code: mPy[1].trim() } };
+    const mFsRead = s.match(/\bfs_read\s*\(\s*["'`]([^"'`]+)["'`]\s*\)/i);
+    if (mFsRead) return { name: 'fs_read', arguments: { path: mFsRead[1].trim() } };
+    const mRollback = s.match(/\bvm_rollback\s*\(\s*(\d*)\s*\)/i);
+    if (mRollback) return { name: 'vm_rollback', arguments: { steps: Number(mRollback[1]) || 1 } };
     const mCalc = s.match(/\bcalc\s*\(\s*["'`]?([0-9+\-*/^().\s]+)["'`]?\s*\)/i);
     if (mCalc) return { name: 'calc', arguments: { expression: mCalc[1].trim() } };
     const mSearch = s.match(/\bsearch_text\s*\(\s*["'`]([^"'`]+)["'`]\s*\)/i);
@@ -1047,8 +1398,13 @@
     bodyEl.appendChild(ansWrap);
 
     const sys = [
-      'You are an in-browser autonomous agent.',
+      'You are an in-browser autonomous agent with a sandboxed Alpine Linux + Python 3.14 VM (trytebox).',
       'Available tools (reply ONLY with valid JSON {"name":"<tool>","arguments":{...}}):',
+      '- shell_exec({"command":"ls /inputs /workspace"}): Run POSIX sh in Alpine Linux (cwd=/workspace, /inputs is read-only).',
+      '- python_exec({"code":"print(6*7)"}): Run Python 3.14 code in /workspace (json, math, sqlite3, hashlib, csv, re).',
+      '- fs_read({"path":"/inputs/doc.txt"}): Read a file from /inputs or /workspace.',
+      '- fs_write({"path":"/workspace/out.txt","content":"..."}): Write a file in /workspace.',
+      '- vm_rollback({"steps":1}): Undo the last N sandbox steps via COW snapshot.',
       '- calc({"expression":"(42 * 17) + 19"}): Exact arithmetic calculator.',
       '- list_files({}): List uploaded Tab 1 files.',
       '- read_file({"path":"name"}): Read lines from an uploaded file.',
@@ -1066,8 +1422,8 @@
     let lastBackend = 'webgpu';
 
     try {
-      for (let step = 1; step <= 3; step++) {
-        $('chat-telemetry').textContent = `[Agent] Step ${step}/3...`;
+      for (let step = 1; step <= 5; step++) {
+        $('chat-telemetry').textContent = `[Agent] Step ${step}/5...`;
         const res = await requestAgentStep(sys, aHist, curUser, 96);
         totalTok += res.generated || 0;
         lastTps = res.decodeTps || lastTps;
@@ -1086,14 +1442,55 @@
         seen.add(sig);
 
         let toolOut = '';
+        let toolReceipt = null;
+        let sandboxMutating = false;
         try {
-          toolOut = executeBrowserAgentTool(call.name, call.arguments);
+          const tRes = await executeBrowserAgentTool(call.name, call.arguments);
+          toolOut = typeof tRes === 'string' ? tRes : tRes.text;
+          toolReceipt = typeof tRes === 'object' && tRes ? tRes.receipt : null;
+          sandboxMutating = !!(typeof tRes === 'object' && tRes && tRes.sandboxMutating);
         } catch (err) {
           toolOut = 'ERROR: ' + err.message;
         }
         const card = document.createElement('div');
         card.className = 'agent-step';
-        card.textContent = `🤖 [Step ${step}] ${call.name}(${JSON.stringify(call.arguments || {})})\n→ ${toolOut}`;
+        const pre = document.createElement('div');
+        pre.textContent = `🤖 [Step ${step}] ${call.name}(${JSON.stringify(call.arguments || {})})\n→ ${toolOut}`;
+        card.appendChild(pre);
+
+        if (toolReceipt || sandboxMutating) {
+          const stepFoot = document.createElement('div');
+          stepFoot.className = 'agent-step-foot';
+          if (toolReceipt && $('auto-sign-chain') && $('auto-sign-chain').checked && wasm) {
+            const cmdPreview = (call.arguments && (call.arguments.command || call.arguments.code)) || '';
+            const signed = signExecReceiptIntoChain(call.name, cmdPreview, toolReceipt);
+            if (signed && signed.execRcpt && signed.rep && signed.rep.valid) {
+              const badge = document.createElement('span');
+              badge.className = 'rcpt-badge';
+              badge.textContent = `⛓ #${signed.execRcpt.height} · exec=${signed.execRcpt.receipt_sha256.slice(0, 10)}.. ✓Ed25519`;
+              stepFoot.appendChild(badge);
+            }
+          }
+          if (sandboxMutating && tbClient) {
+            const rbBtn = document.createElement('button');
+            rbBtn.className = 'btn';
+            rbBtn.style.cssText = 'padding:1px 6px;font-size:10px;';
+            rbBtn.textContent = '↩ Rollback';
+            rbBtn.title = 'Roll back this sandbox step using trytebox COW snapshot';
+            rbBtn.addEventListener('click', async () => {
+              try {
+                const r = await tbClient.rollback(1);
+                rbBtn.textContent = `↩ Rolled back (${(r.fs_root || '').slice(0, 8)})`;
+                rbBtn.disabled = true;
+                tbLog(`[trytebox] ↩ Rolled back step ${step} (fs_root=${(r.fs_root || '').slice(0, 12)})`);
+              } catch (e) {
+                rbBtn.textContent = 'Rollback failed';
+              }
+            });
+            stepFoot.appendChild(rbBtn);
+          }
+          if (stepFoot.childNodes.length) card.appendChild(stepFoot);
+        }
         stepsWrap.appendChild(card);
         $('chat-box').scrollTop = $('chat-box').scrollHeight;
 
@@ -2338,6 +2735,12 @@
       else if (!allow.includes(pk)) violations.push(`Receipt #${rc.height} signed by untrusted key ${pk.slice(0, 14)}..`);
       else verified++;
     }
+    for (const er of (r.exec_receipts || [])) {
+      const pk = (er.signer_pubkey || '').toLowerCase();
+      if (!er.signed || !pk) violations.push(`ExecReceipt #${er.height} is UNSIGNED`);
+      else if (!allow.includes(pk)) violations.push(`ExecReceipt #${er.height} signed by untrusted key ${pk.slice(0, 14)}..`);
+      else verified++;
+    }
     const ok = !!r.valid && violations.length === 0;
     stBox.style.display = 'block';
     if (ok) {
@@ -2365,13 +2768,14 @@
     const stEl = $('ck-status');
     const sigModels = r.signed_models || 0;
     const sigRcpts = r.signed_receipts || 0;
+    const sigExecs = r.signed_exec_receipts || 0;
     stEl.textContent = !r.valid
       ? 'TAMPERED / INVALID'
-      : (trust.enforced ? (trust.ok ? 'TRUST-ANCHORED ✓' : 'UNTRUSTED SIGNER ✗') : (sigModels > 0 || sigRcpts > 0 ? 'VALID (MERKLE + ED25519)' : 'VALID (MERKLE OK)'));
+      : (trust.enforced ? (trust.ok ? 'TRUST-ANCHORED ✓' : 'UNTRUSTED SIGNER ✗') : (sigModels > 0 || sigRcpts > 0 || sigExecs > 0 ? 'VALID (MERKLE + ED25519)' : 'VALID (MERKLE OK)'));
     stEl.className = 'v ' + (r.valid && trust.ok ? 'good' : 'amber');
     $('ck-blocks').textContent = String(r.block_count || 0);
-    $('ck-models').textContent = `${r.model_count || 0} / ${r.receipt_count || 0}`;
-    $('ck-sigs').textContent = `${sigModels}m / ${sigRcpts}r`;
+    $('ck-models').textContent = `${r.model_count || 0} / ${(r.receipt_count || 0) + (r.exec_receipt_count || 0)}`;
+    $('ck-sigs').textContent = sigExecs > 0 ? `${sigModels}m / ${sigRcpts}r / ${sigExecs}x` : `${sigModels}m / ${sigRcpts}r`;
     $('ck-bytes').textContent = `${((r.chain_bytes || 0) / 1024).toFixed(1)} KB`;
     if (r.models && r.models.length) {
       activeChainFirstModel = r.models[r.models.length - 1].model_id;
@@ -2380,7 +2784,7 @@
       `=== .tchain Cryptographic Audit (${headerNote}) ===`,
       `Status   : ${r.valid ? 'PASS — All block hashes, PoW targets, payload digests, Merkle roots & Ed25519 signatures verified' : 'FAIL — TAMPER DETECTED!'}`,
       `Chain Tip: ${r.tip_hash || '--'}`,
-      `Ed25519  : ${sigModels} signed model(s), ${sigRcpts} signed inference receipt(s)`,
+      `Ed25519  : ${sigModels} signed model(s), ${sigRcpts} signed inference receipt(s), ${sigExecs} signed exec receipt(s)`,
     ];
     if (r.errors && r.errors.length) {
       lines.push('');
@@ -2408,6 +2812,14 @@
       for (const rc of r.receipts) {
         const sigTag = rc.signed ? ` ✓Ed25519(${(rc.signer_pubkey || '').slice(0, 12)}..)` : '';
         lines.push(`  blk #${rc.height} model=${rc.model_id} tok=${rc.prompt_tokens}+${rc.generated_tokens} out_sha=${rc.output_sha256.slice(0, 14)}..${sigTag} preview="${rc.preview}"`);
+      }
+    }
+    if (r.exec_receipts && r.exec_receipts.length) {
+      lines.push('');
+      lines.push('Verifiable Sandbox Execution Receipts (trytebox):');
+      for (const er of r.exec_receipts) {
+        const sigTag = er.signed ? ` ✓Ed25519(${(er.signer_pubkey || '').slice(0, 12)}..)` : '';
+        lines.push(`  blk #${er.height} tool=${er.tool} exit=${er.exit_code} insns=${er.instructions_used} exec_sha=${er.receipt_sha256.slice(0, 14)}.. fs=${er.pre_fs_root.slice(0, 8)}->${er.post_fs_root.slice(0, 8)}${sigTag} cmd="${er.command_preview}"`);
       }
     }
     $('chain-out').textContent = lines.join('\n');
@@ -2773,6 +3185,7 @@
       const keys = new Set(parseTrustedKeysUi());
       for (const m of (lastChainReportObj.models || [])) if (m.publisher_pubkey) keys.add(m.publisher_pubkey.toLowerCase());
       for (const rc of (lastChainReportObj.receipts || [])) if (rc.signer_pubkey) keys.add(rc.signer_pubkey.toLowerCase());
+      for (const er of (lastChainReportObj.exec_receipts || [])) if (er.signer_pubkey) keys.add(er.signer_pubkey.toLowerCase());
       $('trusted-keys-input').value = Array.from(keys).join(', ');
       renderChainReport(lastChainReportObj, 'Trust-Anchor Allowlist Updated');
     });
@@ -2787,16 +3200,17 @@
       const r = lastChainReportObj;
       if (!r) return;
       const trust = evaluateTrustAnchorReport(r);
-      const esc = (s) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      const esc = (s) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
       const verdict = !r.valid
         ? 'INTEGRITY FAILED'
         : (trust.enforced ? (trust.ok ? `VERIFIED & TRUST-ANCHORED (${trust.verified} signed)` : 'TRUST-ANCHOR VIOLATION') : 'CHAIN INTEGRITY VALID');
-      const manifest = `bitnet-tryte-browser-audit-v1|blocks=${r.block_count}|tip=${r.tip_hash}|models=${r.model_count}|receipts=${r.receipt_count}|valid=${r.valid}`;
+      const manifest = `bitnet-tryte-browser-audit-v1|blocks=${r.block_count}|tip=${r.tip_hash}|models=${r.model_count}|receipts=${r.receipt_count}|exec_receipts=${r.exec_receipt_count || 0}|valid=${r.valid}`;
       const shaBuf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(manifest));
       const shaHex = Array.from(new Uint8Array(shaBuf)).map((b) => b.toString(16).padStart(2, '0')).join('');
       const modelRows = (r.models || []).map((m) => `<tr><td><b>${esc(m.model_id)}</b> (${esc(m.arch)})</td><td>${(m.bytes / 1024).toFixed(1)} KB (${m.shards} shards)</td><td class="mono">${esc(m.merkle_root)}</td><td>${m.signed ? 'Ed25519 ' + esc((m.publisher_pubkey || '').slice(0, 16)) + '..' : 'UNSIGNED'}</td></tr>`).join('') || '<tr><td colspan="4">None</td></tr>';
       const rcptRows = (r.receipts || []).map((rc) => `<tr><td>#${rc.height}</td><td><b>${esc(rc.model_id)}</b></td><td class="mono">${esc(rc.output_sha256)}</td><td>${esc(rc.preview)}</td><td>${rc.signed ? 'Ed25519 ' + esc((rc.signer_pubkey || '').slice(0, 16)) + '..' : 'UNSIGNED'}</td></tr>`).join('') || '<tr><td colspan="5">None</td></tr>';
-      const html = `<!doctype html><html><head><meta charset="utf-8"><title>bitnet-tryte Cryptographic Audit Report</title><style>body{font-family:system-ui,sans-serif;background:#0b1020;color:#e6edf7;padding:24px;max-width:1100px;margin:0 auto}h1{margin:0 0 6px}h2{color:#38bdf8;font-size:16px}.card{background:#12192d;border:1px solid #26324f;border-radius:10px;padding:16px;margin:14px 0}table{width:100%;border-collapse:collapse;font-size:12px}th,td{padding:8px;border-bottom:1px solid #26324f;text-align:left}.mono{font-family:monospace;font-size:11px;word-break:break-all}@media print{body{background:#fff;color:#111}.card{background:#fff;border-color:#ccc}}</style></head><body><h1>bitnet-tryte Cryptographic Provenance Audit Report</h1><p>Verdict: <b>${esc(verdict)}</b> · Blocks: ${r.block_count} · Tip: <span class="mono">${esc(r.tip_hash)}</span><br>Manifest SHA-256: <span class="mono">${shaHex}</span></p><div class="card"><h2>Embedded Models</h2><table><thead><tr><th>Model</th><th>Size</th><th>Merkle Root</th><th>Signature</th></tr></thead><tbody>${modelRows}</tbody></table></div><div class="card"><h2>Verifiable Inference Receipts</h2><table><thead><tr><th>Block</th><th>Model</th><th>Output SHA-256</th><th>Preview</th><th>Signature</th></tr></thead><tbody>${rcptRows}</tbody></table></div></body></html>`;
+      const execRows = (r.exec_receipts || []).map((er) => `<tr><td>#${er.height}</td><td><b>${esc(er.tool)}</b> (exit=${er.exit_code})</td><td class="mono">${esc(er.receipt_sha256)}</td><td>${esc(er.command_preview)}</td><td>${er.signed ? 'Ed25519 ' + esc((er.signer_pubkey || '').slice(0, 16)) + '..' : 'UNSIGNED'}</td></tr>`).join('') || '<tr><td colspan="5">None</td></tr>';
+      const html = `<!doctype html><html><head><meta charset="utf-8"><title>bitnet-tryte Cryptographic Audit Report</title><style>body{font-family:system-ui,sans-serif;background:#0b1020;color:#e6edf7;padding:24px;max-width:1100px;margin:0 auto}h1{margin:0 0 6px}h2{color:#38bdf8;font-size:16px}.card{background:#12192d;border:1px solid #26324f;border-radius:10px;padding:16px;margin:14px 0}table{width:100%;border-collapse:collapse;font-size:12px}th,td{padding:8px;border-bottom:1px solid #26324f;text-align:left}.mono{font-family:monospace;font-size:11px;word-break:break-all}@media print{body{background:#fff;color:#111}.card{background:#fff;border-color:#ccc}}</style></head><body><h1>bitnet-tryte Cryptographic Provenance Audit Report</h1><p>Verdict: <b>${esc(verdict)}</b> · Blocks: ${r.block_count} · Tip: <span class="mono">${esc(r.tip_hash)}</span><br>Manifest SHA-256: <span class="mono">${shaHex}</span></p><div class="card"><h2>Embedded Models</h2><table><thead><tr><th>Model</th><th>Size</th><th>Merkle Root</th><th>Signature</th></tr></thead><tbody>${modelRows}</tbody></table></div><div class="card"><h2>Verifiable Inference Receipts</h2><table><thead><tr><th>Block</th><th>Model</th><th>Output SHA-256</th><th>Preview</th><th>Signature</th></tr></thead><tbody>${rcptRows}</tbody></table></div><div class="card"><h2>Verifiable Sandbox Execution Receipts (trytebox)</h2><table><thead><tr><th>Block</th><th>Tool</th><th>Receipt SHA-256</th><th>Command</th><th>Signature</th></tr></thead><tbody>${execRows}</tbody></table></div></body></html>`;
       const blob = new Blob([html], { type: 'text/html' });
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);

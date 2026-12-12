@@ -28,6 +28,7 @@ use crate::gguf_model::{
 use crate::hub::{download_cached_asset, find_local_preset, resolve_model_arg, PRESETS};
 use crate::json::{json_escape, parse_json, JsonObjectState, JsonValue};
 use crate::tmac::{TmacMatrix, TmacPool};
+use crate::tts::synthesize_wav;
 use crate::vision::{
     base64_decode, format_multimodal_images_prompt, ClipVisionModel, RgbImage,
 };
@@ -1926,6 +1927,53 @@ fn handle_client(mut stream: TcpStream, srv: Arc<SharedServer>) {
                 json_mode,
             );
         }
+        ("POST", "/v1/audio/speech") => {
+            let parsed = match parse_json(&req.body) {
+                Ok(v) => v,
+                Err(e) => {
+                    let msg = format!("{{\"error\":{{\"message\":{}}}}}", json_escape(&e));
+                    let _ = send_json(&mut stream, "400 Bad Request", &msg);
+                    return;
+                }
+            };
+            let input = match parsed.get("input").and_then(|v| v.as_str()) {
+                Some(s) if !s.trim().is_empty() => s,
+                _ => {
+                    let _ = send_json(&mut stream, "400 Bad Request", r#"{"error":{"message":"missing non-empty 'input' text"}}"#);
+                    return;
+                }
+            };
+            let voice = parsed.get("voice").and_then(|v| v.as_str()).unwrap_or("alloy");
+            let speed = parsed.get("speed").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+            let (wav_bytes, st) = synthesize_wav(input, voice, speed);
+            let audio_sha = hex_encode(&sha256(&wav_bytes));
+            let receipt = record_api_receipt(
+                &srv,
+                "tts-1-formant",
+                input,
+                &format!("audio/wav sha256={audio_sha} voice={} dur={:.2}s", st.voice, st.duration_s),
+                0,
+                0.0,
+                st.phonemes,
+                st.samples,
+            );
+            let mut hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nX-Bitnet-Tts-Voice: {}\r\nX-Bitnet-Tts-Duration-S: {:.3}\r\nX-Tchain-Audio-Sha256: {}\r\n",
+                wav_bytes.len(),
+                st.voice,
+                st.duration_s,
+                audio_sha,
+            );
+            if let Some(ref r) = receipt {
+                for (k, v) in receipt_http_headers(r) {
+                    hdr.push_str(&format!("{k}: {v}\r\n"));
+                }
+            }
+            hdr.push_str("Connection: close\r\n\r\n");
+            let _ = stream.write_all(hdr.as_bytes());
+            let _ = stream.write_all(&wav_bytes);
+            let _ = stream.flush();
+        }
         _ => {
             let _ = send_json(&mut stream, "404 Not Found", r#"{"error":{"message":"route not found"}}"#);
         }
@@ -1952,7 +2000,7 @@ pub fn run_server(model: GgufBitnetModel, cfg: ServerConfig) -> io::Result<()> {
 
     println!("=== bitnet-tryte v{} Multi-Model OpenAI Router ===", env!("CARGO_PKG_VERSION"));
     println!("  Web UI   : http://{addr}/");
-    println!("  OpenAI   : http://{addr}/v1/chat/completions  (/v1/audio/transcriptions + /v1/embeddings + image_url + tools)");
+    println!("  OpenAI   : http://{addr}/v1/chat/completions  (/v1/audio/speech + /v1/audio/transcriptions + /v1/embeddings + image_url + tools)");
     println!("  Ollama   : http://{addr}/api/tags  (/api/chat + /api/generate + /api/embeddings)");
     println!("  Models   : http://{addr}/v1/models  ({cached_presets}/{} cached HF presets + dynamic pull)", PRESETS.len());
     if let Some(cp) = &cfg.chain_path {

@@ -1,8 +1,8 @@
 [package]
 name = "bitnet-tryte"
-version = "0.22.0"
+version = "0.23.0"
 edition = "2021"
-description = "Zero-dependency pure-Rust 1.58-bit BitNet & GGUF LLM runtime: Prefix KV-Cache, Streaming 3B WebGPU + Multi-Core WASM (SAB), Vision, Whisper Voice, Coding Agent + MCP Client & Trust-Anchored .tchain (0 crates)"
+description = "Zero-dependency pure-Rust 1.58-bit BitNet & GGUF LLM runtime: Native Vulkan SPIR-V GPU, Streaming 3B WebGPU + Fused Multi-Core WASM (SAB), Formant TTS (/v1/audio/speech), Whisper Voice, Vision, Coding Agent + MCP & Trust-Anchored .tchain (0 crates)"
 license = "MIT"
 repository = "https://github.com/Blobicue/bitnet-tryte"
 readme = "README.md"

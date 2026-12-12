@@ -26,7 +26,9 @@ pub mod ternary;
 pub mod tmac;
 pub mod tokenizer;
 pub mod transformer;
+pub mod tts;
 pub mod vision;
+pub mod vulkan;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm_api;
 pub mod whisper;

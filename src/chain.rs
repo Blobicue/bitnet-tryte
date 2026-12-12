@@ -315,6 +315,7 @@ pub enum BlockKind {
     ModelManifest = 3,
     InferenceReceipt = 4,
     RagVault = 5,
+    ExecReceipt = 6,
 }
 
 impl BlockKind {
@@ -326,6 +327,7 @@ impl BlockKind {
             3 => Ok(Self::ModelManifest),
             4 => Ok(Self::InferenceReceipt),
             5 => Ok(Self::RagVault),
+            6 => Ok(Self::ExecReceipt),
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unknown block kind {other}"),
@@ -341,6 +343,7 @@ impl BlockKind {
             Self::ModelManifest => "MODEL_MANIFEST",
             Self::InferenceReceipt => "INFER_RECEIPT",
             Self::RagVault => "RAG_VAULT",
+            Self::ExecReceipt => "EXEC_RECEIPT",
         }
     }
 }
@@ -602,13 +605,30 @@ pub struct InferenceReceiptInfo {
 }
 
 #[derive(Debug, Clone)]
+pub struct ExecReceiptInfo {
+    pub block_height: u64,
+    pub block_hash: String,
+    pub tool: String,
+    pub command_preview: String,
+    pub receipt_sha256: String,
+    pub pre_fs_root: String,
+    pub post_fs_root: String,
+    pub exit_code: i32,
+    pub instructions_used: u64,
+    pub signer_pubkey: Option<String>,
+    pub signature: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct ChainVerifyReport {
     pub valid: bool,
     pub block_count: usize,
     pub model_count: usize,
     pub receipt_count: usize,
+    pub exec_receipt_count: usize,
     pub signed_models: usize,
     pub signed_receipts: usize,
+    pub signed_exec_receipts: usize,
     pub tip_hash: String,
     pub total_model_bytes: usize,
     pub errors: Vec<String>,
@@ -625,6 +645,27 @@ pub fn receipt_signing_message(
     output_sha256: &str,
 ) -> String {
     format!("bitnet-tryte-receipt-v1:{model_id}:{model_merkle_root}:{prompt_sha256}:{output_sha256}")
+}
+
+pub fn is_valid_exec_tool_name(tool: &str) -> bool {
+    !tool.is_empty()
+        && tool.len() <= 64
+        && tool
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+pub fn exec_receipt_signing_message(
+    tool: &str,
+    receipt_sha256: &str,
+    pre_fs_root: &str,
+    post_fs_root: &str,
+    exit_code: i32,
+    instructions_used: u64,
+) -> String {
+    format!(
+        "bitnet-tryte-exec-receipt-v1:{tool}:{receipt_sha256}:{pre_fs_root}:{post_fs_root}:{exit_code}:{instructions_used}"
+    )
 }
 
 fn now_unix() -> u64 {
@@ -1034,6 +1075,75 @@ impl ModelChain {
         }
     }
 
+    /// Record an immutable trytebox Linux sandbox execution receipt (`BlockKind::ExecReceipt = 6`)
+    /// with optional **RFC 8032 Ed25519 node attestation signature**.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_exec_receipt_signed(
+        &mut self,
+        tool: &str,
+        command_preview: &str,
+        receipt_sha256: &str,
+        pre_fs_root: &str,
+        post_fs_root: &str,
+        exit_code: i32,
+        instructions_used: u64,
+        signer: Option<&Ed25519Keypair>,
+    ) -> ExecReceiptInfo {
+        let preview: String = command_preview.chars().take(160).collect();
+        let (pub_opt, sig_opt, sig_fields) = if let Some(kp) = signer {
+            let msg = exec_receipt_signing_message(
+                tool,
+                receipt_sha256,
+                pre_fs_root,
+                post_fs_root,
+                exit_code,
+                instructions_used,
+            );
+            let sig_hex = hex_encode(&kp.sign(msg.as_bytes()));
+            let pk_hex = kp.public_hex();
+            let fields = format!(
+                ",\"signer_pubkey\":{},\"signature\":{}",
+                json_escape(&pk_hex),
+                json_escape(&sig_hex)
+            );
+            (Some(pk_hex), Some(sig_hex), fields)
+        } else {
+            (None, None, String::new())
+        };
+        let json = format!(
+            "{{\"tool\":{},\"command_preview\":{},\"receipt_sha256\":{},\"pre_fs_root\":{},\"post_fs_root\":{},\"exit_code\":{exit_code},\"instructions_used\":{instructions_used}{sig_fields}}}",
+            json_escape(tool),
+            json_escape(&preview),
+            json_escape(receipt_sha256),
+            json_escape(pre_fs_root),
+            json_escape(post_fs_root),
+        );
+        let h = self.next_height();
+        let blk = ChainBlock::mine(
+            h,
+            now_unix(),
+            self.tip_hash(),
+            BlockKind::ExecReceipt,
+            self.default_difficulty,
+            json.into_bytes(),
+        );
+        let block_hash = hex_encode(&blk.block_hash);
+        self.blocks.push(blk);
+        ExecReceiptInfo {
+            block_height: h,
+            block_hash,
+            tool: tool.to_string(),
+            command_preview: preview,
+            receipt_sha256: receipt_sha256.to_string(),
+            pre_fs_root: pre_fs_root.to_string(),
+            post_fs_root: post_fs_root.to_string(),
+            exit_code,
+            instructions_used,
+            signer_pubkey: pub_opt,
+            signature: sig_opt,
+        }
+    }
+
     /// Embed a verifiable RAG vector knowledge vault (`RAG_VAULT` block) into the `.tchain`,
     /// optionally signed with an RFC 8032 Ed25519 keypair!
     pub fn embed_rag_vault_signed(
@@ -1234,6 +1344,36 @@ impl ModelChain {
         out
     }
 
+    /// List all verifiable trytebox Linux sandbox execution receipts (`BlockKind::ExecReceipt = 6`).
+    pub fn list_exec_receipts(&self) -> Vec<ExecReceiptInfo> {
+        let mut out = Vec::new();
+        for blk in &self.blocks {
+            if blk.kind != BlockKind::ExecReceipt {
+                continue;
+            }
+            if let Ok(s) = std::str::from_utf8(&blk.payload) {
+                if let Ok(val) = parse_json(s) {
+                    let get_s = |k: &str| val.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let get_f = |k: &str| val.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    out.push(ExecReceiptInfo {
+                        block_height: blk.height,
+                        block_hash: hex_encode(&blk.block_hash),
+                        tool: get_s("tool"),
+                        command_preview: get_s("command_preview"),
+                        receipt_sha256: get_s("receipt_sha256"),
+                        pre_fs_root: get_s("pre_fs_root"),
+                        post_fs_root: get_s("post_fs_root"),
+                        exit_code: get_f("exit_code") as i32,
+                        instructions_used: get_f("instructions_used") as u64,
+                        signer_pubkey: val.get("signer_pubkey").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string()),
+                        signature: val.get("signature").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string()),
+                    });
+                }
+            }
+        }
+        out
+    }
+
     /// Full cryptographic audit: checks genesis, prev-hash links, SHA-256 block headers, PoW difficulty,
     /// payload digests, every inline/sharded model's Merkle root + full file SHA-256, and receipt anchors!
     pub fn verify(&self) -> ChainVerifyReport {
@@ -1370,13 +1510,80 @@ impl ModelChain {
             }
         }
 
+        // Verify any trytebox EXEC_RECEIPT blocks (payload JSON integrity + Ed25519 signature)
+        let mut exec_receipt_count = 0usize;
+        let mut signed_exec_receipts = 0usize;
+        for blk in &self.blocks {
+            if blk.kind != BlockKind::ExecReceipt {
+                continue;
+            }
+            exec_receipt_count += 1;
+            let parsed = std::str::from_utf8(&blk.payload)
+                .map_err(|e| format!("invalid UTF-8: {e}"))
+                .and_then(|s| parse_json(s).map_err(|e| e.to_string()));
+            match parsed {
+                Ok(val) => {
+                    let tool = val.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+                    let receipt_sha256 = val.get("receipt_sha256").and_then(|v| v.as_str()).unwrap_or("");
+                    let pre_fs_root = val.get("pre_fs_root").and_then(|v| v.as_str()).unwrap_or("");
+                    let post_fs_root = val.get("post_fs_root").and_then(|v| v.as_str()).unwrap_or("");
+                    let exit_f = val.get("exit_code").and_then(|v| v.as_f64()).unwrap_or(f64::NAN);
+                    let insns_f = val.get("instructions_used").and_then(|v| v.as_f64()).unwrap_or(f64::NAN);
+                    let exit_code = exit_f as i32;
+                    let instructions_used = insns_f as u64;
+                    if !is_valid_exec_tool_name(tool) {
+                        errors.push(format!("exec receipt at block {}: invalid tool name", blk.height));
+                    }
+                    if hex_decode_32(receipt_sha256).is_err()
+                        || hex_decode_32(pre_fs_root).is_err()
+                        || hex_decode_32(post_fs_root).is_err()
+                    {
+                        errors.push(format!("exec receipt at block {}: invalid 64-hex SHA-256 digest field", blk.height));
+                    }
+                    if !exit_f.is_finite()
+                        || !insns_f.is_finite()
+                        || insns_f < 0.0
+                        || insns_f > 9_007_199_254_740_991.0
+                    {
+                        errors.push(format!("exec receipt at block {}: invalid numeric receipt field", blk.height));
+                    }
+                    let pk_opt = val.get("signer_pubkey").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+                    let sig_opt = val.get("signature").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+                    if pk_opt.is_some() || sig_opt.is_some() {
+                        match (pk_opt, sig_opt) {
+                            (Some(pk_hex), Some(sig_hex)) => {
+                                let msg = exec_receipt_signing_message(
+                                    tool,
+                                    receipt_sha256,
+                                    pre_fs_root,
+                                    post_fs_root,
+                                    exit_code,
+                                    instructions_used,
+                                );
+                                match (hex_decode_32(pk_hex), hex_decode_64(sig_hex)) {
+                                    (Ok(pk), Ok(sig)) if verify_signature(&pk, msg.as_bytes(), &sig) => {
+                                        signed_exec_receipts += 1;
+                                    }
+                                    _ => errors.push(format!("exec receipt at block {}: Ed25519 signature INVALID", blk.height)),
+                                }
+                            }
+                            _ => errors.push(format!("exec receipt at block {}: incomplete Ed25519 signature fields", blk.height)),
+                        }
+                    }
+                }
+                Err(e) => errors.push(format!("exec receipt at block {}: corrupt payload ({e})", blk.height)),
+            }
+        }
+
         ChainVerifyReport {
             valid: errors.is_empty(),
             block_count: self.blocks.len(),
             model_count: models.len(),
             receipt_count: receipts.len(),
+            exec_receipt_count,
             signed_models,
             signed_receipts,
+            signed_exec_receipts,
             tip_hash: hex_encode(&self.tip_hash()),
             total_model_bytes,
             errors,

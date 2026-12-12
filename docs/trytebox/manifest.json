@@ -1,0 +1,66 @@
+{
+  "version": "0.1.0",
+  "arch": "riscv64",
+  "alpine": "3.25.0",
+  "wasm": {
+    "file": "trytebox_wasm.wasm",
+    "bytes": 368194,
+    "sha256": "940eb6ffc36f4a0f1e02faab71b28ddbb19273c20a1fc7d15003d14832cc6871"
+  },
+  "base": {
+    "file": "alpine-minirootfs-riscv64.tar.gz",
+    "bytes": 3466301,
+    "sha256": "9f059906a5ce5281062edf56540e5b4cc281e24f173c4a1ce1d7e8b799d4991f",
+    "tools": [
+      "busybox",
+      "sh",
+      "ash",
+      "grep",
+      "awk",
+      "sed",
+      "find",
+      "sort",
+      "tr",
+      "sha256sum",
+      "tar"
+    ]
+  },
+  "tier2": {
+    "file": "trytebox-tier2-riscv64.tar.gz",
+    "bytes": 19842654,
+    "raw_tar_bytes": 45564416,
+    "sha256": "9719b49aaf5befc1d73ff25885a1d7c977315b58b8c445e1256e32bfe3fc32f7",
+    "tools": [
+      "python3",
+      "sqlite3",
+      "jq",
+      "git"
+    ],
+    "prewarmed_pyc_modules": [
+      "json",
+      "math",
+      "sqlite3",
+      "hashlib",
+      "re",
+      "csv",
+      "pathlib",
+      "datetime",
+      "collections",
+      "itertools",
+      "os",
+      "sys",
+      "io",
+      "base64",
+      "difflib",
+      "shutil",
+      "urllib.parse",
+      "statistics",
+      "decimal",
+      "fractions",
+      "struct",
+      "textwrap",
+      "string",
+      "functools"
+    ]
+  }
+}

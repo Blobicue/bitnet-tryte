@@ -63,7 +63,7 @@
   class MultiCoreWasmLlmEngine {
     constructor(nThreads) {
       const hw = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4;
-      this.nThreads = Math.min(4, Math.max(2, nThreads || hw));
+      this.nThreads = Math.min(4, Math.max(2, nThreads || Math.min(hw, 4)));
       this.workers = [];
       this.ctrlSab = null;
       this.ctrl = null;
@@ -187,6 +187,20 @@
       this.inLoop = false;
     }
 
+    _waitAllDone() {
+      let spins = 0;
+      while (true) {
+        const rem = Atomics.load(this.ctrl, 4);
+        if (rem <= 0) break;
+        if (spins < 800) {
+          spins++;
+        } else {
+          Atomics.wait(this.ctrl, 4, rem, 50);
+          spins = 0;
+        }
+      }
+    }
+
     _dispatchMatvec(slotId, xVec, outVec, outLen) {
       this.xF32.set(xVec);
       Atomics.store(this.ctrl, 1, 1); // MATVEC
@@ -195,12 +209,47 @@
       Atomics.store(this.ctrl, 4, this.nThreads);
       Atomics.add(this.ctrl, 0, 1);
       Atomics.notify(this.ctrl, 0);
-      while (true) {
-        const rem = Atomics.load(this.ctrl, 4);
-        if (rem <= 0) break;
-        Atomics.wait(this.ctrl, 4, rem, 50);
-      }
+      this._waitAllDone();
       outVec.set(this.yF32.subarray(0, outLen));
+    }
+
+    _dispatchMatvec2(s0, s1, xVec, out0, len0, out1, len1) {
+      this.xF32.set(xVec);
+      Atomics.store(this.ctrl, 1, 4); // FUSED MATVEC_MULTI (2)
+      Atomics.store(this.ctrl, 2, 2);
+      Atomics.store(this.ctrl, 3, xVec.length);
+      Atomics.store(this.ctrl, 5, s0);
+      Atomics.store(this.ctrl, 6, s1);
+      Atomics.store(this.ctrl, 7, 0);
+      Atomics.store(this.ctrl, 8, 0);
+      Atomics.store(this.ctrl, 9, len0);
+      Atomics.store(this.ctrl, 10, 0);
+      Atomics.store(this.ctrl, 4, this.nThreads);
+      Atomics.add(this.ctrl, 0, 1);
+      Atomics.notify(this.ctrl, 0);
+      this._waitAllDone();
+      out0.set(this.yF32.subarray(0, len0));
+      out1.set(this.yF32.subarray(len0, len0 + len1));
+    }
+
+    _dispatchMatvec3(s0, s1, s2, xVec, out0, len0, out1, len1, out2, len2) {
+      this.xF32.set(xVec);
+      Atomics.store(this.ctrl, 1, 4); // FUSED MATVEC_MULTI (3)
+      Atomics.store(this.ctrl, 2, 3);
+      Atomics.store(this.ctrl, 3, xVec.length);
+      Atomics.store(this.ctrl, 5, s0);
+      Atomics.store(this.ctrl, 6, s1);
+      Atomics.store(this.ctrl, 7, s2);
+      Atomics.store(this.ctrl, 8, 0);
+      Atomics.store(this.ctrl, 9, len0);
+      Atomics.store(this.ctrl, 10, len0 + len1);
+      Atomics.store(this.ctrl, 4, this.nThreads);
+      Atomics.add(this.ctrl, 0, 1);
+      Atomics.notify(this.ctrl, 0);
+      this._waitAllDone();
+      out0.set(this.yF32.subarray(0, len0));
+      out1.set(this.yF32.subarray(len0, len0 + len1));
+      out2.set(this.yF32.subarray(len0 + len1, len0 + len1 + len2));
     }
 
     _dispatchDequantRow(slotId, globalRow, outVec, outLen) {
@@ -211,11 +260,7 @@
       Atomics.store(this.ctrl, 4, this.nThreads);
       Atomics.add(this.ctrl, 0, 1);
       Atomics.notify(this.ctrl, 0);
-      while (true) {
-        const rem = Atomics.load(this.ctrl, 4);
-        if (rem <= 0) break;
-        Atomics.wait(this.ctrl, 4, rem, 50);
-      }
+      this._waitAllDone();
       outVec.set(this.yF32.subarray(0, outLen));
     }
 
@@ -513,9 +558,7 @@
         if (L.attnNorm) rmsNorm(xnD, this.x, L.attnNorm, d, eps);
         else xnD.set(this.x);
 
-        this._dispatchMatvec(L.wq, xnD, this.q, q_dim);
-        this._dispatchMatvec(L.wk, xnD, this.k, kv_dim);
-        this._dispatchMatvec(L.wv, xnD, this.v, kv_dim);
+        this._dispatchMatvec3(L.wq, L.wk, L.wv, xnD, this.q, q_dim, this.k, kv_dim, this.v, kv_dim);
 
         if (L.qBias) for (let i = 0; i < q_dim; i++) this.q[i] += L.qBias[i];
         if (L.kBias) for (let i = 0; i < kv_dim; i++) this.k[i] += L.kBias[i];
@@ -581,8 +624,7 @@
         if (L.ffnNorm) rmsNorm(xnD, this.x, L.ffnNorm, d, eps);
         else xnD.set(this.x);
 
-        this._dispatchMatvec(L.wGate, xnD, this.gate, d_ff);
-        this._dispatchMatvec(L.wUp, xnD, this.up, d_ff);
+        this._dispatchMatvec2(L.wGate, L.wUp, xnD, this.gate, d_ff, this.up, d_ff);
         for (let i = 0; i < d_ff; i++) {
           const g = this.gate[i];
           let a;

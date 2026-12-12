@@ -31,7 +31,9 @@ use bitnet_tryte::rag::{
 };
 use bitnet_tryte::server::{extract_tool_calls, run_server, sample_token_json, ServerConfig};
 use bitnet_tryte::term;
+use bitnet_tryte::tts::{synthesize_wav, voice_names};
 use bitnet_tryte::vision::{format_smolvlm_image_prompt, ClipVisionModel, RgbImage};
+use bitnet_tryte::vulkan::{probe_vulkan, VulkanComputeContext};
 use bitnet_tryte::whisper::{WhisperModel, WHISPER_TINY_EN_FILENAME, WHISPER_TINY_EN_URL};
 use bitnet_tryte::kernel::{
     gemm_ws_batched, gemv_f32_dense, gemv_i8_dense, gemv_packed_byte5, gemv_zero_skip,
@@ -854,6 +856,40 @@ fn cmd_bench(args: &[String]) {
             "--cols" if i + 1 < args.len() => { cols = args[i + 1].parse().unwrap(); i += 2; }
             "--iters" if i + 1 < args.len() => { iters = args[i + 1].parse().unwrap(); i += 2; }
             "--threads" if i + 1 < args.len() => { threads = args[i + 1].parse().unwrap(); i += 2; }
+            "--gpu" | "--vulkan" => {
+                let mut ctx = match VulkanComputeContext::new(8192, 8192) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("Vulkan GPU compute unavailable: {e}");
+                        std::process::exit(1);
+                    }
+                };
+                term::print_card(
+                    &format!("{} {}", term::bold_cyan("bitnet-tryte Native Vulkan GPU Benchmark"), term::dim("· Pure-Rust SPIR-V 1.0 (0 External Crates)")),
+                    &[
+                        format!("{} {} ({}, Vulkan {})", term::dim("GPU    :"), term::emerald(&ctx.info.name), ctx.info.device_type, ctx.info.api_version),
+                        format!("{} queue_family={} · shaders=SPIR-V 1.0 Q4_32 & Q8_32 (LocalSize 64)", term::dim("Compute:"), ctx.info.compute_queue_family),
+                    ],
+                );
+                println!("{:<14} | {:<7} | {:>10} | {:>12} | {:>12}", "Shape (R×C)", "Quant", "Avg (ms)", "Throughput", "Max Err");
+                println!("{:-<14}-+-{:-<7}-+-{:-<10}-+-{:-<12}-+-{:-<12}", "", "", "", "", "");
+                for &(r, c, n_it) in &[(512usize, 512usize, 30usize), (2560, 2560, 15), (2560, 6912, 10)] {
+                    for &is_q4 in &[true, false] {
+                        match ctx.benchmark_matvec(r, c, is_q4, n_it) {
+                            Ok(res) => println!(
+                                "{:<14} | {:<7} | {:>8.3}ms | {:>7.2} GMAC/s | {:>10.2e}",
+                                format!("{r}×{c}"),
+                                res.quant,
+                                res.avg_ms,
+                                res.gmac_s,
+                                res.max_abs_err
+                            ),
+                            Err(e) => eprintln!("  [ERR] {r}×{c} q4={is_q4}: {e}"),
+                        }
+                    }
+                }
+                return;
+            }
             "--model" if i + 1 < args.len() => {
                 let spec = args[i + 1].clone();
                 let mut m_args = vec![
@@ -1534,6 +1570,7 @@ fn cmd_chain(args: &[String]) {
                     BlockKind::ModelManifest => term::bold_amber(&format!("{:<14}", blk.kind.name())),
                     BlockKind::InferenceReceipt => term::bold_emerald(&format!("{:<14}", blk.kind.name())),
                     BlockKind::RagVault => term::bold_cyan(&format!("{:<14}", blk.kind.name())),
+                    BlockKind::ExecReceipt => term::bold_cyan(&format!("{:<14}", blk.kind.name())),
                 };
                 println!(
                     "  {} {} {} {}{} · {} · {:>9} B",
@@ -3249,7 +3286,14 @@ fn cmd_doctor(args: &[String]) {
     let crep = ch.verify();
     let chain_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
-    // 3. Local Model Cache Inventory
+    // 3. Native Zero-Crate Vulkan GPU Compute Probe (v0.23.0)
+    let vk_info = probe_vulkan().ok();
+    let vk_label = vk_info
+        .as_ref()
+        .map(|v| format!("{} ({}, Vulkan {}, qf={})", v.name, v.device_type, v.api_version, v.compute_queue_family))
+        .unwrap_or_else(|| "CPU-only (no Vulkan compute device)".to_string());
+
+    // 4. Local Model Cache Inventory
     let cdir = bitnet_tryte::hub::cache_dir();
     let mut cached_files = 0usize;
     let mut cached_bytes = 0u64;
@@ -3266,11 +3310,14 @@ fn cmd_doctor(args: &[String]) {
     let all_ok = tv_ok && crep.valid && crep.signed_models == 1 && crep.signed_receipts == 1;
     if as_json {
         println!(
-            "{{\"version\":{},\"ok\":{all_ok},\"os\":{},\"arch\":{},\"simd_backend\":{},\"threads\":{threads},\"external_crates\":0,\"hub_presets\":{},\"cached_files\":{cached_files},\"cached_mb\":{:.1},\"trytevm_parity_ok\":{tv_ok},\"trytevm_ops\":{},\"trytevm_ms\":{tv_ms:.2},\"tchain_ed25519_ok\":{},\"tchain_blocks\":{},\"tchain_ms\":{chain_ms:.2}}}",
+            "{{\"version\":{},\"ok\":{all_ok},\"os\":{},\"arch\":{},\"simd_backend\":{},\"threads\":{threads},\"vulkan_available\":{},\"vulkan_device\":{},\"tts_voices\":{},\"external_crates\":0,\"hub_presets\":{},\"cached_files\":{cached_files},\"cached_mb\":{:.1},\"trytevm_parity_ok\":{tv_ok},\"trytevm_ops\":{},\"trytevm_ms\":{tv_ms:.2},\"tchain_ed25519_ok\":{},\"tchain_blocks\":{},\"tchain_ms\":{chain_ms:.2}}}",
             bitnet_tryte::json::json_escape(env!("CARGO_PKG_VERSION")),
             bitnet_tryte::json::json_escape(os),
             bitnet_tryte::json::json_escape(arch),
             bitnet_tryte::json::json_escape(backend),
+            vk_info.is_some(),
+            bitnet_tryte::json::json_escape(&vk_label),
+            voice_names().len(),
             PRESETS.len(),
             cached_bytes as f64 / 1_048_576.0,
             tv.core_ops,
@@ -3283,11 +3330,170 @@ fn cmd_doctor(args: &[String]) {
         &format!("{} {}", term::bold_cyan("bitnet-tryte doctor"), term::dim(&format!("v{} · Zero-Dependency Self-Audit", env!("CARGO_PKG_VERSION")))),
         &[
             format!("{} {os}/{arch} · {} ({threads} persistent threads)", term::dim("Platform :"), term::cyan(backend)),
+            format!("{} {}", term::dim("Vulkan   :"), if vk_info.is_some() { term::emerald(&format!("✓ {vk_label}")) } else { term::dim(&vk_label) }),
+            format!("{} {} voices ({}) · 22,050 Hz PCM16 Formant TTS", term::dim("Audio TTS:"), voice_names().len(), voice_names().join(", ")),
             format!("{} {} external crates (100% pure Rust std)", term::dim("Supply   :"), term::emerald("0")),
             format!("{} {} ({} ops, {}/{} CM MLP in {:.1} ms)", term::dim("Tryte-VM :"), if tv_ok { term::emerald("✓ PASS") } else { term::rose("✗ FAIL") }, tv.core_ops, tv.cm_mlp_correct, tv.cm_mlp_total, tv_ms),
             format!("{} {} ({} blocks, Ed25519 + SHA-256 + Merkle in {:.1} ms)", term::dim(".tchain  :"), if crep.valid { term::emerald("✓ PASS") } else { term::rose("✗ FAIL") }, crep.block_count, chain_ms),
             format!("{} {} verified presets | {} cached file(s) ({:.1} MB) in {}", term::dim("ModelHub :"), PRESETS.len(), cached_files, cached_bytes as f64 / 1_048_576.0, cdir.display()),
-            format!("{} {}", term::dim("Overall  :"), if all_ok { term::emerald("✓ HEALTHY — Ready for local LLM, Vision, Whisper, RAG, MCP & .tchain!") } else { term::rose("✗ CHECK FAILED") }),
+            format!("{} {}", term::dim("Overall  :"), if all_ok { term::emerald("✓ HEALTHY — Ready for local LLM, Vulkan GPU, Vision, Whisper, TTS, RAG, MCP & .tchain!") } else { term::rose("✗ CHECK FAILED") }),
+        ],
+    );
+}
+
+fn cmd_speak(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: bitnet-tryte speak \"<text>\" [--out speech.wav] [--voice alloy|echo|fable|onyx|nova|shimmer] [--speed 1.0] [--play]");
+        std::process::exit(2);
+    }
+    let mut text_parts: Vec<String> = Vec::new();
+    let mut out_path = "speech.wav".to_string();
+    let mut voice = "alloy".to_string();
+    let mut speed = 1.0f32;
+    let mut play_now = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" | "-o" if i + 1 < args.len() => { out_path = args[i + 1].clone(); i += 2; }
+            "--voice" | "-v" if i + 1 < args.len() => { voice = args[i + 1].clone(); i += 2; }
+            "--speed" | "-s" if i + 1 < args.len() => { speed = args[i + 1].parse().unwrap_or(1.0); i += 2; }
+            "--play" => { play_now = true; i += 1; }
+            other if !other.starts_with("--") => { text_parts.push(other.to_string()); i += 1; }
+            _ => i += 1,
+        }
+    }
+    let text = text_parts.join(" ");
+    let t0 = Instant::now();
+    let (wav, st) = synthesize_wav(&text, &voice, speed);
+    std::fs::write(&out_path, &wav).unwrap_or_else(|e| {
+        eprintln!("Failed to write {out_path}: {e}");
+        std::process::exit(1);
+    });
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    term::print_card(
+        &format!("{} {}", term::bold_cyan("bitnet-tryte Formant TTS"), term::dim("· Zero-Crate 22,050 Hz PCM16 Speech")),
+        &[
+            format!("{} {} ({:.1} KiB, {:.2} s audio, {} phonemes in {:.1} ms)", term::dim("Output :"), term::emerald(&out_path), wav.len() as f64 / 1024.0, st.duration_s, st.phonemes, ms),
+            format!("{} {} (speed={:.2}x) · RTF={:.1}x realtime", term::dim("Voice  :"), term::cyan(&st.voice), speed, st.duration_s / (ms / 1000.0).max(1e-6)),
+        ],
+    );
+    if play_now {
+        #[cfg(windows)]
+        {
+            let _ = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-Command", &format!("(New-Object Media.SoundPlayer '{}').PlaySync()", out_path.replace('\'', "''"))])
+                .status();
+        }
+    }
+}
+
+fn cmd_voice(args: &[String]) {
+    let mut in_wav: Option<String> = None;
+    let mut out_wav = "reply.wav".to_string();
+    let mut model_spec = default_local_model_spec();
+    let mut voice = "nova".to_string();
+    let mut speed = 1.0f32;
+    let mut max_tokens = 64usize;
+    let mut threads = default_threads();
+    let mut whisper_arg: Option<String> = None;
+    let mut chain_path: Option<String> = None;
+    let mut key_path: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--in" | "-i" if i + 1 < args.len() => { in_wav = Some(args[i + 1].clone()); i += 2; }
+            "--out" | "-o" if i + 1 < args.len() => { out_wav = args[i + 1].clone(); i += 2; }
+            "--model" | "-m" if i + 1 < args.len() => { model_spec = args[i + 1].clone(); i += 2; }
+            "--voice" | "-v" if i + 1 < args.len() => { voice = args[i + 1].clone(); i += 2; }
+            "--speed" if i + 1 < args.len() => { speed = args[i + 1].parse().unwrap_or(1.0); i += 2; }
+            "--max-tokens" if i + 1 < args.len() => { max_tokens = args[i + 1].parse().unwrap_or(64); i += 2; }
+            "--threads" if i + 1 < args.len() => { threads = args[i + 1].parse().unwrap_or(threads); i += 2; }
+            "--whisper" if i + 1 < args.len() => { whisper_arg = Some(args[i + 1].clone()); i += 2; }
+            "--chain" if i + 1 < args.len() => { chain_path = Some(args[i + 1].clone()); i += 2; }
+            "--key" if i + 1 < args.len() => { key_path = Some(args[i + 1].clone()); i += 2; }
+            other if !other.starts_with("--") && in_wav.is_none() => { in_wav = Some(other.to_string()); i += 1; }
+            _ => i += 1,
+        }
+    }
+    let Some(wav_in_path) = in_wav else {
+        eprintln!("Usage: bitnet-tryte voice <prompt.wav> [--out reply.wav] [--model smollm2-135m] [--voice nova] [--speed 1.0] [--chain out.tchain --key node.tkey]");
+        std::process::exit(2);
+    };
+    let wav_in_bytes = std::fs::read(&wav_in_path).unwrap_or_else(|e| {
+        eprintln!("Failed to read input WAV '{wav_in_path}': {e}");
+        std::process::exit(1);
+    });
+    let whisper_path = match whisper_arg {
+        Some(p) => std::path::PathBuf::from(p),
+        None => download_cached_asset(WHISPER_TINY_EN_URL, WHISPER_TINY_EN_FILENAME, "Whisper-Tiny.en", Some(44)).unwrap_or_else(|e| {
+            eprintln!("Failed to resolve Whisper-Tiny model: {e}");
+            std::process::exit(1);
+        }),
+    };
+    let pool = TmacPool::new(threads);
+    let w_model = WhisperModel::load(&whisper_path).unwrap_or_else(|e| {
+        eprintln!("Failed to load Whisper model: {e}");
+        std::process::exit(1);
+    });
+    let stt = w_model.transcribe_wav_bytes(&wav_in_bytes, &pool).unwrap_or_else(|e| {
+        eprintln!("Whisper STT failed: {e}");
+        std::process::exit(1);
+    });
+    let transcript = stt.text.trim().to_string();
+
+    let (resolved, _) = resolve_model_arg(&model_spec, true).unwrap_or_else(|e| {
+        eprintln!("Failed to resolve LLM '{model_spec}': {e}");
+        std::process::exit(1);
+    });
+    let llm = GgufBitnetModel::load_with_options(&resolved, LoadOptions { q8_head: true }).unwrap_or_else(|e| {
+        eprintln!("Failed to load LLM: {e}");
+        std::process::exit(1);
+    });
+    let prompt_str = llm.tokenizer.format_chat_prompt(
+        "You are a concise spoken voice assistant. Answer clearly in one short sentence.",
+        &[],
+        &transcript,
+    );
+    let (reply, p_toks, g_toks, dec_tps) = generate_reply_tokens(&llm, &pool, &prompt_str, max_tokens, 0.0, false, false);
+    let reply_clean = reply.trim().to_string();
+
+    let t_tts = Instant::now();
+    let (wav_out, tts_st) = synthesize_wav(&reply_clean, &voice, speed);
+    std::fs::write(&out_wav, &wav_out).unwrap_or_else(|e| {
+        eprintln!("Failed to write reply WAV '{out_wav}': {e}");
+        std::process::exit(1);
+    });
+    let tts_ms = t_tts.elapsed().as_secs_f64() * 1000.0;
+
+    if let Some(cp) = chain_path {
+        let kp = key_path.as_deref().map(|k| Ed25519Keypair::load_tkey(Path::new(k)).expect("invalid --key").0);
+        let mut ch = if Path::new(&cp).exists() {
+            ModelChain::load_file(Path::new(&cp)).expect("failed loading .tchain")
+        } else {
+            ModelChain::new(DEFAULT_DIFFICULTY, "bitnet-tryte voice provenance")
+        };
+        let in_sha = hex_encode(&bitnet_tryte::chain::sha256(&wav_in_bytes));
+        let out_sha = hex_encode(&bitnet_tryte::chain::sha256(&wav_out));
+        ch.record_inference_receipt_signed(
+            &format!("voice:{model_spec}+whisper+tts"),
+            &format!("external:voice:{in_sha}"),
+            &format!("audio_in_sha256={in_sha} transcript={transcript}"),
+            &format!("audio_out_sha256={out_sha} reply={reply_clean}"),
+            42,
+            0.0,
+            p_toks,
+            g_toks,
+            kp.as_ref(),
+        );
+        ch.save_file(Path::new(&cp)).expect("failed saving .tchain");
+    }
+
+    term::print_card(
+        &format!("{} {}", term::bold_cyan("bitnet-tryte Voice-to-Voice"), term::dim("· Zero-Crate Whisper STT → LLM → Formant TTS")),
+        &[
+            format!("{} \"{}\" ({:.0} ms STT)", term::dim("Heard  :"), term::cyan(&transcript), stt.mel_ms + stt.encode_ms + stt.decode_ms),
+            format!("{} \"{}\" ({g_toks} tok @ {dec_tps:.1} tok/s)", term::dim("Reply  :"), term::emerald(&reply_clean)),
+            format!("{} {} ({:.1} KiB, {:.2} s, voice={}, {:.1} ms TTS)", term::dim("Spoken :"), term::bold(&out_wav), wav_out.len() as f64 / 1024.0, tts_st.duration_s, tts_st.voice, tts_ms),
         ],
     );
 }
@@ -3304,6 +3510,8 @@ fn main() {
         "models" | "list" => print_presets_table_filtered(args.get(1).map(|s| s.as_str())),
         "vision" | "vlm" => cmd_vision(&args[1..]),
         "transcribe" | "stt" | "whisper" => cmd_transcribe(&args[1..]),
+        "speak" | "tts" => cmd_speak(&args[1..]),
+        "voice" => cmd_voice(&args[1..]),
         "spec" | "speculative" => cmd_spec(&args[1..]),
         "mcp" => cmd_mcp(&args[1..]),
         "rag" => cmd_rag(&args[1..]),

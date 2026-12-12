@@ -16,7 +16,19 @@ A **zero-dependency pure-Rust** (`0` external crates!) 1.58-bit balanced-ternary
   <img src="docs/assets/tchain-trust-anchor.png" alt="bitnet-tryte Trust-Anchored .tchain Provenance & COI/SAB Isolation" width="49%" />
 </p>
 
-## Highlights (`v0.22.0`)
+## Highlights (`v0.23.0`)
+- **Native Zero-Crate Desktop Vulkan GPU Backend + Pure-Rust SPIR-V 1.0 Emitter (`src/vulkan.rs`, `bitnet-tryte bench --gpu`, `bitnet-tryte doctor`)**:
+  - Dynamically loads `vulkan-1.dll` / `libvulkan.so.1` / `libvulkan.1.dylib` via raw OS FFI (**`0` external crates**, no `ash`, `wgpu`, `shaderc`, or `glslc`!) and assembles spec-valid SPIR-V 1.0 compute shaders directly in memory for resident `Q4_32` (`OpBitFieldUExtract`) and `Q8_32` (`OpBitFieldSExtract`) quantized matrix-vector multiply.
+  - Verified live on **`Qualcomm(R) Adreno(TM) X1-85 GPU` (Vulkan 1.3.295)**: **`33.65 GMAC/s` (`0.526 ms`)** on `2560×6912` `Q4_32` and **`26.66 GMAC/s` (`0.246 ms`)** on `2560×2560` `Q4_32` with **`0.00e0` bit-exact error** vs CPU reference!
+- **`3.59×` Faster Fused Multi-Core Browser WASM (`SharedArrayBuffer` + `Atomics`, `src/wasm_api.rs`, `docs/wasm_pool_worker.js`, `docs/multicore_wasm_llm.js`)**:
+  - Added fused `wasm_shard_matvec_multi` (`Q+K+V` & `Gate+Up` sharing 1 `x` Q8 quantization and cutting `Atomics` barriers from `7 -> 4` per layer) plus 0%-CPU idle `Atomics.wait` with hot-path adaptive spin.
+  - Verified live in Chromium (`COI/SAB Isolated`, `0` console errors): **`smollm2-135m`** jumped from `18.6 tok/s` (1T WASM) / `20.2 tok/s` (unfused v0.22) to **`66.7 tok/s` (`3.59×` speedup — matching Browser WebGPU purely on CPU WASM!)**, and **`qwen25-05b-q2k`** (`323 MB`) jumped from `20.3 -> 33.1 tok/s` (`1.63×` faster)!
+- **100% OpenAI Multimodal API Complete: Zero-Crate Formant Speech Synthesizer (`src/tts.rs`) + `POST /v1/audio/speech` + `bitnet-tryte speak` & `voice` (`src/server.rs`, `src/main.rs`, `src/wasm_api.rs`)**:
+  - Pure-Rust Klatt-style 3-formant cascade resonator + Rosenberg glottal pulse + fricative/plosive synthesizer (`22,050 Hz` PCM16 WAV, 6 OpenAI voices: `alloy`, `echo`, `fable`, `onyx`, `nova`, `shimmer`, number normalizer, English G2P lexicon + rules) at **`670.9×` realtime** (`3.07 s` speech in `4.6 ms`!).
+  - **`POST /v1/audio/speech`**: returns `Content-Type: audio/wav` + `X-Bitnet-Tts-Voice`, `X-Bitnet-Tts-Duration-S`, and `X-Tchain-Audio-Sha256` (+ Ed25519 `.tchain` receipt when `--chain` is attached) — completing Chat + Vision + Embeddings + Whisper STT + TTS Speech in one `0`-crate binary!
+  - **`bitnet-tryte voice <prompt.wav> --out reply.wav --chain voice.tchain`**: verified live end-to-end (`761 ms` Whisper STT -> `50.1 tok/s` LLM -> `11.9 ms` Formant TTS -> `VALID` `.tchain` receipt in `0.4 ms`), plus **`wasm_tts_synthesize`** inside `docs/bitnet_tryte.wasm` (`59/59` unit tests passing, `-D warnings`).
+
+### Previous Highlights (`v0.22.0`)
 - **`23.5×` Faster Multi-Session TTFT via LRU Prefix KV-Cache Pool (`src/gguf_model.rs`, `src/server.rs`, `src/main.rs`)**:
   - Added `PrefixKvPool` (4 LRU evaluated KV snapshots) to `bitnet-tryte serve` and persistent Q8 KV reuse across every step of `bitnet-tryte agent`, exposing OpenAI-standard `usage.prompt_tokens_details.cached_tokens` plus `X-Bitnet-Prefix-Cache-Hits` & `X-Bitnet-Prefill-Ms` headers!
   - Verified live on interleaved multi-session requests (`smollm2-135m`, `296` prompt tokens): cold `A1` took **`1,442.2 ms`**, interleaved `B1` used a different system prompt, and returning to `A2` restored **`288/296` (`97.3%`)** cached prefix tokens in **`61.4 ms`** — **`23.5×` faster TTFT** with bit-exact unit-tested logits (`prefix_kv_pool_multi_session_bit_exact`)!
@@ -225,9 +237,14 @@ curl -fsSL https://raw.githubusercontent.com/Blobicue/bitnet-tryte/main/install.
 # Or install directly from crates.io (0 external dependencies!):
 cargo install bitnet-tryte
 
-# Verify hardware SIMD, Tryte-VM parity (27/27), Ed25519 .tchain crypto, and run model benchmarks:
+# Verify hardware SIMD, Vulkan SPIR-V GPU, Tryte-VM parity (27/27), Ed25519 .tchain crypto, and run benchmarks:
 bitnet-tryte doctor
+bitnet-tryte bench --gpu
 bitnet-tryte bench --model smollm2-135m
+
+# Zero-crate Formant TTS (6 OpenAI voices) & complete offline Voice-to-Voice (Whisper STT -> LLM -> TTS -> .tchain):
+bitnet-tryte speak "Hello world. BitNet tryte is online." --voice nova --out hello.wav --play
+bitnet-tryte voice prompt.wav --out reply.wav --model smollm2-135m --voice nova --chain voice.tchain
 
 # Interactive PowerShell / Terminal Control Center (1-key chat, server, .tchain Studio, bench):
 bitnet-tryte ui
@@ -276,7 +293,7 @@ bitnet-tryte chain sync replica.tchain http://127.0.0.1:8090
 # Or launch the OpenAI HTTP/SSE server + embedded Web Chat Workbench at http://127.0.0.1:8080/
 bitnet-tryte serve bitnet-2b --q8-kv
 
-# Or build & test from source (56 unit tests, 0 crates):
+# Or build & test from source (59 unit tests, 0 crates):
 git clone https://github.com/Blobicue/bitnet-tryte && cd bitnet-tryte
 cargo test
 cargo build --release
@@ -295,7 +312,7 @@ If you use `bitnet-tryte` in research or software, please cite the archived Zeno
   author       = {Cruise, Owen},
   title        = {{bitnet-tryte: Zero-Dependency Pure-Rust 1.58-Bit BitNet \& Universal GGUF Inference Engine}},
   year         = {2026},
-  version      = {0.22.0},
+  version      = {0.23.0},
   publisher    = {Zenodo},
   doi          = {10.5281/zenodo.25087354},
   url          = {https://doi.org/10.5281/zenodo.25087354}

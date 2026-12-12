@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "If you use bitnet-tryte in research or software, please cite it as below."
 type: software
 title: "bitnet-tryte: Zero-Dependency Pure-Rust 1.58-Bit BitNet & Universal GGUF Inference Engine"
-version: 0.22.0
+version: 0.23.0
 doi: "10.5281/zenodo.25087354"
 date-released: 2026-12-12
 license: MIT
