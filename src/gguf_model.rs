@@ -2014,6 +2014,7 @@ impl GgufBitnetModel {
     }
 
     /// Compute logits for a single hidden state vector `x_vec` (`len = d_model`) into `dst_logits`.
+    #[allow(dead_code)]
     fn project_hidden_to_logits(&self, x_vec: &[f32], xn_tmp: &mut [f32], dst_logits: &mut [f32], pool: &TmacPool) {
         let d = self.cfg.d_model;
         rms_norm_weighted(x_vec, &self.output_norm, self.cfg.rms_eps, xn_tmp);
@@ -2084,7 +2085,7 @@ impl GgufBitnetModel {
     }
 
     /// Batched forward pass over `tokens` returning argmax greedy next-token predictions for EVERY
-    /// position `0..tokens.len()`.
+    /// position `0..tokens.len()` using ONE batched `lm_head` GEMM (reads `lm_head` weights ONCE!).
     pub fn forward_batch_greedy_preds(
         &self,
         tokens: &[u32],
@@ -2098,16 +2099,47 @@ impl GgufBitnetModel {
             return Vec::new();
         }
         let d = self.cfg.d_model;
+        let v = self.cfg.vocab_size;
         let x = self.forward_batch_hidden(tokens, base_pos, cache, sc, pool);
-        let mut preds = Vec::with_capacity(batch);
-        let mut xn_tmp = vec![0.0f32; d];
+        let mut xn_batch = vec![0.0f32; batch * d];
         for b in 0..batch {
-            self.project_hidden_to_logits(&x[b * d..(b + 1) * d], &mut xn_tmp, &mut sc.logits, pool);
+            rms_norm_weighted(
+                &x[b * d..(b + 1) * d],
+                &self.output_norm,
+                self.cfg.rms_eps,
+                &mut xn_batch[b * d..(b + 1) * d],
+            );
+        }
+        let mut all_logits = vec![0.0f32; batch * v];
+        if let Some(head) = &self.lm_head {
+            pool.linear_gemm_batched(head, &xn_batch, &mut all_logits, batch);
+        } else {
+            match &self.token_embd {
+                EmbeddingTable::Q8(q_emb) => {
+                    pool.gemm_batched_q8_emb(q_emb, &xn_batch, &mut all_logits, batch);
+                }
+                EmbeddingTable::F16(v_emb) => {
+                    for b in 0..batch {
+                        pool.gemv_f16(
+                            v_emb,
+                            v,
+                            d,
+                            &xn_batch[b * d..(b + 1) * d],
+                            &mut all_logits[b * v..(b + 1) * v],
+                        );
+                    }
+                }
+            }
+        }
+        let mut preds = Vec::with_capacity(batch);
+        for b in 0..batch {
+            let row = &all_logits[b * v..(b + 1) * v];
+            // Note: monotonic scaling/softcap (`tanh`) preserves argmax identically!
             let mut best_i = 0usize;
             let mut best_v = f32::NEG_INFINITY;
-            for (i, &v) in sc.logits.iter().enumerate() {
-                if v > best_v {
-                    best_v = v;
+            for (i, &val) in row.iter().enumerate() {
+                if val > best_v {
+                    best_v = val;
                     best_i = i;
                 }
             }
@@ -2117,8 +2149,8 @@ impl GgufBitnetModel {
     }
 
     /// Mathematically exact greedy Speculative Decoding: drafts `lookahead` tokens per round with
-    /// `draft` and verifies all `lookahead + 1` positions in ONE batched GEMM forward pass of `self`,
-    /// with lazy early-exit LM-head projection (avoids projecting rejected tail positions!).
+    /// `draft` and verifies all `lookahead + 1` positions in ONE batched GEMM forward pass + ONE
+    /// batched `lm_head` GEMM pass of `self` (reads `lm_head` DRAM ONCE per round!).
     pub fn speculative_generate_greedy(
         &self,
         draft: &GgufBitnetModel,
@@ -2129,12 +2161,10 @@ impl GgufBitnetModel {
         mut on_token: impl FnMut(&str),
     ) -> SpeculativeStats {
         let k = lookahead.clamp(1, 12);
-        let d = self.cfg.d_model;
         let mut t_cache = GgufKvCache::new_with_mode(self.cfg.n_layers, KvQuantMode::Q8);
         let mut d_cache = GgufKvCache::new_with_mode(draft.cfg.n_layers, KvQuantMode::Q8);
         let mut t_sc = ForwardScratch::new(&self.cfg);
         let mut d_sc = ForwardScratch::new(&draft.cfg);
-        let mut xn_tmp = vec![0.0f32; d];
 
         self.prefill_incremental(prompt_ids, &mut t_cache, &mut t_sc, pool);
         draft.prefill_incremental(prompt_ids, &mut d_cache, &mut d_sc, pool);
@@ -2192,18 +2222,17 @@ impl GgufBitnetModel {
             }
             total_draft += draft_toks.len();
 
-            // 2. Verify `[cur_tok, draft_0, ..., draft_{m-1}]` in ONE batched GEMM forward pass on target!
+            // 2. Verify `[cur_tok, draft_0, ..., draft_{m-1}]` in ONE batched GEMM + ONE batched lm_head GEMM!
             let mut verify_in = Vec::with_capacity(1 + draft_toks.len());
             verify_in.push(cur_tok);
             verify_in.extend_from_slice(&draft_toks);
-            let hidden = self.forward_batch_hidden(&verify_in, base_pos, &mut t_cache, &mut t_sc, pool);
+            let target_preds = self.forward_batch_greedy_preds(&verify_in, base_pos, &mut t_cache, &mut t_sc, pool);
 
-            // 3. Lazy LM-head projection: accept exact matching prefix and stop immediately on first mismatch!
+            // 3. Accept exact matching prefix + target's bonus/correction token
             let mut n_acc = 0usize;
-            self.project_hidden_to_logits(&hidden[0..d], &mut xn_tmp, &mut t_sc.logits, pool);
-            let mut next_tok = greedy(&t_sc.logits);
+            let mut next_tok = target_preds[0];
             for j in 0..draft_toks.len() {
-                if next_tok == draft_toks[j] {
+                if target_preds[j] == draft_toks[j] {
                     let tok = draft_toks[j];
                     n_acc += 1;
                     accepted_draft += 1;
@@ -2215,18 +2244,12 @@ impl GgufBitnetModel {
                     on_token(&pc);
                     text.push_str(&pc);
                     generated_ids.push(tok);
+                    next_tok = target_preds[j + 1];
                     if generated_ids.len() >= max_tokens {
                         break;
                     }
-                    // Only project bonus/next position after confirming draft_toks[j] matched!
-                    self.project_hidden_to_logits(
-                        &hidden[(j + 1) * d..(j + 2) * d],
-                        &mut xn_tmp,
-                        &mut t_sc.logits,
-                        pool,
-                    );
-                    next_tok = greedy(&t_sc.logits);
                 } else {
+                    next_tok = target_preds[j];
                     break;
                 }
             }

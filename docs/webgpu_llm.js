@@ -2105,6 +2105,401 @@ fn main(
     }
   }
 
+  // ==========================================================================
+  // WebGPU WGSL SigLIP / CLIP Vision Encoder (Sub-Second Browser Vision!)
+  // ==========================================================================
+
+  const WGSL_VIS_LN = /* wgsl */ `
+    struct VisLnCfg { n_seq: u32, d: u32, eps: f32, pad: u32 };
+    @group(0) @binding(0) var<storage, read> x_in: array<f32>;
+    @group(0) @binding(1) var<storage, read> w: array<f32>;
+    @group(0) @binding(2) var<storage, read> b: array<f32>;
+    @group(0) @binding(3) var<storage, read_write> x_out: array<f32>;
+    @group(0) @binding(4) var<uniform> cfg: VisLnCfg;
+    var<workgroup> sm: array<f32, 64>;
+    var<workgroup> sv: array<f32, 64>;
+
+    @compute @workgroup_size(64)
+    fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+      let tok = wid.x;
+      let tid = lid.x;
+      let d = cfg.d;
+      let base = tok * d;
+      var s: f32 = 0.0;
+      for (var i: u32 = tid; i < d; i += 64u) {
+        s += x_in[base + i];
+      }
+      sm[tid] = s;
+      workgroupBarrier();
+      for (var st: u32 = 32u; st > 0u; st >>= 1u) {
+        if (tid < st) { sm[tid] += sm[tid + st]; }
+        workgroupBarrier();
+      }
+      let mean = sm[0] / f32(d);
+      var v: f32 = 0.0;
+      for (var i: u32 = tid; i < d; i += 64u) {
+        let diff = x_in[base + i] - mean;
+        v += diff * diff;
+      }
+      sv[tid] = v;
+      workgroupBarrier();
+      for (var st: u32 = 32u; st > 0u; st >>= 1u) {
+        if (tid < st) { sv[tid] += sv[tid + st]; }
+        workgroupBarrier();
+      }
+      let inv_std = inverseSqrt(sv[0] / f32(d) + cfg.eps);
+      for (var i: u32 = tid; i < d; i += 64u) {
+        x_out[base + i] = (x_in[base + i] - mean) * inv_std * w[i] + b[i];
+      }
+    }
+  `;
+
+  const WGSL_VIS_GEMM_Q8 = /* wgsl */ `
+    struct VisGemmCfg {
+      rows: u32, cols: u32, bpr: u32, n_seq: u32,
+      flags: u32, p0: u32, p1: u32, p2: u32,
+    };
+    @group(0) @binding(0) var<storage, read> qs: array<u32>;
+    @group(0) @binding(1) var<storage, read> sc: array<f32>;
+    @group(0) @binding(2) var<storage, read> x_in: array<f32>;
+    @group(0) @binding(3) var<storage, read> bias: array<f32>;
+    @group(0) @binding(4) var<storage, read_write> y_out: array<f32>;
+    @group(0) @binding(5) var<uniform> cfg: VisGemmCfg;
+
+    @compute @workgroup_size(16, 4)
+    fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+      let row = gid.x;
+      let tok = gid.y;
+      if (row >= cfg.rows || tok >= cfg.n_seq) { return; }
+      let bpr = cfg.bpr;
+      let x_base = tok * cfg.cols;
+      let s_base = row * bpr;
+      var acc: f32 = 0.0;
+      for (var blk: u32 = 0u; blk < bpr; blk += 1u) {
+        let scale = sc[s_base + blk];
+        let w_base = (s_base + blk) * 8u;
+        let c0 = x_base + blk * 32u;
+        var bsum: f32 = 0.0;
+        for (var j: u32 = 0u; j < 8u; j += 1u) {
+          let word = i32(qs[w_base + j]);
+          let q0 = f32(extractBits(word, 0u, 8u));
+          let q1 = f32(extractBits(word, 8u, 8u));
+          let q2 = f32(extractBits(word, 16u, 8u));
+          let q3 = f32(extractBits(word, 24u, 8u));
+          let xi = c0 + j * 4u;
+          bsum += q0 * x_in[xi] + q1 * x_in[xi + 1u] + q2 * x_in[xi + 2u] + q3 * x_in[xi + 3u];
+        }
+        acc += bsum * scale;
+      }
+      var v = acc + bias[row];
+      if ((cfg.flags & 2u) != 0u) {
+        let inner = 0.79788456 * (v + 0.044715 * v * v * v);
+        v = 0.5 * v * (1.0 + tanh(clamp(inner, -15.0, 15.0)));
+      } else if ((cfg.flags & 4u) != 0u) {
+        v = v / (1.0 + exp(clamp(-1.702 * v, -40.0, 40.0)));
+      }
+      let out_idx = tok * cfg.rows + row;
+      if ((cfg.flags & 1u) != 0u) {
+        y_out[out_idx] = y_out[out_idx] + v;
+      } else {
+        y_out[out_idx] = v;
+      }
+    }
+  `;
+
+  const WGSL_VIS_BI_ATTN = /* wgsl */ `
+    struct VisAttnCfg {
+      n_seq: u32, d: u32, n_heads: u32, head_dim: u32,
+      scale: f32, p0: u32, p1: u32, p2: u32,
+    };
+    @group(0) @binding(0) var<storage, read> q_buf: array<f32>;
+    @group(0) @binding(1) var<storage, read> k_buf: array<f32>;
+    @group(0) @binding(2) var<storage, read> v_buf: array<f32>;
+    @group(0) @binding(3) var<storage, read_write> out_buf: array<f32>;
+    @group(0) @binding(4) var<uniform> cfg: VisAttnCfg;
+    var<workgroup> s_dot: array<f32, 64>;
+
+    @compute @workgroup_size(64)
+    fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+      let ti = wid.x;
+      let h = wid.y;
+      let tid = lid.x;
+      let hd = cfg.head_dim;
+      let d = cfg.d;
+      let h_off = h * hd;
+      let c0 = tid;
+      let c1 = tid + 64u;
+      let q_base = ti * d + h_off;
+      let q0 = select(0.0, q_buf[q_base + c0], c0 < hd);
+      let q1 = select(0.0, q_buf[q_base + c1], c1 < hd);
+      var m: f32 = -1e30;
+      var l: f32 = 0.0;
+      var a0: f32 = 0.0;
+      var a1: f32 = 0.0;
+      for (var tj: u32 = 0u; tj < cfg.n_seq; tj += 1u) {
+        let kv_base = tj * d + h_off;
+        let k0 = select(0.0, k_buf[kv_base + c0], c0 < hd);
+        let k1 = select(0.0, k_buf[kv_base + c1], c1 < hd);
+        s_dot[tid] = q0 * k0 + q1 * k1;
+        workgroupBarrier();
+        for (var st: u32 = 32u; st > 0u; st >>= 1u) {
+          if (tid < st) { s_dot[tid] += s_dot[tid + st]; }
+          workgroupBarrier();
+        }
+        let score = s_dot[0] * cfg.scale;
+        workgroupBarrier();
+        let m_new = max(m, score);
+        let alpha = exp(m - m_new);
+        let p = exp(score - m_new);
+        l = l * alpha + p;
+        m = m_new;
+        let v0 = select(0.0, v_buf[kv_base + c0], c0 < hd);
+        let v1 = select(0.0, v_buf[kv_base + c1], c1 < hd);
+        a0 = a0 * alpha + p * v0;
+        a1 = a1 * alpha + p * v1;
+      }
+      let inv_l = 1.0 / max(l, 1e-12);
+      if (c0 < hd) { out_buf[q_base + c0] = a0 * inv_l; }
+      if (c1 < hd) { out_buf[q_base + c1] = a1 * inv_l; }
+    }
+  `;
+
+  class WebGpuVisionEncoder {
+    constructor(device) {
+      this.device = device;
+      this.buffers = [];
+      this.layers = [];
+      this.pipelines = null;
+      this.meta = null;
+      this.vramBytes = 0;
+    }
+
+    _track(buf) {
+      this.buffers.push(buf);
+      this.vramBytes += buf.size;
+      return buf;
+    }
+
+    _upload(typedArr, usage) {
+      const byteLen = Math.max(16, (typedArr.byteLength + 3) & ~3);
+      const buf = this._track(this.device.createBuffer({
+        size: byteLen,
+        usage: usage || (GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST),
+      }));
+      this.device.queue.writeBuffer(buf, 0, typedArr.buffer, typedArr.byteOffset, typedArr.byteLength);
+      return buf;
+    }
+
+    _makeBuf(byteLen, usage) {
+      const aligned = Math.max(16, (byteLen + 3) & ~3);
+      return this._track(this.device.createBuffer({
+        size: aligned,
+        usage: usage || (GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST),
+      }));
+    }
+
+    async loadFromWasm(wasm, readJsonFn) {
+      this.destroy();
+      wasm.wasm_vision_status();
+      const meta = readJsonFn();
+      if (!meta.loaded) throw new Error('no vision model loaded in WASM');
+      const headDim = Math.floor(meta.d_model / meta.n_heads);
+      if (headDim > 128) throw new Error('vision head_dim > 128 unsupported on WebGPU');
+      this.meta = meta;
+
+      const d = this.device;
+      d.pushErrorScope('validation');
+      const mk = (code) => d.createComputePipeline({
+        layout: 'auto',
+        compute: { module: d.createShaderModule({ code }), entryPoint: 'main' },
+      });
+      this.pipelines = {
+        ln: mk(WGSL_VIS_LN),
+        gemm: mk(WGSL_VIS_GEMM_Q8),
+        attn: mk(WGSL_VIS_BI_ATTN),
+      };
+      const err = await d.popErrorScope();
+      if (err) throw new Error('Vision WGSL validation error: ' + err.message);
+
+      const uploadMat = (li, slot) => {
+        wasm.wasm_vision_stage_layer_q8(li, slot);
+        const info = readJsonFn();
+        if (info.error) throw new Error(info.error);
+        const qs = new Uint32Array(wasm.memory.buffer, wasm.wasm_gpu_u32_ptr(), wasm.wasm_gpu_u32_len());
+        const sc = new Float32Array(wasm.memory.buffer, wasm.wasm_gpu_f32_ptr(), wasm.wasm_gpu_f32_len());
+        return { rows: info.rows, cols: info.cols, bpr: info.cols / 32, qsBuf: this._upload(qs), scBuf: this._upload(sc) };
+      };
+      const uploadVec = (li, kind) => {
+        const len = wasm.wasm_vision_stage_layer_vec(li, kind);
+        const v = new Float32Array(wasm.memory.buffer, wasm.wasm_gpu_f32_ptr(), len);
+        return this._upload(v);
+      };
+
+      this.patchMat = null;
+      this.patchB = null;
+      this.posEmb = null;
+      if (meta.gpu_patch_conv) {
+        this.patchMat = uploadMat(0, 6);
+        this.patchB = uploadVec(0, 10);
+        const posLen = wasm.wasm_vision_stage_layer_vec(0, 11);
+        const posView = new Float32Array(wasm.memory.buffer, wasm.wasm_gpu_f32_ptr(), posLen);
+        this.posEmb = this._upload(posView, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC);
+      }
+
+      for (let li = 0; li < meta.layers; li++) {
+        this.layers.push({
+          ln1W: uploadVec(li, 0),
+          ln1B: uploadVec(li, 1),
+          wq: uploadMat(li, 0), bq: uploadVec(li, 2),
+          wk: uploadMat(li, 1), bk: uploadVec(li, 3),
+          wv: uploadMat(li, 2), bv: uploadVec(li, 4),
+          wo: uploadMat(li, 3), bo: uploadVec(li, 5),
+          ln2W: uploadVec(li, 6),
+          ln2B: uploadVec(li, 7),
+          fc1: uploadMat(li, 4), b1: uploadVec(li, 8),
+          fc2: uploadMat(li, 5), b2: uploadVec(li, 9),
+        });
+      }
+      return { vramBytes: this.vramBytes, layers: meta.layers };
+    }
+
+    async encodePatches(xFlatF32, nSeq, isRawPatches) {
+      const m = this.meta;
+      const d = m.d_model;
+      const dFf = m.d_ff;
+      const headDim = Math.floor(d / m.n_heads);
+      const dev = this.device;
+      const tmpBufs = [];
+      const mkTmp = (bytes, usage) => {
+        const b = dev.createBuffer({ size: Math.max(16, (bytes + 3) & ~3), usage });
+        tmpBufs.push(b);
+        return b;
+      };
+      const mkUni = (u32List, f32Patch) => {
+        const ab = new ArrayBuffer(u32List.length * 4);
+        const u = new Uint32Array(ab);
+        for (let i = 0; i < u32List.length; i++) u[i] = u32List[i] >>> 0;
+        if (f32Patch) {
+          const f = new Float32Array(ab);
+          for (const [idx, val] of f32Patch) f[idx] = val;
+        }
+        const b = mkTmp(ab.byteLength, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+        dev.queue.writeBuffer(b, 0, ab);
+        return b;
+      };
+
+      const stUsage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
+      const xBuf = mkTmp(nSeq * d * 4, stUsage);
+      const xnBuf = mkTmp(nSeq * d * 4, GPUBufferUsage.STORAGE);
+      const qBuf = mkTmp(nSeq * d * 4, GPUBufferUsage.STORAGE);
+      const kBuf = mkTmp(nSeq * d * 4, GPUBufferUsage.STORAGE);
+      const vBuf = mkTmp(nSeq * d * 4, GPUBufferUsage.STORAGE);
+      const attnBuf = mkTmp(nSeq * d * 4, GPUBufferUsage.STORAGE);
+      const ffnBuf = mkTmp(nSeq * dFf * 4, GPUBufferUsage.STORAGE);
+      const readBuf = mkTmp(nSeq * d * 4, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
+      let rawPatchBuf = null;
+      if (isRawPatches && this.patchMat && this.posEmb) {
+        rawPatchBuf = mkTmp(xFlatF32.byteLength, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
+        dev.queue.writeBuffer(rawPatchBuf, 0, xFlatF32.buffer, xFlatF32.byteOffset, xFlatF32.byteLength);
+      } else {
+        dev.queue.writeBuffer(xBuf, 0, xFlatF32.buffer, xFlatF32.byteOffset, nSeq * d * 4);
+      }
+
+      const lnUni = mkUni([nSeq, d, 0, 0], [[2, m.ln_eps]]);
+      const attnUni = mkUni([nSeq, d, m.n_heads, headDim, 0, 0, 0, 0], [[4, 1.0 / Math.sqrt(headDim)]]);
+      const actFlag = m.use_gelu ? 2 : 4;
+
+      const enc = dev.createCommandEncoder();
+      const runLn = (wBuf, bBuf) => {
+        const bg = dev.createBindGroup({
+          layout: this.pipelines.ln.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: xBuf } },
+            { binding: 1, resource: { buffer: wBuf } },
+            { binding: 2, resource: { buffer: bBuf } },
+            { binding: 3, resource: { buffer: xnBuf } },
+            { binding: 4, resource: { buffer: lnUni } },
+          ],
+        });
+        const p = enc.beginComputePass();
+        p.setPipeline(this.pipelines.ln);
+        p.setBindGroup(0, bg);
+        p.dispatchWorkgroups(nSeq);
+        p.end();
+      };
+      const runGemm = (mat, biasBuf, inBuf, outBuf, flags) => {
+        const u = mkUni([mat.rows, mat.cols, mat.bpr, nSeq, flags, 0, 0, 0]);
+        const bg = dev.createBindGroup({
+          layout: this.pipelines.gemm.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: mat.qsBuf } },
+            { binding: 1, resource: { buffer: mat.scBuf } },
+            { binding: 2, resource: { buffer: inBuf } },
+            { binding: 3, resource: { buffer: biasBuf } },
+            { binding: 4, resource: { buffer: outBuf } },
+            { binding: 5, resource: { buffer: u } },
+          ],
+        });
+        const p = enc.beginComputePass();
+        p.setPipeline(this.pipelines.gemm);
+        p.setBindGroup(0, bg);
+        p.dispatchWorkgroups(Math.ceil(mat.rows / 16), Math.ceil(nSeq / 4));
+        p.end();
+      };
+
+      if (rawPatchBuf) {
+        enc.copyBufferToBuffer(this.posEmb, 0, xBuf, 0, nSeq * d * 4);
+        runGemm(this.patchMat, this.patchB, rawPatchBuf, xBuf, 1);
+      }
+
+      const attnBg = dev.createBindGroup({
+        layout: this.pipelines.attn.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: qBuf } },
+          { binding: 1, resource: { buffer: kBuf } },
+          { binding: 2, resource: { buffer: vBuf } },
+          { binding: 3, resource: { buffer: attnBuf } },
+          { binding: 4, resource: { buffer: attnUni } },
+        ],
+      });
+
+      for (const L of this.layers) {
+        runLn(L.ln1W, L.ln1B);
+        runGemm(L.wq, L.bq, xnBuf, qBuf, 0);
+        runGemm(L.wk, L.bk, xnBuf, kBuf, 0);
+        runGemm(L.wv, L.bv, xnBuf, vBuf, 0);
+        const ap = enc.beginComputePass();
+        ap.setPipeline(this.pipelines.attn);
+        ap.setBindGroup(0, attnBg);
+        ap.dispatchWorkgroups(nSeq, m.n_heads);
+        ap.end();
+        runGemm(L.wo, L.bo, attnBuf, xBuf, 1);
+        runLn(L.ln2W, L.ln2B);
+        runGemm(L.fc1, L.b1, xnBuf, ffnBuf, actFlag);
+        runGemm(L.fc2, L.b2, ffnBuf, xBuf, 1);
+      }
+      enc.copyBufferToBuffer(xBuf, 0, readBuf, 0, nSeq * d * 4);
+      dev.queue.submit([enc.finish()]);
+      await readBuf.mapAsync(GPUMapMode.READ);
+      const out = new Float32Array(readBuf.getMappedRange()).slice();
+      readBuf.unmap();
+      for (const b of tmpBufs) {
+        try { b.destroy(); } catch (_) {}
+      }
+      return out;
+    }
+
+    destroy() {
+      for (const b of this.buffers) {
+        try { b.destroy(); } catch (_) {}
+      }
+      this.buffers = [];
+      this.layers = [];
+      this.vramBytes = 0;
+    }
+  }
+
   globalScope.WebGpuLlmEngine = WebGpuLlmEngine;
+  globalScope.WebGpuVisionEncoder = WebGpuVisionEncoder;
   globalScope.sampleTokenJs = sampleTokenJs;
 })(typeof self !== 'undefined' ? self : globalThis);

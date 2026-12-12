@@ -5,7 +5,8 @@
 //! workspace search, and exact calculator as native MCP tools for Antigravity,
 //! Claude Code, Cursor, and VS Code — with 0 external crates.
 
-use crate::chain::ModelChain;
+use crate::chain::{hex_encode, sha256, ModelChain};
+use crate::ed25519::Ed25519Keypair;
 use crate::gguf_model::{
     sample_token, ForwardScratch, GgufBitnetModel, GgufKvCache, KvQuantMode, LoadOptions,
     SamplerConfig,
@@ -23,6 +24,8 @@ use std::path::{Path, PathBuf};
 pub struct McpContext {
     pub root_dir: PathBuf,
     pub vault_path: Option<PathBuf>,
+    pub chain_path: Option<PathBuf>,
+    pub signing_key: Option<Ed25519Keypair>,
     pub model_spec: String,
     pub whisper_path: Option<PathBuf>,
     pub threads: usize,
@@ -45,6 +48,8 @@ impl McpContext {
         Self {
             root_dir,
             vault_path,
+            chain_path: None,
+            signing_key: None,
             model_spec,
             whisper_path,
             threads: t,
@@ -54,6 +59,47 @@ impl McpContext {
             loaded_whisper: None,
             loaded_vision: None,
         }
+    }
+
+    pub fn with_provenance(mut self, chain_path: Option<PathBuf>, signing_key: Option<Ed25519Keypair>) -> Self {
+        self.chain_path = chain_path;
+        self.signing_key = signing_key;
+        self
+    }
+
+    fn record_provenance(
+        &self,
+        model_id: &str,
+        prompt_desc: &str,
+        output_text: &str,
+        in_tokens: usize,
+        out_tokens: usize,
+    ) -> Option<String> {
+        let cp = self.chain_path.as_ref()?;
+        let mut chain = if cp.exists() {
+            ModelChain::load_file(cp).unwrap_or_else(|_| ModelChain::new(4, "bitnet-tryte mcp provenance"))
+        } else {
+            ModelChain::new(4, "bitnet-tryte mcp provenance")
+        };
+        let merkle = format!("external:{}", hex_encode(&sha256(model_id.as_bytes())));
+        let rc = chain.record_inference_receipt_signed(
+            model_id,
+            &merkle,
+            prompt_desc,
+            output_text,
+            0,
+            0.0,
+            in_tokens,
+            out_tokens,
+            self.signing_key.as_ref(),
+        );
+        chain.save_file(cp).ok()?;
+        Some(format!(
+            " | .tchain blk #{} ({}.., Ed25519={})",
+            rc.block_height,
+            &rc.block_hash[..12],
+            rc.signature.is_some()
+        ))
     }
 
     fn ensure_llm(&mut self) -> Result<&GgufBitnetModel, String> {
@@ -329,7 +375,10 @@ fn dispatch_tool_call(name: &str, args: &JsonValue, ctx: &mut McpContext) -> Res
             } else {
                 resolve_safe_path(&ctx.root_dir, img_rel)?
             };
-            let img = RgbImage::load_file(&img_path)?;
+            let img_bytes = std::fs::read(&img_path)
+                .map_err(|e| format!("failed to read image '{}': {e}", img_path.display()))?;
+            let img_sha = hex_encode(&sha256(&img_bytes));
+            let img = RgbImage::decode_bytes(&img_bytes)?;
             let _ = ctx.ensure_vision()?;
             let (vis, lm) = ctx.loaded_vision.as_ref().unwrap();
             let (vis_embs, n_vis, _dim) = vis.encode_image(&img, &ctx.pool);
@@ -352,12 +401,14 @@ fn dispatch_tool_call(name: &str, args: &JsonValue, ctx: &mut McpContext) -> Res
             let mut pos = cache.tokens.len();
             let mut next_tok = sample_token(&sc.logits, &recent, &sampler, &mut rng);
             let mut answer = String::new();
+            let mut gen_n = 0usize;
             for step in 0..max_tokens {
                 if lm.tokenizer.is_stop_token(next_tok) {
                     break;
                 }
                 answer.push_str(&lm.tokenizer.decode_token(next_tok));
                 recent.push(next_tok);
+                gen_n += 1;
                 if step + 1 >= max_tokens {
                     break;
                 }
@@ -366,7 +417,17 @@ fn dispatch_tool_call(name: &str, args: &JsonValue, ctx: &mut McpContext) -> Res
                 let ws = recent.len().saturating_sub(64);
                 next_tok = sample_token(&sc.logits, &recent[ws..], &sampler, &mut rng);
             }
-            Ok(answer.trim().to_string())
+            let trimmed = answer.trim().to_string();
+            let prov = ctx
+                .record_provenance(
+                    "smolvlm-256m",
+                    &format!("image_sha256:{img_sha} | {question}"),
+                    &trimmed,
+                    prefix_ids.len() + n_vis + suffix_ids.len(),
+                    gen_n,
+                )
+                .unwrap_or_default();
+            Ok(format!("{trimmed}\n[image_sha256={}..{prov}]", &img_sha[..16]))
         }
         "transcribe_wav" => {
             let wav_rel = args
@@ -380,12 +441,22 @@ fn dispatch_tool_call(name: &str, args: &JsonValue, ctx: &mut McpContext) -> Res
             };
             let wav_bytes = std::fs::read(&wav_path)
                 .map_err(|e| format!("failed to read WAV '{}': {e}", wav_path.display()))?;
+            let audio_sha = hex_encode(&sha256(&wav_bytes));
             let _ = ctx.ensure_whisper()?;
             let whisper = ctx.loaded_whisper.as_ref().unwrap();
             let res = whisper.transcribe_wav_bytes(&wav_bytes, &ctx.pool)?;
+            let prov = ctx
+                .record_provenance(
+                    "whisper-tiny.en",
+                    &format!("audio_sha256:{audio_sha} ({:.2}s)", res.audio_sec),
+                    &res.text,
+                    (res.audio_sec * 100.0) as usize,
+                    res.tokens.len(),
+                )
+                .unwrap_or_default();
             Ok(format!(
-                "{}\n[audio={:.2}s | encode={:.0}ms | decode={:.0}ms | tokens={}]",
-                res.text, res.audio_sec, res.encode_ms, res.decode_ms, res.tokens.len()
+                "{}\n[audio={:.2}s | encode={:.0}ms | decode={:.0}ms | tokens={} | audio_sha256={}..{prov}]",
+                res.text, res.audio_sec, res.encode_ms, res.decode_ms, res.tokens.len(), &audio_sha[..16]
             ))
         }
         other => Err(format!("unknown MCP tool '{other}'")),
@@ -445,6 +516,40 @@ pub fn handle_mcp_message(raw_json: &str, ctx: &mut McpContext) -> Option<String
         other => jsonrpc_err(id, -32601, &format!("Method not found: {other}")),
     };
     Some(response)
+}
+
+/// Generate ready-to-paste MCP client configuration JSON for Antigravity, Claude Desktop,
+/// Cursor, and VS Code (`bitnet-tryte mcp config`).
+pub fn format_mcp_client_config(
+    exe_path: &Path,
+    root_dir: &Path,
+    vault_path: Option<&Path>,
+    chain_path: Option<&Path>,
+    key_path: Option<&Path>,
+) -> String {
+    let mut args_list = vec![
+        "mcp".to_string(),
+        "--dir".to_string(),
+        root_dir.display().to_string(),
+    ];
+    if let Some(vp) = vault_path {
+        args_list.push("--vault".into());
+        args_list.push(vp.display().to_string());
+    }
+    if let Some(cp) = chain_path {
+        args_list.push("--chain".into());
+        args_list.push(cp.display().to_string());
+    }
+    if let Some(kp) = key_path {
+        args_list.push("--key".into());
+        args_list.push(kp.display().to_string());
+    }
+    let args_json: Vec<String> = args_list.iter().map(|a| json_escape(a)).collect();
+    format!(
+        "{{\n  \"mcpServers\": {{\n    \"bitnet-tryte\": {{\n      \"command\": {},\n      \"args\": [{}]\n    }}\n  }}\n}}",
+        json_escape(&exe_path.display().to_string()),
+        args_json.join(", ")
+    )
 }
 
 /// Run the zero-dependency JSON-RPC 2.0 MCP server over `stdin`/`stdout`.

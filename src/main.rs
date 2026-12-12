@@ -24,7 +24,7 @@ use bitnet_tryte::hub::{
     print_presets_table_filtered, pull_preset, resolve_model_arg, PRESETS,
 };
 use bitnet_tryte::json::{parse_json, JsonObjectState};
-use bitnet_tryte::mcp::{run_mcp_stdio, McpContext};
+use bitnet_tryte::mcp::{format_mcp_client_config, run_mcp_stdio, McpContext};
 use bitnet_tryte::rag::{
     agent_allowed_tools, agent_system_prompt, execute_agent_tool, RagIndex,
 };
@@ -631,6 +631,7 @@ fn cmd_serve(args: &[String]) {
     let mut chain_path: Option<std::path::PathBuf> = None;
     let mut key_path: Option<std::path::PathBuf> = None;
     let mut mmproj_arg: Option<String> = None;
+    let mut whisper_path: Option<std::path::PathBuf> = None;
     let mut default_system = "You are a helpful, concise AI assistant.".to_string();
     let mut i = 0;
     while i < args.len() {
@@ -640,6 +641,7 @@ fn cmd_serve(args: &[String]) {
             "--chain" if i + 1 < args.len() => { chain_path = Some(std::path::PathBuf::from(&args[i + 1])); i += 2; }
             "--key" if i + 1 < args.len() => { key_path = Some(std::path::PathBuf::from(&args[i + 1])); i += 2; }
             "--mmproj" if i + 1 < args.len() => { mmproj_arg = Some(args[i + 1].clone()); i += 2; }
+            "--whisper" if i + 1 < args.len() => { whisper_path = Some(std::path::PathBuf::from(&args[i + 1])); i += 2; }
             "--q8-head" => { q8_head_override = Some(true); i += 1; }
             "--f16-head" => { q8_head_override = Some(false); i += 1; }
             "--q8-kv" => { kv_mode = KvQuantMode::Q8; i += 1; }
@@ -698,6 +700,7 @@ fn cmd_serve(args: &[String]) {
             chain_path,
             signing_key,
             mmproj_path,
+            whisper_path,
             default_system,
             load_ms,
         },
@@ -2084,6 +2087,8 @@ fn cmd_vision(args: &[String]) {
     let mut mmproj_spec: Option<String> = None;
     let mut max_tokens = 128usize;
     let mut threads = default_threads();
+    let mut chain_path: Option<String> = None;
+    let mut key_path: Option<String> = None;
 
     let mut i = 1;
     if i < args.len() && !args[i].starts_with("--") {
@@ -2097,11 +2102,18 @@ fn cmd_vision(args: &[String]) {
             "--prompt" | "-p" if i + 1 < args.len() => { question = args[i + 1].clone(); i += 2; }
             "--max-tokens" if i + 1 < args.len() => { max_tokens = args[i + 1].parse().unwrap_or(128); i += 2; }
             "--threads" if i + 1 < args.len() => { threads = args[i + 1].parse().unwrap_or(threads); i += 2; }
+            "--chain" if i + 1 < args.len() => { chain_path = Some(args[i + 1].clone()); i += 2; }
+            "--key" if i + 1 < args.len() => { key_path = Some(args[i + 1].clone()); i += 2; }
             _ => { i += 1; }
         }
     }
 
-    let img = match RgbImage::load_file(img_path) {
+    let img_raw = match std::fs::read(img_path) {
+        Ok(b) => b,
+        Err(e) => { eprintln!("Image read error: {e}"); std::process::exit(1); }
+    };
+    let img_sha = hex_encode(&bitnet_tryte::chain::sha256(&img_raw));
+    let img = match RgbImage::decode_bytes(&img_raw) {
         Ok(im) => im,
         Err(e) => { eprintln!("Image decode error: {e}"); std::process::exit(1); }
     };
@@ -2183,6 +2195,7 @@ fn cmd_vision(args: &[String]) {
     term::print_divider("Vision Answer");
     let t_dec = Instant::now();
     let mut generated = 0usize;
+    let mut full_answer = String::new();
     for step in 0..max_tokens {
         if model.tokenizer.is_stop_token(next_tok) {
             break;
@@ -2190,6 +2203,7 @@ fn cmd_vision(args: &[String]) {
         let piece = model.tokenizer.decode_token(next_tok);
         print!("{piece}");
         let _ = io::stdout().flush();
+        full_answer.push_str(&piece);
         recent.push(next_tok);
         generated += 1;
         if step + 1 >= max_tokens {
@@ -2202,10 +2216,46 @@ fn cmd_vision(args: &[String]) {
     }
     let dec_s = t_dec.elapsed().as_secs_f64().max(1e-6);
     println!("\n{}", term::dim(&format!(
-        "[Vision · enc {enc_ms:.0} ms · prefill {total_pre} tok in {pre_ms:.0} ms ({:.0} tok/s) · decode {generated} tok ({:.1} tok/s)]",
+        "[Vision · enc {enc_ms:.0} ms · prefill {total_pre} tok in {pre_ms:.0} ms ({:.0} tok/s) · decode {generated} tok ({:.1} tok/s) · img_sha256={}..]",
         total_pre as f64 / (pre_ms / 1000.0).max(1e-6),
-        generated as f64 / dec_s
+        generated as f64 / dec_s,
+        &img_sha[..14]
     )));
+    if let Some(cp) = chain_path {
+        let p = Path::new(&cp);
+        let mut chain = if p.exists() {
+            ModelChain::load_file(p).unwrap_or_else(|_| ModelChain::new(4, "bitnet-tryte multimodal ledger"))
+        } else {
+            ModelChain::new(4, "bitnet-tryte multimodal ledger")
+        };
+        let kp = key_path
+            .as_deref()
+            .and_then(|k| Ed25519Keypair::load_tkey(Path::new(k)).ok().map(|(kp, _)| kp));
+        let merkle = format!("external:{}", hex_encode(&bitnet_tryte::chain::sha256(model_spec.as_bytes())));
+        let rcpt = chain.record_inference_receipt_signed(
+            &model_spec,
+            &merkle,
+            &format!("image_sha256:{img_sha} | {question}"),
+            full_answer.trim(),
+            42,
+            0.0,
+            total_pre,
+            generated,
+            kp.as_ref(),
+        );
+        if let Err(e) = chain.save_file(p) {
+            eprintln!("Warning: could not save .tchain provenance receipt: {e}");
+        } else {
+            println!(
+                "{} Recorded Vision provenance blk #{} -> {} (img_sha256={}.., Ed25519={})",
+                term::emerald("✓"),
+                rcpt.block_height,
+                cp,
+                &img_sha[..14],
+                kp.is_some()
+            );
+        }
+    }
 }
 
 fn cmd_rag(args: &[String]) {
@@ -2782,18 +2832,22 @@ fn cmd_spec(args: &[String]) {
 fn cmd_transcribe(args: &[String]) {
     if args.is_empty() {
         eprintln!(
-            "Usage: bitnet-tryte transcribe <audio.wav> [--model path/ggml-tiny.en-q8_0.bin] [--threads N]"
+            "Usage: bitnet-tryte transcribe <audio.wav> [--model path/ggml-tiny.en-q8_0.bin] [--threads N] [--chain out.tchain] [--key node.tkey]"
         );
         std::process::exit(2);
     }
     let wav_path = Path::new(&args[0]);
     let mut model_arg: Option<String> = None;
     let mut threads = default_threads();
+    let mut chain_path: Option<String> = None;
+    let mut key_path: Option<String> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--model" | "-m" if i + 1 < args.len() => { model_arg = Some(args[i + 1].clone()); i += 2; }
             "--threads" if i + 1 < args.len() => { threads = args[i + 1].parse().unwrap_or(threads); i += 2; }
+            "--chain" if i + 1 < args.len() => { chain_path = Some(args[i + 1].clone()); i += 2; }
+            "--key" if i + 1 < args.len() => { key_path = Some(args[i + 1].clone()); i += 2; }
             _ => { i += 1; }
         }
     }
@@ -2822,13 +2876,14 @@ fn cmd_transcribe(args: &[String]) {
         eprintln!("Failed to read WAV '{}': {e}", wav_path.display());
         std::process::exit(1);
     });
+    let audio_sha = hex_encode(&bitnet_tryte::chain::sha256(&wav_bytes));
     let pool = TmacPool::new(threads);
 
     term::print_card(
         &format!("{} {}", term::bold_cyan("bitnet-tryte Voice"), term::dim("· Zero-Crate Whisper-Tiny Speech-to-Text")),
         &[
             format!("{} {} ({}L enc / {}L dec, {:.2} s)", term::dim("Model :"), term::emerald(model_path.file_name().and_then(|s| s.to_str()).unwrap_or("whisper")), whisper.hp.n_audio_layer, whisper.hp.n_text_layer, t_load.elapsed().as_secs_f64()),
-            format!("{} {} ({} B)", term::dim("Audio :"), wav_path.display(), wav_bytes.len()),
+            format!("{} {} ({} B, sha256={}..)", term::dim("Audio :"), wav_path.display(), wav_bytes.len(), &audio_sha[..14]),
         ],
     );
 
@@ -2851,26 +2906,87 @@ fn cmd_transcribe(args: &[String]) {
             res.audio_sec / ((res.mel_ms + res.encode_ms + res.decode_ms) / 1000.0).max(1e-9)
         ))
     );
+    if let Some(cp) = chain_path {
+        let p = Path::new(&cp);
+        let mut chain = if p.exists() {
+            ModelChain::load_file(p).unwrap_or_else(|_| ModelChain::new(4, "bitnet-tryte multimodal ledger"))
+        } else {
+            ModelChain::new(4, "bitnet-tryte multimodal ledger")
+        };
+        let kp = key_path
+            .as_deref()
+            .and_then(|k| Ed25519Keypair::load_tkey(Path::new(k)).ok().map(|(kp, _)| kp));
+        let merkle = format!("external:{}", hex_encode(&bitnet_tryte::chain::sha256(b"whisper-tiny.en")));
+        let rcpt = chain.record_inference_receipt_signed(
+            "whisper-tiny.en",
+            &merkle,
+            &format!("audio_sha256:{audio_sha} ({:.2}s)", res.audio_sec),
+            &res.text,
+            0,
+            0.0,
+            (res.audio_sec * 100.0) as usize,
+            res.tokens.len(),
+            kp.as_ref(),
+        );
+        if let Err(e) = chain.save_file(p) {
+            eprintln!("Warning: could not save .tchain provenance receipt: {e}");
+        } else {
+            println!(
+                "{} Recorded Audio provenance blk #{} -> {} (audio_sha256={}.., Ed25519={})",
+                term::emerald("✓"),
+                rcpt.block_height,
+                cp,
+                &audio_sha[..14],
+                kp.is_some()
+            );
+        }
+    }
 }
 
 fn cmd_mcp(args: &[String]) {
+    let show_config = args.first().map(|s| s.as_str()) == Some("config");
+    let start_idx = if show_config { 1 } else { 0 };
     let mut root_dir = std::path::PathBuf::from(".");
     let mut vault_path: Option<std::path::PathBuf> = None;
+    let mut chain_path: Option<std::path::PathBuf> = None;
+    let mut key_path: Option<std::path::PathBuf> = None;
     let mut model_spec = default_local_model_spec();
     let mut whisper_path: Option<std::path::PathBuf> = None;
     let mut threads = default_threads();
-    let mut i = 0;
+    let mut i = start_idx;
     while i < args.len() {
         match args[i].as_str() {
             "--dir" | "-d" if i + 1 < args.len() => { root_dir = std::path::PathBuf::from(&args[i + 1]); i += 2; }
             "--vault" if i + 1 < args.len() => { vault_path = Some(std::path::PathBuf::from(&args[i + 1])); i += 2; }
+            "--chain" if i + 1 < args.len() => { chain_path = Some(std::path::PathBuf::from(&args[i + 1])); i += 2; }
+            "--key" if i + 1 < args.len() => { key_path = Some(std::path::PathBuf::from(&args[i + 1])); i += 2; }
             "--model" | "-m" if i + 1 < args.len() => { model_spec = args[i + 1].clone(); i += 2; }
             "--whisper" if i + 1 < args.len() => { whisper_path = Some(std::path::PathBuf::from(&args[i + 1])); i += 2; }
             "--threads" if i + 1 < args.len() => { threads = args[i + 1].parse().unwrap_or(threads); i += 2; }
             _ => { i += 1; }
         }
     }
-    let mut ctx = McpContext::new(root_dir, vault_path, model_spec, whisper_path, threads);
+    if show_config {
+        let exe = env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("bitnet-tryte"));
+        let raw_root = std::fs::canonicalize(&root_dir).unwrap_or(root_dir);
+        let root_str = raw_root.to_string_lossy();
+        let abs_root = std::path::PathBuf::from(root_str.strip_prefix(r"\\?\").unwrap_or(&root_str));
+        let json = format_mcp_client_config(
+            &exe,
+            &abs_root,
+            vault_path.as_deref(),
+            chain_path.as_deref(),
+            key_path.as_deref(),
+        );
+        println!("# Paste into Antigravity / Claude Desktop / Cursor / VS Code MCP settings:");
+        println!("{json}");
+        return;
+    }
+    let signing_key = key_path
+        .as_deref()
+        .and_then(|k| Ed25519Keypair::load_tkey(k).ok().map(|(kp, _)| kp));
+    let mut ctx = McpContext::new(root_dir, vault_path, model_spec, whisper_path, threads)
+        .with_provenance(chain_path, signing_key);
     if let Err(e) = run_mcp_stdio(&mut ctx) {
         eprintln!("MCP stdio error: {e}");
         std::process::exit(1);

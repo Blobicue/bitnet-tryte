@@ -1199,6 +1199,7 @@ pub struct ClipVisionModel {
     pub cfg: VisionConfig,
     /// `[d_model, 3, patch_size, patch_size]` row-major (`out_ch` outer, `rgb`, `ky`, `kx` inner).
     patch_w: Vec<f32>,
+    patch_q8: Option<LinearLayer>,
     patch_b: Option<Vec<f32>>,
     pos_emb: Vec<f32>,
     class_emb: Option<Vec<f32>>,
@@ -1352,6 +1353,12 @@ impl ClipVisionModel {
         };
 
         let patch_w = gguf.read_tensor_f32("v.patch_embd.weight")?;
+        let patch_in_dim = 3 * patch_size * patch_size;
+        let patch_q8 = if patch_in_dim % 32 == 0 && patch_w.len() == d_model * patch_in_dim {
+            Some(LinearLayer::Q8(crate::tmac::Q8Matrix::from_f32(&patch_w, d_model, patch_in_dim)))
+        } else {
+            None
+        };
         let patch_b = gguf.read_tensor_f32("v.patch_embd.bias").ok();
         let pos_emb = gguf.read_tensor_f32("v.position_embd.weight")?;
         let class_emb = gguf.read_tensor_f32("v.class_embd").ok();
@@ -1428,6 +1435,7 @@ impl ClipVisionModel {
         Ok(Self {
             cfg,
             patch_w,
+            patch_q8,
             patch_b,
             pos_emb,
             class_emb,
@@ -1472,28 +1480,55 @@ impl ClipVisionModel {
         }
         let patch_area = ps * ps;
         let patch_in_dim = 3 * patch_area;
-        let mut patch_vec = vec![0.0f32; patch_in_dim];
-        for py in 0..grid {
-            for px in 0..grid {
-                // Gather `[3, ps, ps]` for this patch
-                for c in 0..3 {
-                    let c_base = c * size * size;
-                    let dst_c = c * patch_area;
-                    for ky in 0..ps {
-                        let row_off = c_base + (py * ps + ky) * size + px * ps;
-                        patch_vec[dst_c + ky * ps..dst_c + (ky + 1) * ps]
-                            .copy_from_slice(&planes[row_off..row_off + ps]);
+        if let Some(ref pq) = self.patch_q8 {
+            let mut patch_mat = vec![0.0f32; n_patches * patch_in_dim];
+            for py in 0..grid {
+                for px in 0..grid {
+                    let row_dst = &mut patch_mat[(py * grid + px) * patch_in_dim..(py * grid + px + 1) * patch_in_dim];
+                    for c in 0..3 {
+                        let c_base = c * size * size;
+                        let dst_c = c * patch_area;
+                        for ky in 0..ps {
+                            let row_off = c_base + (py * ps + ky) * size + px * ps;
+                            row_dst[dst_c + ky * ps..dst_c + (ky + 1) * ps]
+                                .copy_from_slice(&planes[row_off..row_off + ps]);
+                        }
                     }
                 }
-                let tok_idx = usize::from(has_cls) + py * grid + px;
-                let dst = &mut x[tok_idx * d..(tok_idx + 1) * d];
-                for oc in 0..d {
-                    let w_row = &self.patch_w[oc * patch_in_dim..(oc + 1) * patch_in_dim];
-                    let mut sum = self.patch_b.as_ref().map(|b| b[oc]).unwrap_or(0.0);
-                    for k in 0..patch_in_dim {
-                        sum += w_row[k] * patch_vec[k];
+            }
+            let cls_off = usize::from(has_cls) * d;
+            pool.linear_gemm_batched(pq, &patch_mat, &mut x[cls_off..], n_patches);
+            if let Some(pb) = &self.patch_b {
+                for t in 0..n_patches {
+                    let dst = &mut x[cls_off + t * d..cls_off + (t + 1) * d];
+                    for oc in 0..d {
+                        dst[oc] += pb[oc];
                     }
-                    dst[oc] = sum;
+                }
+            }
+        } else {
+            let mut patch_vec = vec![0.0f32; patch_in_dim];
+            for py in 0..grid {
+                for px in 0..grid {
+                    for c in 0..3 {
+                        let c_base = c * size * size;
+                        let dst_c = c * patch_area;
+                        for ky in 0..ps {
+                            let row_off = c_base + (py * ps + ky) * size + px * ps;
+                            patch_vec[dst_c + ky * ps..dst_c + (ky + 1) * ps]
+                                .copy_from_slice(&planes[row_off..row_off + ps]);
+                        }
+                    }
+                    let tok_idx = usize::from(has_cls) + py * grid + px;
+                    let dst = &mut x[tok_idx * d..(tok_idx + 1) * d];
+                    for oc in 0..d {
+                        let w_row = &self.patch_w[oc * patch_in_dim..(oc + 1) * patch_in_dim];
+                        let mut sum = self.patch_b.as_ref().map(|b| b[oc]).unwrap_or(0.0);
+                        for k in 0..patch_in_dim {
+                            sum += w_row[k] * patch_vec[k];
+                        }
+                        dst[oc] = sum;
+                    }
                 }
             }
         }
@@ -1716,8 +1751,224 @@ impl ClipVisionModel {
                         }
                     }
                 }
+        (out, n_out, proj_dim)
+            }
+        }
+    }
+
+    /// Stage 1 of split Vision encoding (powers WebGPU SigLIP acceleration!):
+    /// bilinear resize + normalize + patch convolution + `pos_emb`, returning `(x[n_seq*d], n_seq)`.
+    pub fn embed_patches(&self, img: &RgbImage) -> (Vec<f32>, usize) {
+        let size = self.cfg.image_size;
+        let ps = self.cfg.patch_size;
+        let grid = size / ps;
+        let n_patches = grid * grid;
+        let has_cls = self.class_emb.is_some();
+        let n_seq = n_patches + usize::from(has_cls);
+        let d = self.cfg.d_model;
+
+        let resized = img.resize_bilinear(size, size);
+        let mut planes = vec![0.0f32; 3 * size * size];
+        for y in 0..size {
+            for x in 0..size {
+                let p = (y * size + x) * 3;
+                for c in 0..3 {
+                    let v = (resized.data[p + c] as f32) / 255.0;
+                    planes[c * size * size + y * size + x] =
+                        (v - self.cfg.image_mean[c]) / self.cfg.image_std[c];
+                }
+            }
+        }
+        let mut x = vec![0.0f32; n_seq * d];
+        if let Some(cls) = &self.class_emb {
+            x[0..d].copy_from_slice(&cls[..d]);
+        }
+        let patch_area = ps * ps;
+        let patch_in_dim = 3 * patch_area;
+        let mut patch_vec = vec![0.0f32; patch_in_dim];
+        for py in 0..grid {
+            for px in 0..grid {
+                for c in 0..3 {
+                    let c_base = c * size * size;
+                    let dst_c = c * patch_area;
+                    for ky in 0..ps {
+                        let row_off = c_base + (py * ps + ky) * size + px * ps;
+                        patch_vec[dst_c + ky * ps..dst_c + (ky + 1) * ps]
+                            .copy_from_slice(&planes[row_off..row_off + ps]);
+                    }
+                }
+                let tok_idx = usize::from(has_cls) + py * grid + px;
+                let dst = &mut x[tok_idx * d..(tok_idx + 1) * d];
+                for oc in 0..d {
+                    let w_row = &self.patch_w[oc * patch_in_dim..(oc + 1) * patch_in_dim];
+                    let mut sum = self.patch_b.as_ref().map(|b| b[oc]).unwrap_or(0.0);
+                    for k in 0..patch_in_dim {
+                        sum += w_row[k] * patch_vec[k];
+                    }
+                    dst[oc] = sum;
+                }
+            }
+        }
+        let pos_len = (n_seq * d).min(self.pos_emb.len());
+        for i in 0..pos_len {
+            x[i] += self.pos_emb[i];
+        }
+        (x, n_seq)
+    }
+
+    /// Stage 3 of split Vision encoding: takes GPU-encoded hidden states `[n_seq * d]`,
+    /// applies optional `post_ln`, pixel-shuffle, and multimodal projection into LLM embedding space.
+    pub fn project_features(&self, x_in: &[f32], n_seq: usize, pool: &TmacPool) -> (Vec<f32>, usize, usize) {
+        let size = self.cfg.image_size;
+        let ps = self.cfg.patch_size;
+        let grid = size / ps;
+        let n_patches = grid * grid;
+        let has_cls = self.class_emb.is_some();
+        let d = self.cfg.d_model;
+        let mut x = x_in[..n_seq * d].to_vec();
+        if let (Some(pw), Some(pb)) = (&self.post_ln_w, &self.post_ln_b) {
+            let mut xn = vec![0.0f32; n_seq * d];
+            for t in 0..n_seq {
+                layer_norm_vec(&x[t * d..(t + 1) * d], pw, pb, self.cfg.ln_eps, &mut xn[t * d..(t + 1) * d]);
+            }
+            x = xn;
+        }
+        let patch_feats = if has_cls { &x[d..] } else { &x[..] };
+        match &self.projector {
+            VisionProjector::Idefics3 { fc, fc_b } => {
+                let shuffled = pixel_shuffle_idefics3(patch_feats, grid, grid, d, self.cfg.scale_factor);
+                let out_grid = grid / self.cfg.scale_factor.max(1);
+                let n_out = out_grid * out_grid;
+                let proj_dim = fc.rows();
+                let mut out = vec![0.0f32; n_out * proj_dim];
+                pool.linear_gemm_batched(fc, &shuffled, &mut out, n_out);
+                if let Some(b) = fc_b {
+                    for t in 0..n_out {
+                        for i in 0..proj_dim {
+                            out[t * proj_dim + i] += b[i];
+                        }
+                    }
+                }
                 (out, n_out, proj_dim)
             }
+            VisionProjector::Mlp2 { w0, b0, w2, b2 } => {
+                let n_out = n_patches;
+                let mid = w0.rows();
+                let proj_dim = w2.rows();
+                let mut h = vec![0.0f32; n_out * mid];
+                pool.linear_gemm_batched(w0, patch_feats, &mut h, n_out);
+                for t in 0..n_out {
+                    for i in 0..mid {
+                        let v = h[t * mid + i] + b0.as_ref().map(|b| b[i]).unwrap_or(0.0);
+                        h[t * mid + i] = gelu_tanh_f32(v);
+                    }
+                }
+                let mut out = vec![0.0f32; n_out * proj_dim];
+                pool.linear_gemm_batched(w2, &h, &mut out, n_out);
+                if let Some(b) = b2 {
+                    for t in 0..n_out {
+                        for i in 0..proj_dim {
+                            out[t * proj_dim + i] += b[i];
+                        }
+                    }
+                }
+                (out, n_out, proj_dim)
+            }
+        }
+    }
+
+    /// Fast raw patch gather for GPU patch convolution (`[n_patches * (3*ps*ps)]`, ~8 ms in WASM!).
+    pub fn gather_raw_patches(&self, img: &RgbImage) -> (Vec<f32>, usize, usize) {
+        let size = self.cfg.image_size;
+        let ps = self.cfg.patch_size;
+        let grid = size / ps;
+        let n_patches = grid * grid;
+        let patch_area = ps * ps;
+        let patch_in_dim = 3 * patch_area;
+        let resized = img.resize_bilinear(size, size);
+        let mut planes = vec![0.0f32; 3 * size * size];
+        for y in 0..size {
+            for x in 0..size {
+                let p = (y * size + x) * 3;
+                for c in 0..3 {
+                    let v = (resized.data[p + c] as f32) / 255.0;
+                    planes[c * size * size + y * size + x] =
+                        (v - self.cfg.image_mean[c]) / self.cfg.image_std[c];
+                }
+            }
+        }
+        let mut patch_mat = vec![0.0f32; n_patches * patch_in_dim];
+        for py in 0..grid {
+            for px in 0..grid {
+                let row_dst = &mut patch_mat[(py * grid + px) * patch_in_dim..(py * grid + px + 1) * patch_in_dim];
+                for c in 0..3 {
+                    let c_base = c * size * size;
+                    let dst_c = c * patch_area;
+                    for ky in 0..ps {
+                        let row_off = c_base + (py * ps + ky) * size + px * ps;
+                        row_dst[dst_c + ky * ps..dst_c + (ky + 1) * ps]
+                            .copy_from_slice(&planes[row_off..row_off + ps]);
+                    }
+                }
+            }
+        }
+        (patch_mat, n_patches, patch_in_dim)
+    }
+
+    pub fn has_gpu_patch_conv(&self) -> bool {
+        self.patch_q8.is_some() && self.class_emb.is_none()
+    }
+
+    /// Export a vision layer's linear matrix (`slot`: 0=wq, 1=wk, 2=wv, 3=wo, 4=fc1, 5=fc2, 6=patch_q8)
+    /// as packed `Q8_32` `(quants_u32, scales_f32, rows, cols)` for WebGPU WGSL execution.
+    pub fn export_layer_q8_32(&self, layer_idx: usize, slot: u32) -> Option<(Vec<u32>, Vec<f32>, usize, usize)> {
+        if slot == 6 {
+            let mat = self.patch_q8.as_ref()?;
+            let mut q = Vec::new();
+            let mut s = Vec::new();
+            mat.export_q8_32_range(0, mat.rows(), &mut q, &mut s);
+            return Some((q, s, mat.rows(), mat.cols()));
+        }
+        let l = self.layers.get(layer_idx)?;
+        let mat = match slot {
+            0 => &l.wq,
+            1 => &l.wk,
+            2 => &l.wv,
+            3 => &l.wo,
+            4 => &l.fc1,
+            5 => &l.fc2,
+            _ => return None,
+        };
+        let mut q = Vec::new();
+        let mut s = Vec::new();
+        mat.export_q8_32_range(0, mat.rows(), &mut q, &mut s);
+        Some((q, s, mat.rows(), mat.cols()))
+    }
+
+    /// Export a vision layer's `f32` vector (`kind`: 0=ln1_w, 1=ln1_b, 2=bq, 3=bk, 4=bv, 5=bo,
+    /// 6=ln2_w, 7=ln2_b, 8=fc1_b, 9=fc2_b, 10=patch_b, 11=pos_emb).
+    pub fn export_layer_vec_f32(&self, layer_idx: usize, kind: u32) -> Vec<f32> {
+        let d = self.cfg.d_model;
+        if kind == 10 {
+            return self.patch_b.clone().unwrap_or_else(|| vec![0.0; d]);
+        }
+        if kind == 11 {
+            return self.pos_emb.clone();
+        }
+        let Some(l) = self.layers.get(layer_idx) else { return Vec::new(); };
+        let d_ff = self.cfg.d_ff;
+        match kind {
+            0 => l.ln1_w.clone(),
+            1 => l.ln1_b.clone(),
+            2 => l.bq.clone().unwrap_or_else(|| vec![0.0; d]),
+            3 => l.bk.clone().unwrap_or_else(|| vec![0.0; d]),
+            4 => l.bv.clone().unwrap_or_else(|| vec![0.0; d]),
+            5 => l.bo.clone().unwrap_or_else(|| vec![0.0; d]),
+            6 => l.ln2_w.clone(),
+            7 => l.ln2_b.clone(),
+            8 => l.fc1_b.clone().unwrap_or_else(|| vec![0.0; d_ff]),
+            9 => l.fc2_b.clone().unwrap_or_else(|| vec![0.0; d]),
+            _ => Vec::new(),
         }
     }
 }

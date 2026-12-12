@@ -247,12 +247,16 @@
 
   <footer>
     <div class="composer">
-      <textarea id="input" rows="1" placeholder="Ask anything... (Enter to send, Shift+Enter for newline)"></textarea>
+      <button class="btn" id="btn-mic" type="button" title="Record voice & transcribe locally via POST /v1/audio/transcriptions (Whisper-Tiny)">&#x1F3A4; Mic</button>
+      <label style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:var(--muted);cursor:pointer;white-space:nowrap;" title="Speak replies aloud & automatically listen for next voice turn">
+        <input type="checkbox" id="chk-voice-loop" /> &#x1F504; Voice Loop
+      </label>
+      <textarea id="input" rows="1" placeholder="Ask anything or click 🎤 Mic for local Whisper Voice Assistant..."></textarea>
       <button class="btn primary" id="btn-send" type="button">Send</button>
       <button class="btn danger" id="btn-stop" type="button" style="display:none;">Stop</button>
     </div>
     <div class="hint">
-      <span>OpenAI (<code>/v1/chat/completions</code>, <code>/v1/embeddings</code>, <code>tools</code>) &middot; Ollama (<code>/api/tags</code>, <code>/api/chat</code>) &middot; <code>.tchain</code> Ed25519 Receipts</span>
+      <span>OpenAI (<code>/v1/chat/completions</code>, <code>/v1/audio/transcriptions</code>, <code>/v1/embeddings</code>, <code>image_url</code>, <code>tools</code>) &middot; Ollama &middot; <code>.tchain</code> Ed25519</span>
       <span>0 external crates &middot; 100% offline</span>
     </div>
   </footer>
@@ -548,7 +552,19 @@
         bot.card.appendChild(meta);
         if (receipt) refreshChainLedger(false);
       }
-      if (reply.trim()) history.push([text, reply.trim()]);
+      if (reply.trim()) {
+        history.push([text, reply.trim()]);
+        if ($('chk-voice-loop') && $('chk-voice-loop').checked && 'speechSynthesis' in window) {
+          try {
+            window.speechSynthesis.cancel();
+            const utt = new SpeechSynthesisUtterance(reply.trim().replace(/[`*_#>\[\]]/g, ' '));
+            utt.onend = () => {
+              if ($('chk-voice-loop').checked && !micActive) startMicRecording();
+            };
+            window.speechSynthesis.speak(utt);
+          } catch (_) {}
+        }
+      }
       controller = null;
       sendBtn.style.display = 'inline-block';
       stopBtn.style.display = 'none';
@@ -632,6 +648,66 @@
     if (chainDrawer.classList.contains('open')) refreshChainLedger(false);
   });
   $('btn-chain-refresh').addEventListener('click', () => refreshChainLedger(true));
+
+  // Local Hands-Free Voice Assistant (Mic -> 16 kHz PCM WAV -> POST /v1/audio/transcriptions -> Chat -> TTS)
+  let micActive = false;
+  let micStream = null, micCtx = null, micProc = null, micChunks = [], micRate = 48000;
+  function encodeWav16k(chunks, srcRate) {
+    let total = 0;
+    for (const c of chunks) total += c.length;
+    const mono = new Float32Array(total);
+    let off = 0;
+    for (const c of chunks) { mono.set(c, off); off += c.length; }
+    const outLen = Math.max(1, Math.round(mono.length * 16000 / srcRate));
+    const buf = new ArrayBuffer(44 + outLen * 2);
+    const dv = new DataView(buf);
+    const wStr = (p, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(p + i, s.charCodeAt(i)); };
+    wStr(0, 'RIFF'); dv.setUint32(4, 36 + outLen * 2, true); wStr(8, 'WAVEfmt ');
+    dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
+    dv.setUint32(24, 16000, true); dv.setUint32(28, 32000, true); dv.setUint16(32, 2, true); dv.setUint16(34, 16, true);
+    wStr(36, 'data'); dv.setUint32(40, outLen * 2, true);
+    const ratio = srcRate / 16000;
+    for (let i = 0; i < outLen; i++) {
+      const s = Math.max(-1, Math.min(1, mono[Math.min(Math.floor(i * ratio), mono.length - 1)]));
+      dv.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    }
+    return new Uint8Array(buf);
+  }
+  async function startMicRecording() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
+    try {
+      micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const AC = window.AudioContext || window.webkitAudioContext;
+      micCtx = new AC(); micRate = micCtx.sampleRate || 48000;
+      const src = micCtx.createMediaStreamSource(micStream);
+      micProc = micCtx.createScriptProcessor(4096, 1, 1);
+      micChunks = [];
+      micProc.onaudioprocess = (ev) => { if (micActive) micChunks.push(new Float32Array(ev.inputBuffer.getChannelData(0))); };
+      src.connect(micProc); micProc.connect(micCtx.destination);
+      micActive = true;
+      $('btn-mic').textContent = '⏹ Stop';
+      $('btn-mic').classList.add('danger');
+    } catch (_) {}
+  }
+  async function stopMicAndTranscribe() {
+    micActive = false;
+    $('btn-mic').textContent = '🎤 Mic';
+    $('btn-mic').classList.remove('danger');
+    if (micProc) { try { micProc.disconnect(); } catch (_) {} micProc = null; }
+    if (micCtx) { try { await micCtx.close(); } catch (_) {} micCtx = null; }
+    if (micStream) { for (const t of micStream.getTracks()) t.stop(); micStream = null; }
+    const wav = encodeWav16k(micChunks, micRate);
+    micChunks = [];
+    try {
+      const r = await fetch('/v1/audio/transcriptions', { method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: wav });
+      const d = await r.json();
+      if (d.text && d.text.trim()) {
+        refreshChainLedger(false);
+        sendPrompt(d.text.trim());
+      }
+    } catch (_) {}
+  }
+  $('btn-mic').addEventListener('click', () => { if (micActive) stopMicAndTranscribe(); else startMicRecording(); });
 
   loadModelInfo();
   refreshChainLedger(false);

@@ -9,6 +9,7 @@
 //! - `POST /v1/chat/completions`  — OpenAI Chat Completions (`stream`, `response_format`, `tools`/`tool_calls`, signed `.tchain` receipts)
 //! - `POST /v1/completions`       — OpenAI Legacy Completions (`stream: true|false`)
 //! - `POST /v1/embeddings`        — OpenAI L2-normalized dense text embeddings
+//! - `POST /v1/audio/transcriptions` — OpenAI Whisper-compatible STT (multipart/form-data or raw WAV + signed `.tchain` receipt)
 //! - `GET  /v1/chain/status`      — Live `.tchain` ledger status, embedded models & recent signed receipts
 //! - `GET  /v1/chain/verify`      — Full cryptographic SHA-256 + Merkle + Ed25519 verification audit
 //! - `GET  /api/tags`             — Ollama-compatible model list
@@ -24,10 +25,11 @@ use crate::gguf_model::{
     sample_token, ForwardScratch, GgufBitnetModel, GgufKvCache, KvQuantMode, LoadOptions,
     SamplerConfig,
 };
-use crate::hub::{find_local_preset, resolve_model_arg, PRESETS};
+use crate::hub::{download_cached_asset, find_local_preset, resolve_model_arg, PRESETS};
 use crate::json::{json_escape, parse_json, JsonObjectState, JsonValue};
 use crate::tmac::{TmacMatrix, TmacPool};
 use crate::vision::{base64_decode, format_smolvlm_image_prompt, ClipVisionModel, RgbImage};
+use crate::whisper::{WhisperModel, WHISPER_TINY_EN_FILENAME, WHISPER_TINY_EN_URL};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -45,6 +47,7 @@ pub struct ServerConfig {
     pub q8_head: bool,
     pub initial_alias: String,
     pub mmproj_path: Option<PathBuf>,
+    pub whisper_path: Option<PathBuf>,
     pub chain_path: Option<PathBuf>,
     pub signing_key: Option<Ed25519Keypair>,
     pub default_system: String,
@@ -54,6 +57,7 @@ pub struct ServerConfig {
 struct EngineState {
     model: GgufBitnetModel,
     vision: Option<ClipVisionModel>,
+    whisper: Option<WhisperModel>,
     model_id: String,
     active_alias: String,
     load_ms: f64,
@@ -65,6 +69,7 @@ struct EngineState {
 struct SharedServer {
     kv_mode: KvQuantMode,
     q8_head: bool,
+    whisper_path: Option<PathBuf>,
     chain_path: Option<PathBuf>,
     signing_key: Option<Ed25519Keypair>,
     chain_lock: Mutex<()>,
@@ -78,7 +83,9 @@ struct SharedServer {
 struct HttpRequest {
     method: String,
     path: String,
+    content_type: String,
     body: String,
+    raw_body: Vec<u8>,
 }
 
 fn unix_ts() -> u64 {
@@ -121,14 +128,17 @@ fn read_http_request(stream: &mut TcpStream) -> io::Result<Option<HttpRequest>> 
     let path = raw_path.split('?').next().unwrap_or("/").to_string();
 
     let mut content_length = 0usize;
+    let mut content_type = String::new();
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             if k.eq_ignore_ascii_case("content-length") {
                 content_length = v.trim().parse().unwrap_or(0);
+            } else if k.eq_ignore_ascii_case("content-type") {
+                content_type = v.trim().to_string();
             }
         }
     }
-    if content_length > 16 * 1024 * 1024 {
+    if content_length > 32 * 1024 * 1024 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "HTTP body too large"));
     }
 
@@ -145,8 +155,12 @@ fn read_http_request(stream: &mut TcpStream) -> io::Result<Option<HttpRequest>> 
         }
         body_bytes.extend_from_slice(&tmp[..n]);
     }
-    let body = String::from_utf8_lossy(&body_bytes).into_owned();
-    Ok(Some(HttpRequest { method, path, body }))
+    let body = if path == "/v1/audio/transcriptions" {
+        String::new()
+    } else {
+        String::from_utf8_lossy(&body_bytes).into_owned()
+    };
+    Ok(Some(HttpRequest { method, path, content_type, body, raw_body: body_bytes }))
 }
 
 fn send_response_with_headers(
@@ -984,6 +998,171 @@ fn handle_embeddings(
     }
 }
 
+/// Extract raw WAV bytes and optional `response_format` from OpenAI `POST /v1/audio/transcriptions`
+/// (supports standard `multipart/form-data` as well as direct raw `audio/wav` binary POST bodies).
+fn extract_audio_payload(content_type: &str, raw: &[u8]) -> Result<(Vec<u8>, String), String> {
+    if raw.len() >= 12 && &raw[0..4] == b"RIFF" && &raw[8..12] == b"WAVE" {
+        return Ok((raw.to_vec(), "json".to_string()));
+    }
+    let ct_lower = content_type.to_ascii_lowercase();
+    if let Some(b_pos) = ct_lower.find("boundary=") {
+        let raw_b = &content_type[b_pos + 9..];
+        let boundary = raw_b
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches('"');
+        if boundary.is_empty() {
+            return Err("empty multipart boundary".into());
+        }
+        let delim = format!("--{boundary}");
+        let delim_bytes = delim.as_bytes();
+        let mut positions = Vec::new();
+        let mut search = 0usize;
+        while search + delim_bytes.len() <= raw.len() {
+            if let Some(rel) = raw[search..].windows(delim_bytes.len()).position(|w| w == delim_bytes) {
+                positions.push(search + rel);
+                search += rel + delim_bytes.len();
+            } else {
+                break;
+            }
+        }
+        let mut wav_data: Option<Vec<u8>> = None;
+        let mut resp_fmt = "json".to_string();
+        for w in positions.windows(2) {
+            let mut p_start = w[0] + delim_bytes.len();
+            if raw.get(p_start..p_start + 2) == Some(b"--") {
+                break;
+            }
+            if raw.get(p_start..p_start + 2) == Some(b"\r\n") {
+                p_start += 2;
+            } else if raw.get(p_start) == Some(&b'\n') {
+                p_start += 1;
+            }
+            let mut p_end = w[1];
+            if p_end >= 2 && &raw[p_end - 2..p_end] == b"\r\n" {
+                p_end -= 2;
+            } else if p_end >= 1 && raw[p_end - 1] == b'\n' {
+                p_end -= 1;
+            }
+            if p_start >= p_end {
+                continue;
+            }
+            let part = &raw[p_start..p_end];
+            let (hdr_bytes, body_bytes) = if let Some(sep) = part.windows(4).position(|x| x == b"\r\n\r\n") {
+                (&part[..sep], &part[sep + 4..])
+            } else if let Some(sep) = part.windows(2).position(|x| x == b"\n\n") {
+                (&part[..sep], &part[sep + 2..])
+            } else {
+                continue;
+            };
+            let hdr_str = String::from_utf8_lossy(hdr_bytes).to_ascii_lowercase();
+            if hdr_str.contains("name=\"file\"") || hdr_str.contains("filename=") {
+                wav_data = Some(body_bytes.to_vec());
+            } else if hdr_str.contains("name=\"response_format\"") {
+                resp_fmt = String::from_utf8_lossy(body_bytes).trim().to_ascii_lowercase();
+            }
+        }
+        if let Some(bytes) = wav_data {
+            return Ok((bytes, resp_fmt));
+        }
+        return Err("multipart/form-data missing 'file' audio part".into());
+    }
+    Err("expected RIFF WAVE audio body or multipart/form-data with 'file'".into())
+}
+
+fn handle_audio_transcriptions(
+    srv: &SharedServer,
+    stream: &mut TcpStream,
+    req: &HttpRequest,
+) -> io::Result<()> {
+    let (wav_bytes, resp_fmt) = match extract_audio_payload(&req.content_type, &req.raw_body) {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = format!("{{\"error\":{{\"message\":{}}}}}", json_escape(&e));
+            return send_json(stream, "400 Bad Request", &msg);
+        }
+    };
+    let audio_sha = hex_encode(&sha256(&wav_bytes));
+    let mut st = srv.engine.lock().unwrap();
+    if st.whisper.is_none() {
+        let wpath = if let Some(ref p) = srv.whisper_path {
+            p.clone()
+        } else {
+            match download_cached_asset(
+                WHISPER_TINY_EN_URL,
+                WHISPER_TINY_EN_FILENAME,
+                "Whisper Tiny.en (Q8_0)",
+                Some(44),
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    let msg = format!("{{\"error\":{{\"message\":{}}}}}", json_escape(&format!("Whisper download failed: {e}")));
+                    return send_json(stream, "500 Internal Server Error", &msg);
+                }
+            }
+        };
+        match WhisperModel::load(&wpath) {
+            Ok(w) => st.whisper = Some(w),
+            Err(e) => {
+                let msg = format!("{{\"error\":{{\"message\":{}}}}}", json_escape(&format!("Whisper load failed: {e}")));
+                return send_json(stream, "500 Internal Server Error", &msg);
+            }
+        }
+    }
+    let engine = &*st;
+    let whisper = engine.whisper.as_ref().unwrap();
+    let tr = match whisper.transcribe_wav_bytes(&wav_bytes, &engine.pool) {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = format!("{{\"error\":{{\"message\":{}}}}}", json_escape(&format!("WAV transcription failed: {e}")));
+            return send_json(stream, "400 Bad Request", &msg);
+        }
+    };
+    drop(st);
+
+    let receipt = record_api_receipt(
+        srv,
+        "whisper-tiny.en",
+        &format!("audio_sha256:{audio_sha} ({:.2}s)", tr.audio_sec),
+        &tr.text,
+        0,
+        0.0,
+        (tr.audio_sec * 100.0) as usize,
+        tr.tokens.len(),
+    );
+    let extra_headers: Vec<(&'static str, String)> = receipt
+        .as_ref()
+        .map(receipt_http_headers)
+        .unwrap_or_default();
+
+    if resp_fmt == "text" {
+        return send_response_with_headers(
+            stream,
+            "200 OK",
+            "text/plain; charset=utf-8",
+            &extra_headers,
+            tr.text.as_bytes(),
+        );
+    }
+    let rc_json = receipt
+        .as_ref()
+        .map(|r| format!(",\"tchain_receipt\":{}", receipt_to_json(r)))
+        .unwrap_or_default();
+    let body = format!(
+        "{{\"text\":{},\"model\":\"whisper-tiny.en\",\"duration\":{:.3},\"audio_sha256\":{},\"timings\":{{\"mel_ms\":{:.1},\"encode_ms\":{:.1},\"decode_ms\":{:.1},\"tokens\":{}}}{rc_json}}}",
+        json_escape(&tr.text),
+        tr.audio_sec,
+        json_escape(&audio_sha),
+        tr.mel_ms,
+        tr.encode_ms,
+        tr.decode_ms,
+        tr.tokens.len(),
+    );
+    send_response_with_headers(stream, "200 OK", "application/json", &extra_headers, body.as_bytes())
+}
+
 /// Extract the first attached image from OpenAI `messages[].content[].image_url.url`
 /// (`data:image/...;base64,...`) or Ollama `messages[].images[0]` base64 payload.
 fn extract_first_image_from_messages(messages: &[JsonValue]) -> Option<(Result<RgbImage, String>, String)> {
@@ -1664,6 +1843,9 @@ fn handle_client(mut stream: TcpStream, srv: Arc<SharedServer>) {
                 json_mode,
             );
         }
+        ("POST", "/v1/audio/transcriptions") => {
+            let _ = handle_audio_transcriptions(&srv, &mut stream, &req);
+        }
         ("POST", "/v1/completions") => {
             let parsed = match parse_json(&req.body) {
                 Ok(v) => v,
@@ -1724,7 +1906,7 @@ pub fn run_server(model: GgufBitnetModel, cfg: ServerConfig) -> io::Result<()> {
 
     println!("=== bitnet-tryte v{} Multi-Model OpenAI Router ===", env!("CARGO_PKG_VERSION"));
     println!("  Web UI   : http://{addr}/");
-    println!("  OpenAI   : http://{addr}/v1/chat/completions  (/v1/embeddings + tools + dynamic hot-swap)");
+    println!("  OpenAI   : http://{addr}/v1/chat/completions  (/v1/audio/transcriptions + /v1/embeddings + image_url + tools)");
     println!("  Ollama   : http://{addr}/api/tags  (/api/chat + /api/generate + /api/embeddings)");
     println!("  Models   : http://{addr}/v1/models  ({cached_presets}/{} cached HF presets + dynamic pull)", PRESETS.len());
     if let Some(cp) = &cfg.chain_path {
@@ -1761,6 +1943,7 @@ pub fn run_server(model: GgufBitnetModel, cfg: ServerConfig) -> io::Result<()> {
     let shared = Arc::new(SharedServer {
         kv_mode: cfg.kv_mode,
         q8_head: cfg.q8_head,
+        whisper_path: cfg.whisper_path,
         chain_path: cfg.chain_path,
         signing_key: cfg.signing_key,
         chain_lock: Mutex::new(()),
@@ -1771,6 +1954,7 @@ pub fn run_server(model: GgufBitnetModel, cfg: ServerConfig) -> io::Result<()> {
         engine: Mutex::new(EngineState {
             model,
             vision,
+            whisper: None,
             model_id,
             active_alias,
             load_ms: cfg.load_ms,
@@ -1817,5 +2001,18 @@ mod tests {
         let calls2 = extract_tool_calls(bare, &names, 8).unwrap();
         assert_eq!(calls2[0].1, "get_weather");
         assert!(calls2[0].2.contains("Tokyo"));
+    }
+
+    #[test]
+    fn multipart_audio_parser_extracts_wav_and_format() {
+        let mut body = Vec::new();
+        body.extend_from_slice(b"--BOUND123\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n");
+        body.extend_from_slice(b"--BOUND123\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n");
+        body.extend_from_slice(b"--BOUND123\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFF\x24\x00\x00\x00WAVEfmt \r\n");
+        body.extend_from_slice(b"--BOUND123--\r\n");
+        let (wav, fmt) = extract_audio_payload("multipart/form-data; boundary=BOUND123", &body).unwrap();
+        assert_eq!(fmt, "json");
+        assert!(wav.starts_with(b"RIFF"));
+        assert_eq!(wav.len(), 16);
     }
 }

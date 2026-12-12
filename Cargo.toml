@@ -1,8 +1,8 @@
 [package]
 name = "bitnet-tryte"
-version = "0.18.0"
+version = "0.19.0"
 edition = "2021"
-description = "Zero-dependency pure-Rust 1.58-bit BitNet, Multimodal Vision (JPEG/PNG/Webcam + SmolVLM + OpenAI image_url), Whisper-Tiny Voice STT/TTS, Speculative Decoding, MCP Server & 105-Model GGUF Hub (0 external crates)"
+description = "Zero-dependency pure-Rust 1.58-bit BitNet, WebGPU SigLIP Vision & Sparse MoE, OpenAI Audio/Whisper STT/TTS, Batched GEMM Speculative Decoding, Signed Multimodal .tchain Provenance, MCP Server & 105-Model GGUF Hub (0 crates)"
 license = "MIT"
 repository = "https://github.com/Blobicue/bitnet-tryte"
 readme = "README.md"

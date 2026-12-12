@@ -162,6 +162,7 @@ let activeBackend = 'wasm';
 let activeModelId = null;
 let activeModelLabel = null;
 let activeVisionInfo = null;
+let gpuVision = null;
 let whisperLoaded = false;
 const WHISPER_TINY_URL = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en-q8_0.bin';
 const WHISPER_IDB_KEY = 'whisper-tiny-en-q8_0';
@@ -257,6 +258,10 @@ function unloadAll() {
   if (gpuEngine) {
     gpuEngine.destroy();
     gpuEngine = null;
+  }
+  if (gpuVision) {
+    gpuVision.destroy();
+    gpuVision = null;
   }
   activeBackend = 'wasm';
   if (wasm) wasm.wasm_unload_model();
@@ -432,6 +437,18 @@ async function loadPreset(id, enginePref) {
     withWasmBytes(mmBytes, (p, n) => wasm.wasm_vision_load_mmproj(p, n));
     const vres = readResultJson();
     if (!vres.ok) throw new Error('mmproj load failed: ' + (vres.error || 'unknown'));
+    if (gpuProbe && gpuProbe.available && self.WebGpuVisionEncoder && (enginePref || 'auto') !== 'wasm') {
+      try {
+        gpuVision = new self.WebGpuVisionEncoder(gpuProbe.device);
+        const vg = await gpuVision.loadFromWasm(wasm, readResultJson);
+        vres.gpuAccelerated = true;
+        vres.gpuVramBytes = vg.vramBytes;
+      } catch (verr) {
+        if (gpuVision) { gpuVision.destroy(); gpuVision = null; }
+        vres.gpuAccelerated = false;
+        vres.gpuFallback = String(verr && verr.message ? verr.message : verr);
+      }
+    }
     activeVisionInfo = vres;
   }
 
@@ -869,8 +886,39 @@ async function startVisionChat(msg) {
 
   const tEnc = performance.now();
   const rgb = new Uint8Array(msg.rgbBytes);
-  withWasmBytes(rgb, (p, _n) => wasm.wasm_vision_encode_rgb(p, msg.width, msg.height));
-  const encRes = readResultJson();
+  let encRes;
+  let visionBackend = 'wasm';
+  if (gpuVision) {
+    const useGpuPatch = !!(gpuVision.patchMat && wasm.wasm_vision_gather_patches_rgb);
+    if (useGpuPatch) {
+      withWasmBytes(rgb, (p, _n) => wasm.wasm_vision_gather_patches_rgb(p, msg.width, msg.height));
+    } else {
+      withWasmBytes(rgb, (p, _n) => wasm.wasm_vision_embed_patches_rgb(p, msg.width, msg.height));
+    }
+    const pInfo = readResultJson();
+    if (pInfo.error) {
+      generating = false;
+      self.postMessage({ type: 'error', error: pInfo.error });
+      return;
+    }
+    const pPtr = wasm.wasm_gpu_f32_ptr();
+    const flatLen = useGpuPatch ? (pInfo.n_seq * pInfo.patch_in_dim) : (pInfo.n_seq * pInfo.d_model);
+    const xPatches = new Float32Array(wasm.memory.buffer, pPtr, flatLen).slice();
+    const gpuFeat = await gpuVision.encodePatches(xPatches, pInfo.n_seq, useGpuPatch);
+    const fBytes = gpuFeat.byteLength;
+    const dstPtr = wasm.wasm_alloc(fBytes);
+    try {
+      new Float32Array(wasm.memory.buffer, dstPtr, gpuFeat.length).set(gpuFeat);
+      wasm.wasm_vision_project_features(dstPtr, pInfo.n_seq, pInfo.d_model);
+    } finally {
+      wasm.wasm_free(dstPtr, fBytes);
+    }
+    encRes = readResultJson();
+    visionBackend = 'webgpu';
+  } else {
+    withWasmBytes(rgb, (p, _n) => wasm.wasm_vision_encode_rgb(p, msg.width, msg.height));
+    encRes = readResultJson();
+  }
   if (encRes.error) {
     generating = false;
     self.postMessage({ type: 'error', error: encRes.error });
@@ -917,6 +965,7 @@ async function startVisionChat(msg) {
       done: !!dec.stop,
       prefillMs: prefillMs + encMs,
       visionEncMs: encMs,
+      visionBackend,
       visionTokens: nImg,
       backend: 'webgpu',
     });
@@ -941,7 +990,7 @@ async function startVisionChat(msg) {
     generating = false;
     const decodeMs = performance.now() - tDec;
     const decodeTps = generated > 1 ? ((generated - 1) / Math.max(decodeMs / 1000, 1e-6)) : (generated / Math.max(decodeMs / 1000, 1e-6));
-    self.postMessage({ type: 'done', generated, decodeMs, decodeTps, kvBytes: gpuEngine.kvBytesActive(), stopped: abortRequested, backend: 'webgpu', visionEncMs: encMs });
+    self.postMessage({ type: 'done', generated, decodeMs, decodeTps, kvBytes: gpuEngine.kvBytesActive(), stopped: abortRequested, backend: 'webgpu', visionEncMs: encMs, visionBackend });
   } else {
     const preU32 = new Uint32Array(prefixIds);
     const sufU32 = new Uint32Array(suffixIds);

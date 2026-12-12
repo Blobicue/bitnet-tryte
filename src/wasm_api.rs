@@ -1782,17 +1782,110 @@ pub extern "C" fn wasm_vision_status() -> usize {
     VISION_MODEL.with(|cell| {
         let guard = cell.borrow();
         if let Some(v) = guard.as_ref() {
+            let grid = v.cfg.image_size / v.cfg.patch_size.max(1);
             set_result(format!(
-                "{{\"loaded\":true,\"name\":{},\"image_size\":{},\"patch_size\":{},\"layers\":{},\"d_model\":{},\"proj_dim\":{}}}",
+                "{{\"loaded\":true,\"name\":{},\"image_size\":{},\"patch_size\":{},\"grid\":{},\"layers\":{},\"d_model\":{},\"d_ff\":{},\"n_heads\":{},\"ln_eps\":{},\"use_gelu\":{},\"proj_dim\":{},\"gpu_patch_conv\":{}}}",
                 json_escape(&v.cfg.name),
                 v.cfg.image_size,
                 v.cfg.patch_size,
+                grid,
                 v.cfg.n_layers,
                 v.cfg.d_model,
+                v.cfg.d_ff,
+                v.cfg.n_heads,
+                v.cfg.ln_eps,
+                v.cfg.use_gelu,
                 v.cfg.projection_dim,
+                v.has_gpu_patch_conv(),
             ))
         } else {
             set_result(r#"{"loaded":false}"#.into())
         }
+    })
+}
+
+/// Stage a SigLIP vision layer's packed `Q8_32` matrix into `GPU_U32_BUF` + `GPU_F32_BUF` for WebGPU.
+#[no_mangle]
+pub extern "C" fn wasm_vision_stage_layer_q8(layer_idx: usize, slot: u32) -> usize {
+    VISION_MODEL.with(|cell| {
+        let guard = cell.borrow();
+        let Some(v) = guard.as_ref() else {
+            return set_result(r#"{"error":"no vision model loaded"}"#.into());
+        };
+        let Some((q, s, rows, cols)) = v.export_layer_q8_32(layer_idx, slot) else {
+            return set_result(r#"{"error":"invalid vision layer/slot"}"#.into());
+        };
+        let q_len = q.len();
+        let s_len = s.len();
+        GPU_U32_BUF.with(|b| *b.borrow_mut() = q);
+        GPU_F32_BUF.with(|b| *b.borrow_mut() = s);
+        set_result(format!("{{\"rows\":{rows},\"cols\":{cols},\"q_u32_len\":{q_len},\"s_f32_len\":{s_len}}}"))
+    })
+}
+
+/// Stage a SigLIP vision layer's `f32` vector (LayerNorm weight/bias or linear bias) into `GPU_F32_BUF`.
+#[no_mangle]
+pub extern "C" fn wasm_vision_stage_layer_vec(layer_idx: usize, kind: u32) -> usize {
+    VISION_MODEL.with(|cell| {
+        let guard = cell.borrow();
+        let Some(v) = guard.as_ref() else {
+            return 0;
+        };
+        let vec = v.export_layer_vec_f32(layer_idx, kind);
+        let len = vec.len();
+        GPU_F32_BUF.with(|b| *b.borrow_mut() = vec);
+        len
+    })
+}
+
+/// Fast raw patch gather (bilinear resize + normalize -> `[n_patches * patch_in_dim]` in `GPU_F32_BUF`)
+/// so WebGPU WGSL runs patch convolution + `pos_emb` + all 12 ViT layers in ONE GPU submission!
+#[no_mangle]
+pub unsafe extern "C" fn wasm_vision_gather_patches_rgb(rgb_ptr: *const u8, width: usize, height: usize) -> usize {
+    let data = std::slice::from_raw_parts(rgb_ptr, width * height * 3).to_vec();
+    let img = RgbImage { width, height, data };
+    VISION_MODEL.with(|cell| {
+        let guard = cell.borrow();
+        let Some(v) = guard.as_ref() else {
+            return set_result(r#"{"error":"no vision model loaded"}"#.into());
+        };
+        let (patches, n_patches, patch_in_dim) = v.gather_raw_patches(&img);
+        let d = v.cfg.d_model;
+        GPU_F32_BUF.with(|b| *b.borrow_mut() = patches);
+        set_result(format!("{{\"ok\":true,\"n_seq\":{n_patches},\"patch_in_dim\":{patch_in_dim},\"d_model\":{d}}}"))
+    })
+}
+
+/// Stage 1 of WebGPU-accelerated vision encoding: resize + patch conv + `pos_emb` -> `GPU_F32_BUF`.
+#[no_mangle]
+pub unsafe extern "C" fn wasm_vision_embed_patches_rgb(rgb_ptr: *const u8, width: usize, height: usize) -> usize {
+    let data = std::slice::from_raw_parts(rgb_ptr, width * height * 3).to_vec();
+    let img = RgbImage { width, height, data };
+    VISION_MODEL.with(|cell| {
+        let guard = cell.borrow();
+        let Some(v) = guard.as_ref() else {
+            return set_result(r#"{"error":"no vision model loaded"}"#.into());
+        };
+        let (x, n_seq) = v.embed_patches(&img);
+        let d = v.cfg.d_model;
+        GPU_F32_BUF.with(|b| *b.borrow_mut() = x);
+        set_result(format!("{{\"ok\":true,\"n_seq\":{n_seq},\"d_model\":{d}}}"))
+    })
+}
+
+/// Stage 3 of WebGPU-accelerated vision encoding: takes GPU-encoded `[n_seq * d_model]` f32 features,
+/// runs `post_ln` + pixel-shuffle + multimodal projector -> writes visual tokens to `GPU_F32_BUF`.
+#[no_mangle]
+pub unsafe extern "C" fn wasm_vision_project_features(feat_ptr: *const f32, n_seq: usize, d_model: usize) -> usize {
+    let slice = std::slice::from_raw_parts(feat_ptr, n_seq * d_model);
+    VISION_MODEL.with(|cell| {
+        let guard = cell.borrow();
+        let Some(v) = guard.as_ref() else {
+            return set_result(r#"{"error":"no vision model loaded"}"#.into());
+        };
+        let pool = TmacPool::new(1);
+        let (embs, n_tok, dim) = v.project_features(slice, n_seq, &pool);
+        GPU_F32_BUF.with(|b| *b.borrow_mut() = embs);
+        set_result(format!("{{\"ok\":true,\"n_tokens\":{n_tok},\"dim\":{dim}}}"))
     })
 }

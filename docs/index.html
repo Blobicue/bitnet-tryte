@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>bitnet-tryte v0.18.0 — Zero-Dep 1.58-Bit BitNet, Multimodal Vision &amp; Whisper Voice Studio</title>
+<title>bitnet-tryte v0.19.0 — Zero-Dep 1.58-Bit BitNet, WebGPU Vision &amp; Whisper Voice Studio</title>
 <style>
   :root {
     --bg: #080b11;
@@ -168,8 +168,8 @@
       <div class="brand">
         <div class="logo">{-1}</div>
         <div>
-          <h1>bitnet-tryte <span id="ver" style="color:var(--cyan);font-family:var(--mono);font-size:15px;">v0.18.0</span></h1>
-          <div class="subtitle">Zero-Dependency Pure-Rust 1.58-Bit BitNet, WebGPU Sparse MoE, Multimodal Vision (<code>SmolVLM</code>), Whisper Voice STT/TTS &amp; 105-Model Hub &middot; Speculative Decoding + MCP + <code>.tchain</code> Vaults</div>
+          <h1>bitnet-tryte <span id="ver" style="color:var(--cyan);font-family:var(--mono);font-size:15px;">v0.19.0</span></h1>
+          <div class="subtitle">Zero-Dependency Pure-Rust 1.58-Bit BitNet, WebGPU SigLIP Vision &amp; Sparse MoE, Whisper Voice STT/TTS &amp; 105-Model Hub &middot; Batched GEMM + OpenAI Audio + MCP + Signed <code>.tchain</code></div>
         </div>
       </div>
       <div class="links">
@@ -349,6 +349,9 @@
           <button class="btn" id="btn-voice-wav" style="padding:7px 9px;font-size:12px;" disabled title="Transcribe any local .wav audio file with zero-crate Whisper-Tiny in WASM">&#x1F3B5; WAV</button>
           <label style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:var(--muted);cursor:pointer;padding:0 4px;" title="Speak assistant replies aloud using browser SpeechSynthesis">
             <input type="checkbox" id="tts-mode-toggle" /> &#x1F50A; TTS
+          </label>
+          <label style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:var(--muted);cursor:pointer;padding:0 4px;" title="Hands-Free Voice Loop: Speak -> Whisper STT -> LLM -> TTS -> auto-listen for next turn">
+            <input type="checkbox" id="voice-loop-toggle" /> &#x1F504; Loop
           </label>
           <input id="chat-input" type="text" placeholder="Ask anything, speak via Whisper Voice, or snap a webcam photo for SmolVLM..." style="flex:1;min-width:160px;font-family:var(--sans);" disabled />
           <button class="btn primary" id="btn-chat-send" disabled>Send</button>
@@ -1170,7 +1173,9 @@
         showGgufSummary(m.model.summary, m.model);
         const isGpu = m.backend === 'webgpu';
         const qTag = m.quantLabel || 'Q4_32';
-        const visTag = activeVisionLoaded ? ' + SigLIP Vision' : '';
+        const visTag = activeVisionLoaded
+          ? (m.vision && m.vision.gpuAccelerated ? ' + WebGPU SigLIP' : ' + SigLIP Vision')
+          : '';
         const backendBadge = isGpu ? `WebGPU ${qTag}${visTag}` : `WASM simd128${visTag}`;
         $('active-model-pill').textContent = `· ${m.label} [${backendBadge}]`;
         $('chat-input').disabled = false;
@@ -1181,7 +1186,10 @@
           ? `${(m.vramBytes / 1048576).toFixed(1)} MB GPU VRAM (${qTag}), F32 KV`
           : `${((m.model.tmac_kb + m.model.emb_kb) / 1024).toFixed(1)} MB WASM RAM, Q8 KV`;
         const fbNote = m.fallbackReason ? ` (WebGPU fallback: ${m.fallbackReason})` : '';
-        const vNote = activeVisionLoaded ? ` · mmproj loaded (${m.vision.image_size}×${m.vision.image_size} -> 64 visual tokens)` : '';
+        const vGpuNote = (m.vision && m.vision.gpuAccelerated)
+          ? ` [WebGPU WGSL ${(m.vision.gpuVramBytes / 1048576).toFixed(1)} MB VRAM]`
+          : '';
+        const vNote = activeVisionLoaded ? ` · mmproj loaded (${m.vision.image_size}×${m.vision.image_size} -> 64 visual tokens${vGpuNote})` : '';
         appendMsg('sys', `Ready [${backendBadge}]: ${m.label} (${srcTag}, loaded in ${(m.loadMs / 1000).toFixed(2)} s, ${memSummary})${vNote}${fbNote}.`);
       } else if (m.type === 'chain_embedded') {
         activeChainBytes = new Uint8Array(m.chainBytes);
@@ -1215,10 +1223,15 @@
         if (finalReply && !activeModelIsDemo) {
           chatHistory.push([lastUserPrompt, finalReply]);
         }
-        if (finalReply && $('tts-mode-toggle') && $('tts-mode-toggle').checked && 'speechSynthesis' in window) {
+        if (finalReply && (($('tts-mode-toggle') && $('tts-mode-toggle').checked) || ($('voice-loop-toggle') && $('voice-loop-toggle').checked)) && 'speechSynthesis' in window) {
           try {
             window.speechSynthesis.cancel();
             const utt = new SpeechSynthesisUtterance(finalReply.replace(/[`*_#>\[\]]/g, ' '));
+            utt.onend = () => {
+              if ($('voice-loop-toggle') && $('voice-loop-toggle').checked && !micRecording) {
+                $('btn-voice-mic').click();
+              }
+            };
             window.speechSynthesis.speak(utt);
           } catch (_) {}
         }
@@ -1226,7 +1239,10 @@
         const bTag = m.backend === 'webgpu' ? 'WebGPU' : 'WASM';
         const kvLabel = m.backend === 'webgpu' ? 'GPU KV' : 'Q8 KV';
         const tpsStr = `${m.decodeTps.toFixed(1)} tok/s`;
-        $('chat-telemetry').textContent = `[${bTag}] Done${tag}: ${m.generated} tok in ${(m.decodeMs / 1000).toFixed(2)} s (${tpsStr}) | ${kvLabel} ${(m.kvBytes / 1024).toFixed(1)} KB`;
+        const visStr = m.visionEncMs
+          ? ` | SigLIP (${m.visionBackend === 'webgpu' ? 'WebGPU' : 'WASM'}): ${m.visionEncMs.toFixed(0)} ms`
+          : '';
+        $('chat-telemetry').textContent = `[${bTag}] Done${tag}: ${m.generated} tok in ${(m.decodeMs / 1000).toFixed(2)} s (${tpsStr})${visStr} | ${kvLabel} ${(m.kvBytes / 1024).toFixed(1)} KB`;
         if (activeAssistantEl && finalReply) {
           const foot = document.createElement('div');
           foot.className = 'msg-foot';
