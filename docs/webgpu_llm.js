@@ -1,6 +1,6 @@
-// Zero-dependency WebGPU WGSL Full-Model Transformer Engine for bitnet-tryte (v0.9.0)
-// Runs full causal Transformers (BitNet TQ1_0/I2_S, Q4_K_M, Q5_0, Q6_K, Q4_0, Q8_0)
-// directly on the browser GPU via 7 compact WGSL compute shaders + unified Q8_32 weights.
+// Zero-dependency WebGPU WGSL Full-Model Transformer Engine for bitnet-tryte (v0.11.0)
+// Runs full causal Transformers (BitNet TQ1_0/I2_S, Llama-3, Qwen2.5, Qwen3, Gemma 2/3, Phi-3/4)
+// directly on the browser GPU via 8 compact WGSL compute shaders + unified Q8_32 weights.
 'use strict';
 
 (function (globalScope) {
@@ -8,7 +8,7 @@
 struct EmbedCfg {
   cols: u32,
   bpr: u32,
-  _p0: u32,
+  embed_scale: f32,
   _p1: u32,
 };
 struct StepParams {
@@ -34,7 +34,55 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let shift = 24u - byte_lane * 8u;
   let q = (bitcast<i32>(qs[word_idx]) << shift) >> 24u;
   let sc = scales[step.row_local * cfg.bpr + blk];
-  out_x[col] = f32(q) * sc;
+  out_x[col] = f32(q) * sc * cfg.embed_scale;
+}
+`;
+
+  const WGSL_HEAD_RMSNORM = /* wgsl */ `
+struct HeadNormCfg {
+  head_dim: u32,
+  eps: f32,
+  _p0: u32,
+  _p1: u32,
+};
+@group(0) @binding(0) var<storage, read_write> x_buf: array<f32>;
+@group(0) @binding(1) var<storage, read> weight: array<f32>;
+@group(0) @binding(2) var<uniform> cfg: HeadNormCfg;
+
+var<workgroup> sdata: array<f32, 64>;
+
+@compute @workgroup_size(64)
+fn main(
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(local_invocation_id) lid_v: vec3<u32>
+) {
+  let base = wid.x * cfg.head_dim;
+  let lid = lid_v.x;
+  var sum_sq: f32 = 0.0;
+  var i = lid;
+  while (i < cfg.head_dim) {
+    let v = x_buf[base + i];
+    sum_sq += v * v;
+    i += 64u;
+  }
+  sdata[lid] = sum_sq;
+  workgroupBarrier();
+
+  var stride = 32u;
+  while (stride > 0u) {
+    if (lid < stride) {
+      sdata[lid] += sdata[lid + stride];
+    }
+    workgroupBarrier();
+    stride = stride >> 1u;
+  }
+
+  let inv_rms = inverseSqrt(sdata[0] / f32(cfg.head_dim) + cfg.eps);
+  i = lid;
+  while (i < cfg.head_dim) {
+    x_buf[base + i] = x_buf[base + i] * inv_rms * weight[i];
+    i += 64u;
+  }
 }
 `;
 
@@ -237,6 +285,10 @@ struct AttnCfg {
   n_kv_heads: u32,
   head_dim: u32,
   max_seq: u32,
+  attn_scale: f32,
+  attn_softcap: f32,
+  sliding_window: u32,
+  _p0: u32,
 };
 struct StepParams {
   row_local: u32,
@@ -269,11 +321,11 @@ fn main(
   let q_off = h * hd;
   let kv_off = kv_h * hd;
   let score_base = h * cfg.max_seq;
-  let inv_sqrt_hd = inverseSqrt(f32(hd));
+  let t_start = select(0u, seq_len - cfg.sliding_window, cfg.sliding_window > 0u && seq_len > cfg.sliding_window);
 
-  // Phase 1: Q·K^T / sqrt(hd) and max score across 0..seq_len
+  // Phase 1: Q·K^T * attn_scale (+ optional Gemma logit softcap) and max score across t_start..seq_len
   var local_max: f32 = -1e30;
-  var t = lid;
+  var t = t_start + lid;
   while (t < seq_len) {
     let k_base = t * kv_dim + kv_off;
     var dot_v: f32 = 0.0;
@@ -282,7 +334,10 @@ fn main(
       dot_v += q_buf[q_off + d] * k_cache[k_base + d];
       d += 1u;
     }
-    let sc = dot_v * inv_sqrt_hd;
+    var sc = dot_v * cfg.attn_scale;
+    if (cfg.attn_softcap > 0.0) {
+      sc = cfg.attn_softcap * tanh(sc / cfg.attn_softcap);
+    }
     scores[score_base + t] = sc;
     local_max = max(local_max, sc);
     t += 64u;
@@ -302,7 +357,7 @@ fn main(
 
   // Phase 2: exp(s - max) and sum
   var local_sum: f32 = 0.0;
-  t = lid;
+  t = t_start + lid;
   while (t < seq_len) {
     let e = exp(scores[score_base + t] - max_s);
     scores[score_base + t] = e;
@@ -326,7 +381,7 @@ fn main(
   var d = lid;
   while (d < hd) {
     var acc: f32 = 0.0;
-    var ti = 0u;
+    var ti = t_start;
     while (ti < seq_len) {
       let w = scores[score_base + ti] * inv_sum;
       acc += w * v_cache[ti * kv_dim + kv_off + d];
@@ -341,7 +396,7 @@ fn main(
   const WGSL_FFN_ACT_MUL = /* wgsl */ `
 struct ActCfg {
   n: u32,
-  use_relu2: u32,
+  act_mode: u32,
   _p0: u32,
   _p1: u32,
 };
@@ -355,9 +410,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (i >= cfg.n) { return; }
   let g = gate[i];
   var act: f32;
-  if (cfg.use_relu2 != 0u) {
+  if (cfg.act_mode == 1u) {
     let r = max(g, 0.0);
     act = r * r;
+  } else if (cfg.act_mode == 2u) {
+    let inner = 0.7978845608 * g * (1.0 + 0.044715 * g * g);
+    act = 0.5 * g * (1.0 + tanh(inner));
   } else {
     act = g / (1.0 + exp(-g));
   }
@@ -565,6 +623,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       return this._uploadTypedArray(u32, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
     }
 
+    _makeUniformBytes(byteLen, fillFn) {
+      const ab = new ArrayBuffer(byteLen);
+      const u32 = new Uint32Array(ab);
+      const f32 = new Float32Array(ab);
+      fillFn(u32, f32);
+      return this._uploadTypedArray(u32, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+    }
+
     async _initPipelines() {
       if (this.pipelines) return;
       const d = this.device;
@@ -576,6 +642,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       this.pipelines = {
         embed: mk(WGSL_EMBED_Q8),
         rmsnorm: mk(WGSL_RMSNORM),
+        headRmsnorm: mk(WGSL_HEAD_RMSNORM),
         matvec: mk(WGSL_MATVEC_Q8),
         ropeKv: mk(WGSL_ROPE_KV),
         gqa: mk(WGSL_GQA_ATTN),
@@ -648,6 +715,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       });
     }
 
+    _buildHeadRmsNormBindGroup(xBuf, wBuf, headDim, eps) {
+      const cfgBuf = this._makeUniformMixed({ u0: headDim, f1: eps });
+      return this.device.createBindGroup({
+        layout: this.pipelines.headRmsnorm.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: xBuf } },
+          { binding: 1, resource: { buffer: wBuf } },
+          { binding: 2, resource: { buffer: cfgBuf } },
+        ],
+      });
+    }
+
     async loadFromWasm(wasm, readJsonFn, onProgress) {
       this.destroy();
       await this._initPipelines();
@@ -657,10 +736,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       if (meta.error) throw new Error(meta.error);
       this.meta = meta;
       const { n_layers, d_model, n_heads, n_kv_heads, d_ff, vocab_size, rms_eps, use_relu2, neox_rope } = meta;
-      const head_dim = d_model / n_heads;
+      const head_dim = meta.head_dim || (d_model / n_heads);
+      const q_dim = meta.q_dim || (n_heads * head_dim);
       const kv_dim = n_kv_heads * head_dim;
       const d_pad = Math.ceil(d_model / 32) * 32;
+      const q_pad = Math.ceil(q_dim / 32) * 32;
+      const kv_pad = Math.ceil(kv_dim / 32) * 32;
       const dff_pad = Math.ceil(d_ff / 32) * 32;
+      const embed_scale = meta.embed_scale || 1.0;
+      const attn_scale = meta.attn_scale || (1.0 / Math.sqrt(head_dim));
+      const attn_softcap = meta.attn_logit_softcap || 0.0;
+      const sliding_window = meta.sliding_window || 0;
+      const act_mode = meta.ffn_act === 'relu2' ? 1 : (meta.ffn_act === 'geglu' ? 2 : (use_relu2 ? 1 : 0));
       this.maxSeq = n_layers >= 24 ? 1024 : 2048;
 
       const d = this.device;
@@ -677,11 +764,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       const rw = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
       this.xBuf = this._makeStorageBuffer(d_pad * 4, rw);
       this.xnBuf = this._makeStorageBuffer(d_pad * 4, rw);
-      this.qBuf = this._makeStorageBuffer(d_pad * 4, rw);
-      this.kBuf = this._makeStorageBuffer(Math.max(kv_dim, 32) * 4, rw);
-      this.vBuf = this._makeStorageBuffer(Math.max(kv_dim, 32) * 4, rw);
-      this.attnBuf = this._makeStorageBuffer(d_pad * 4, rw);
-      this.attnNBuf = this._makeStorageBuffer(d_pad * 4, rw);
+      this.qBuf = this._makeStorageBuffer(q_pad * 4, rw);
+      this.kBuf = this._makeStorageBuffer(Math.max(kv_pad, 32) * 4, rw);
+      this.vBuf = this._makeStorageBuffer(Math.max(kv_pad, 32) * 4, rw);
+      this.attnBuf = this._makeStorageBuffer(q_pad * 4, rw);
+      this.attnNBuf = this._makeStorageBuffer(q_pad * 4, rw);
       this.projBuf = this._makeStorageBuffer(d_pad * 4, rw);
       this.gateBuf = this._makeStorageBuffer(dff_pad * 4, rw);
       this.upBuf = this._makeStorageBuffer(dff_pad * 4, rw);
@@ -693,17 +780,30 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
       }));
 
-      // Upload RoPE inv_freqs and output_norm
+      // Upload RoPE inv_freqs (+ optional local SWA inv_freqs for Gemma 3) and output_norm
       const invLen = wasm.wasm_gpu_stage_inv_freqs();
       this.invFreqsBuf = this._uploadStagedF32Vec(wasm, invLen);
+      const invLocalLen = wasm.wasm_gpu_stage_inv_freqs_local ? wasm.wasm_gpu_stage_inv_freqs_local() : 0;
+      this.invFreqsLocalBuf = invLocalLen > 0 ? this._uploadStagedF32Vec(wasm, invLocalLen) : null;
       const onLen = wasm.wasm_gpu_stage_output_norm();
       const outNormBuf = this._uploadStagedF32Vec(wasm, onLen);
       this.outNormBg = this._buildRmsNormBindGroup(this.xBuf, outNormBuf, this.xnBuf, d_model, rms_eps);
 
-      // Shared configs for RoPE, GQA, FFN activation, residual add
+      // Shared configs for RoPE, GQA (global + optional local SWA), FFN activation, residual add
       const ropeCfgBuf = this._makeUniformU32([n_heads, n_kv_heads, head_dim, neox_rope ? 1 : 0]);
-      const attnCfgBuf = this._makeUniformU32([n_heads, n_kv_heads, head_dim, this.maxSeq]);
-      const actCfgBuf = this._makeUniformU32([d_ff, use_relu2 ? 1 : 0, 0, 0]);
+      const mkAttnCfg = (sw) => this._makeUniformBytes(32, (u32, f32) => {
+        u32[0] = n_heads;
+        u32[1] = n_kv_heads;
+        u32[2] = head_dim;
+        u32[3] = this.maxSeq;
+        f32[4] = attn_scale;
+        f32[5] = attn_softcap;
+        u32[6] = sw;
+        u32[7] = 0;
+      });
+      const attnCfgGlobalBuf = mkAttnCfg(0);
+      const attnCfgLocalBuf = sliding_window > 0 ? mkAttnCfg(sliding_window) : attnCfgGlobalBuf;
+      const actCfgBuf = this._makeUniformU32([d_ff, act_mode, 0, 0]);
       const addCfgBuf = this._makeUniformU32([d_model, 0, 0, 0]);
 
       this.ffnActBg = d.createBindGroup({
@@ -722,6 +822,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
           { binding: 2, resource: { buffer: addCfgBuf } },
         ],
       });
+      this.vecAddXnBg = d.createBindGroup({
+        layout: this.pipelines.vecAdd.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: this.xBuf } },
+          { binding: 1, resource: { buffer: this.xnBuf } },
+          { binding: 2, resource: { buffer: addCfgBuf } },
+        ],
+      });
 
       // Chunked token_embd upload (strictly <= 48 MiB and <= 32768 rows per chunk -> safe on EVERY GPU!)
       const maxChunkBytes = 48 * 1024 * 1024;
@@ -731,7 +839,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         const r1 = Math.min(vocab_size, r0 + chunkRows);
         wasm.wasm_gpu_stage_embed_chunk(r0, r1);
         const mat = this._uploadStagedQ8Matrix(wasm, readJsonFn, { rowStart: r0 });
-        const embCfg = this._makeUniformU32([d_model, mat.bpr, 0, 0]);
+        const embCfg = this._makeUniformBytes(16, (u32, f32) => {
+          u32[0] = d_model;
+          u32[1] = mat.bpr;
+          f32[2] = embed_scale;
+          u32[3] = 0;
+        });
         const embedBg = d.createBindGroup({
           layout: this.pipelines.embed.getBindGroupLayout(0),
           entries: [
@@ -773,6 +886,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         const vBiasBuf = this._uploadStagedF32Vec(wasm, wasm.wasm_gpu_stage_layer_vec(li, 4));
         const ffnNormBuf = this._uploadStagedF32Vec(wasm, wasm.wasm_gpu_stage_layer_vec(li, 5));
         const ffnSubBuf = this._uploadStagedF32Vec(wasm, wasm.wasm_gpu_stage_layer_vec(li, 6));
+        const qNormBuf = this._uploadStagedF32Vec(wasm, wasm.wasm_gpu_stage_layer_vec(li, 7));
+        const kNormBuf = this._uploadStagedF32Vec(wasm, wasm.wasm_gpu_stage_layer_vec(li, 8));
+        const postAttnNormBuf = this._uploadStagedF32Vec(wasm, wasm.wasm_gpu_stage_layer_vec(li, 9));
+        const postFfnNormBuf = this._uploadStagedF32Vec(wasm, wasm.wasm_gpu_stage_layer_vec(li, 10));
+        const isLocalSwa = wasm.wasm_gpu_layer_is_local_swa ? (wasm.wasm_gpu_layer_is_local_swa(li) !== 0) : false;
 
         const stageMat = (matId) => {
           wasm.wasm_gpu_stage_layer_matrix(li, matId);
@@ -793,7 +911,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         const qOp = this._buildMatvecBindGroup(wq, this.xnBuf, qBiasBuf, this.qBuf, 0);
         const kOp = this._buildMatvecBindGroup(wk, this.xnBuf, kBiasBuf, this.kBuf, 0);
         const vOp = this._buildMatvecBindGroup(wv, this.xnBuf, vBiasBuf, this.vBuf, 0);
+        const qNormBg = qNormBuf ? this._buildHeadRmsNormBindGroup(this.qBuf, qNormBuf, head_dim, rms_eps) : null;
+        const kNormBg = kNormBuf ? this._buildHeadRmsNormBindGroup(this.kBuf, kNormBuf, head_dim, rms_eps) : null;
 
+        const layerInvFreqs = (isLocalSwa && this.invFreqsLocalBuf) ? this.invFreqsLocalBuf : this.invFreqsBuf;
         const ropeKvBg = d.createBindGroup({
           layout: this.pipelines.ropeKv.getBindGroupLayout(0),
           entries: [
@@ -802,7 +923,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             { binding: 2, resource: { buffer: this.vBuf } },
             { binding: 3, resource: { buffer: kCache } },
             { binding: 4, resource: { buffer: vCache } },
-            { binding: 5, resource: { buffer: this.invFreqsBuf } },
+            { binding: 5, resource: { buffer: layerInvFreqs } },
             { binding: 6, resource: { buffer: ropeCfgBuf } },
             { binding: 7, resource: { buffer: this.stepUniformBuf } },
           ],
@@ -815,7 +936,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             { binding: 2, resource: { buffer: vCache } },
             { binding: 3, resource: { buffer: this.scoresBuf } },
             { binding: 4, resource: { buffer: this.attnBuf } },
-            { binding: 5, resource: { buffer: attnCfgBuf } },
+            { binding: 5, resource: { buffer: isLocalSwa ? attnCfgLocalBuf : attnCfgGlobalBuf } },
             { binding: 6, resource: { buffer: this.stepUniformBuf } },
           ],
         });
@@ -823,11 +944,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let attnSubBg = null;
         let oOp;
         if (attnSubBuf) {
-          attnSubBg = this._buildRmsNormBindGroup(this.attnBuf, attnSubBuf, this.attnNBuf, d_model, rms_eps);
+          attnSubBg = this._buildRmsNormBindGroup(this.attnBuf, attnSubBuf, this.attnNBuf, q_dim, rms_eps);
           oOp = this._buildMatvecBindGroup(wo, this.attnNBuf, null, this.projBuf, 0);
         } else {
           oOp = this._buildMatvecBindGroup(wo, this.attnBuf, null, this.projBuf, 0);
         }
+        const postAttnNormBg = postAttnNormBuf
+          ? this._buildRmsNormBindGroup(this.projBuf, postAttnNormBuf, this.xnBuf, d_model, rms_eps)
+          : null;
 
         const ffnNormBg = this._buildRmsNormBindGroup(this.xBuf, ffnNormBuf, this.xnBuf, d_model, rms_eps);
         const gateOp = this._buildMatvecBindGroup(wGate, this.xnBuf, null, this.gateBuf, 0);
@@ -841,10 +965,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         } else {
           downOp = this._buildMatvecBindGroup(wDown, this.gateBuf, null, this.projBuf, 0);
         }
+        const postFfnNormBg = postFfnNormBuf
+          ? this._buildRmsNormBindGroup(this.projBuf, postFfnNormBuf, this.xnBuf, d_model, rms_eps)
+          : null;
 
         this.layers.push({
-          attnNormBg, qOp, kOp, vOp, ropeKvBg, gqaBg, attnSubBg, oOp,
-          ffnNormBg, gateOp, upOp, ffnSubBg, downOp,
+          attnNormBg, qOp, kOp, vOp, qNormBg, kNormBg, ropeKvBg, gqaBg, attnSubBg, oOp, postAttnNormBg,
+          ffnNormBg, gateOp, upOp, ffnSubBg, downOp, postFfnNormBg,
         });
       }
 
@@ -866,7 +993,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     kvBytesActive() {
       if (!this.meta) return 0;
-      const head_dim = this.meta.d_model / this.meta.n_heads;
+      const head_dim = this.meta.head_dim || (this.meta.d_model / this.meta.n_heads);
       const kv_dim = this.meta.n_kv_heads * head_dim;
       return this.cachedTokens.length * this.meta.n_layers * 2 * kv_dim * 4;
     }
@@ -891,7 +1018,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       const pass = enc.beginComputePass();
       const p = this.pipelines;
       const wgEmbed = Math.ceil(m.d_model / 64);
-      const head_dim = m.d_model / m.n_heads;
+      const head_dim = m.head_dim || (m.d_model / m.n_heads);
       const wgRope = Math.ceil(((m.n_heads + m.n_kv_heads) * (head_dim / 2)) / 64);
       const wgFfn = Math.ceil(m.d_ff / 64);
       const wgAdd = Math.ceil(m.d_model / 64);
@@ -917,6 +1044,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         pass.setBindGroup(0, L.vOp.bg);
         pass.dispatchWorkgroups(L.vOp.rows);
 
+        if (L.qNormBg || L.kNormBg) {
+          pass.setPipeline(p.headRmsnorm);
+          if (L.qNormBg) {
+            pass.setBindGroup(0, L.qNormBg);
+            pass.dispatchWorkgroups(m.n_heads);
+          }
+          if (L.kNormBg) {
+            pass.setBindGroup(0, L.kNormBg);
+            pass.dispatchWorkgroups(m.n_kv_heads);
+          }
+        }
+
         pass.setPipeline(p.ropeKv);
         pass.setBindGroup(0, L.ropeKvBg);
         pass.dispatchWorkgroups(wgRope);
@@ -935,9 +1074,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         pass.setBindGroup(0, L.oOp.bg);
         pass.dispatchWorkgroups(L.oOp.rows);
 
-        pass.setPipeline(p.vecAdd);
-        pass.setBindGroup(0, this.vecAddBg);
-        pass.dispatchWorkgroups(wgAdd);
+        if (L.postAttnNormBg) {
+          pass.setPipeline(p.rmsnorm);
+          pass.setBindGroup(0, L.postAttnNormBg);
+          pass.dispatchWorkgroups(1);
+          pass.setPipeline(p.vecAdd);
+          pass.setBindGroup(0, this.vecAddXnBg);
+          pass.dispatchWorkgroups(wgAdd);
+        } else {
+          pass.setPipeline(p.vecAdd);
+          pass.setBindGroup(0, this.vecAddBg);
+          pass.dispatchWorkgroups(wgAdd);
+        }
 
         pass.setPipeline(p.rmsnorm);
         pass.setBindGroup(0, L.ffnNormBg);
@@ -963,9 +1111,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         pass.setBindGroup(0, L.downOp.bg);
         pass.dispatchWorkgroups(L.downOp.rows);
 
-        pass.setPipeline(p.vecAdd);
-        pass.setBindGroup(0, this.vecAddBg);
-        pass.dispatchWorkgroups(wgAdd);
+        if (L.postFfnNormBg) {
+          pass.setPipeline(p.rmsnorm);
+          pass.setBindGroup(0, L.postFfnNormBg);
+          pass.dispatchWorkgroups(1);
+          pass.setPipeline(p.vecAdd);
+          pass.setBindGroup(0, this.vecAddXnBg);
+          pass.dispatchWorkgroups(wgAdd);
+        } else {
+          pass.setPipeline(p.vecAdd);
+          pass.setBindGroup(0, this.vecAddBg);
+          pass.dispatchWorkgroups(wgAdd);
+        }
       }
 
       // 3. Final RMSNorm + chunked lm_head
@@ -1000,6 +1157,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       const mapped = new Float32Array(this.logitsReadBuf.getMappedRange());
       const copy = new Float32Array(mapped);
       this.logitsReadBuf.unmap();
+      const cap = this.meta && this.meta.final_logit_softcap ? this.meta.final_logit_softcap : 0;
+      if (cap > 0) {
+        for (let i = 0; i < copy.length; i++) {
+          copy[i] = cap * Math.tanh(copy[i] / cap);
+        }
+      }
       return copy;
     }
 

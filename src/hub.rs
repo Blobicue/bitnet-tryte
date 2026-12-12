@@ -78,6 +78,26 @@ pub const PRESETS: &[ModelPreset] = &[
         recommend_q8_head: true,
     },
     ModelPreset {
+        alias: "qwen3-0.6b",
+        short_aliases: &["qwen3", "qwen3-0.6"],
+        display_name: "Alibaba Qwen3-0.6B (600M, Q4_K_M, QK-Norm)",
+        filename: "Qwen_Qwen3-0.6B-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/Qwen_Qwen3-0.6B-GGUF/resolve/main/Qwen_Qwen3-0.6B-Q4_K_M.gguf",
+        size_mb: 462,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+    },
+    ModelPreset {
+        alias: "phi-3.5-mini",
+        short_aliases: &["phi3.5", "phi3", "phi"],
+        display_name: "Microsoft Phi-3.5-Mini-Instruct (3.8B, Q4_K_M, Fused QKV)",
+        filename: "Phi-3.5-mini-instruct-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/Phi-3.5-mini-instruct-GGUF/resolve/main/Phi-3.5-mini-instruct-Q4_K_M.gguf",
+        size_mb: 2393,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+    },
+    ModelPreset {
         alias: "smollm2-135m",
         short_aliases: &["smollm2", "smollm", "tiny"],
         display_name: "HuggingFace SmolLM2-135M-Instruct (135M, Q4_K_M)",
@@ -266,6 +286,8 @@ mod tests {
         assert_eq!(find_preset("qwen").unwrap().alias, "qwen2.5-0.5b");
         assert_eq!(find_preset("gemma").unwrap().alias, "gemma-3-1b");
         assert_eq!(find_preset("gemma2").unwrap().alias, "gemma-2-2b");
+        assert_eq!(find_preset("qwen3").unwrap().alias, "qwen3-0.6b");
+        assert_eq!(find_preset("phi3").unwrap().alias, "phi-3.5-mini");
         assert_eq!(find_preset("tiny").unwrap().alias, "smollm2-135m");
         assert!(find_preset("nonexistent-xyz").is_none());
         assert!(!cache_dir().as_os_str().is_empty());

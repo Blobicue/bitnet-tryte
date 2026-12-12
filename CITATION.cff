@@ -2,20 +2,20 @@ cff-version: 1.2.0
 message: "If you use bitnet-tryte in research or software, please cite it as below."
 type: software
 title: "bitnet-tryte: Zero-Dependency Pure-Rust 1.58-Bit BitNet & Universal GGUF Inference Engine"
-version: 0.10.1
+version: 0.11.0
 doi: "10.5281/zenodo.25087354"
 date-released: 2026-12-12
 license: MIT
 repository-code: "https://github.com/Blobicue/bitnet-tryte"
 url: "https://blobicue.github.io/bitnet-tryte/"
 abstract: >-
-  Zero-dependency pure-Rust 1.58-bit balanced-ternary BitNet, Google Gemma 2/3
-  (GeGLU, QK-Norm, logit softcap, dual RoPE/SWA, SentencePiece), and universal
-  GGUF (I2_S, TQ1_0, TQ2_0, Q4_K, Q5_K, Q6_K, Q5_0, Q4_0, Q8_0) LLM engine with
-  a built-in SHA-256 + Merkle-tree .tchain model blockchain (hybrid inline &
-  sharded on-chain weights + verifiable inference receipts), full-model browser
-  WebGPU WGSL shaders (78.3 tok/s SmolLM2-135M), WASM simd128 fallback, NEON/AVX2
-  SIMD, and OpenAI HTTP/SSE server.
+  Zero-dependency pure-Rust 1.58-bit balanced-ternary BitNet, Google Gemma 2/3,
+  Alibaba Qwen3, Microsoft Phi-3/3.5/4 (zero-copy fused QKV/Gate+Up slicing),
+  and universal GGUF (I2_S, TQ1_0, TQ2_0, Q3_K, Q4_K, Q5_K, Q6_K, Q5_0, Q4_0,
+  Q8_0) LLM engine with a built-in SHA-256 + RFC 8032 Ed25519 + Merkle-tree P2P
+  .tchain model blockchain (chain keygen/serve/sync + signed receipts), full-model
+  browser WebGPU WGSL shaders (Gemma/Qwen3/BitNet parity), WASM simd128 fallback,
+  NEON/AVX2 SIMD, and OpenAI HTTP/SSE server.
 authors:
   - family-names: "Cruise"
     given-names: "Owen"

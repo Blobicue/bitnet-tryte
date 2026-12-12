@@ -8,7 +8,8 @@
 //!   per-256-weight `GGML_TYPE_TQ1_0` / `TQ2_0` block scales natively.
 
 use crate::gguf::{
-    f16_to_f32, get_scale_min_k4, unpack_i2_s, unpack_tq1_0, unpack_tq2_0, GgmlType, GgufFile, QK_K,
+    f16_to_f32, get_scale_min_k4, unpack_i2_s, unpack_q3_k_scales, unpack_tq1_0, unpack_tq2_0,
+    GgmlType, GgufFile, QK_K,
 };
 use crate::ternary::TernaryMatrix;
 use std::cell::UnsafeCell;
@@ -1373,6 +1374,78 @@ fn eval_q8_mat_row_range(
     }
 }
 
+/// Native K-quant `GGML_TYPE_Q3_K` weight matrix (`110 B / 256 weights = 3.4375 bpw`).
+#[derive(Debug, Clone)]
+pub struct Q3KMatrix {
+    pub rows: usize,
+    pub cols: usize,
+    pub super_blocks_per_row: usize,
+    /// Raw `llama.cpp` `block_q3_K` bytes (`rows * super_blocks_per_row * 110`).
+    pub raw: Vec<u8>,
+}
+
+impl Q3KMatrix {
+    pub fn from_q3_k_bytes(raw: &[u8], rows: usize, cols: usize) -> Self {
+        assert_eq!(cols % QK_K, 0, "Q3_K requires cols multiple of 256");
+        let sbpr = cols / QK_K;
+        assert_eq!(raw.len(), rows * sbpr * 110);
+        Self { rows, cols, super_blocks_per_row: sbpr, raw: raw.to_vec() }
+    }
+
+    pub fn packed_bytes(&self) -> usize {
+        self.raw.len()
+    }
+}
+
+fn eval_q3k_row_range(
+    mat: &Q3KMatrix,
+    xin: &Q32InputVec,
+    out: &mut [f32],
+    row_start: usize,
+    row_end: usize,
+) {
+    let sbpr = mat.super_blocks_per_row;
+    let lut = f16_lut();
+    let mut q_buf = [0i8; 256];
+    for r in row_start..row_end {
+        let row_raw = &mat.raw[r * sbpr * 110..(r + 1) * sbpr * 110];
+        let mut sum = 0.0f32;
+        for sb in 0..sbpr {
+            let raw = &row_raw[sb * 110..(sb + 1) * 110];
+            let hmask = &raw[0..32];
+            let qs = &raw[32..96];
+            let sc = unpack_q3_k_scales(&raw[96..108]);
+            let d = lut[u16::from_le_bytes([raw[108], raw[109]]) as usize];
+            for half in 0..2 {
+                let mut m = 1u8 << (half * 4);
+                let q = &qs[half * 32..(half + 1) * 32];
+                for sh_i in 0..4 {
+                    let shift = sh_i * 2;
+                    let base = half * 128 + sh_i * 32;
+                    for l in 0..32 {
+                        q_buf[base + l] = (((q[l] >> shift) & 3) as i8)
+                            - if (hmask[l] & m) != 0 { 0 } else { 4 };
+                    }
+                    m <<= 1;
+                }
+            }
+            let xq = &xin.quants[sb * QK_K..(sb + 1) * QK_K];
+            let xs = &xin.scales[sb * 8..(sb + 1) * 8];
+            let mut sb_acc = 0.0f32;
+            for ib in 0..16 {
+                let off = ib * 16;
+                let mut idot = 0i32;
+                for i in 0..16 {
+                    idot += (q_buf[off + i] as i32) * (xq[off + i] as i32);
+                }
+                sb_acc += (idot as f32) * ((sc[ib] as f32) * xs[ib / 2]);
+            }
+            sum += d * sb_acc;
+        }
+        out[r - row_start] = sum;
+    }
+}
+
 /// Native K-quant `GGML_TYPE_Q4_K` weight matrix (`144 B / 256 weights = 4.50 bpw`),
 /// matching `llama.cpp` `Q4_K_M` checkpoints bit-for-bit with zero memory expansion.
 #[derive(Debug, Clone)]
@@ -2377,6 +2450,7 @@ pub enum LinearLayer {
     Tmac(TmacMatrix),
     Q4(Q4Matrix),
     Q5(Q5Matrix),
+    Q3K(Q3KMatrix),
     Q4K(Q4KMatrix),
     Q5K(Q5KMatrix),
     Q6K(Q6KMatrix),
@@ -2384,8 +2458,79 @@ pub enum LinearLayer {
 }
 
 impl LinearLayer {
+    /// Load rows `[row_start..row_end]` of a fused 2D GGUF weight tensor (e.g. Phi-3/4 `attn_qkv.weight`
+    /// or fused `ffn_up.weight`) with zero re-quantization for all block-quantized formats!
+    pub fn from_gguf_tensor_row_slice(
+        gguf: &GgufFile,
+        name: &str,
+        row_start: usize,
+        row_end: usize,
+        prefer_ternary: bool,
+    ) -> io::Result<Self> {
+        let info = gguf.tensor_info(name).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("missing tensor {name}"))
+        })?;
+        if info.dims.len() != 2 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("expected 2D tensor {name}, got {:?}", info.dims),
+            ));
+        }
+        let cols = info.dims[0] as usize;
+        let total_rows = info.dims[1] as usize;
+        if row_end > total_rows || row_start >= row_end {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("row slice {row_start}..{row_end} out of bounds for {name} ({total_rows} rows)"),
+            ));
+        }
+        let rows = row_end - row_start;
+        let raw = gguf.tensor_bytes(info)?;
+        let row_bytes = |blck: usize, bsz: usize| (cols / blck) * bsz;
+        match info.dtype {
+            GgmlType::Q4_0 => {
+                let rb = row_bytes(32, 18);
+                Ok(Self::Q4(Q4Matrix::from_q4_0_bytes(&raw[row_start * rb..row_end * rb], rows, cols)))
+            }
+            GgmlType::Q5_0 => {
+                let rb = row_bytes(32, 22);
+                Ok(Self::Q5(Q5Matrix::from_q5_0_bytes(&raw[row_start * rb..row_end * rb], rows, cols)))
+            }
+            GgmlType::Q3_K => {
+                let rb = row_bytes(256, 110);
+                Ok(Self::Q3K(Q3KMatrix::from_q3_k_bytes(&raw[row_start * rb..row_end * rb], rows, cols)))
+            }
+            GgmlType::Q4_K => {
+                let rb = row_bytes(256, 144);
+                Ok(Self::Q4K(Q4KMatrix::from_q4_k_bytes(&raw[row_start * rb..row_end * rb], rows, cols)))
+            }
+            GgmlType::Q5_K => {
+                let rb = row_bytes(256, 176);
+                Ok(Self::Q5K(Q5KMatrix::from_q5_k_bytes(&raw[row_start * rb..row_end * rb], rows, cols)))
+            }
+            GgmlType::Q6_K => {
+                let rb = row_bytes(256, 210);
+                Ok(Self::Q6K(Q6KMatrix::from_q6_k_bytes(&raw[row_start * rb..row_end * rb], rows, cols)))
+            }
+            GgmlType::Q8_0 => {
+                let rb = row_bytes(32, 34);
+                Ok(Self::Q8(Q8Matrix::from_q8_0_bytes(&raw[row_start * rb..row_end * rb], rows, cols)))
+            }
+            _ => {
+                let all = gguf.read_tensor_f32(name)?;
+                let slice = &all[row_start * cols..row_end * cols];
+                if prefer_ternary {
+                    let (tm, _) = crate::quantize::quantize_absmean(slice, rows, cols);
+                    Ok(Self::Tmac(TmacMatrix::from_ternary(&tm)))
+                } else {
+                    Ok(Self::Q8(Q8Matrix::from_f32(slice, rows, cols)))
+                }
+            }
+        }
+    }
+
     /// Load any 2D GGUF weight tensor into its optimal native kernel (`Tmac` for `I2_S`/`TQ1_0`/`TQ2_0`,
-    /// `Q4` for `Q4_0`, `Q4K` for `Q4_K`, `Q6K` for `Q6_K`, `Q8` for `Q8_0` or non-BitNet `F16`/`BF16`/`F32`).
+    /// `Q4` for `Q4_0`, `Q3K`/`Q4K`/`Q5K`/`Q6K`, `Q8` for `Q8_0` or non-BitNet `F16`/`BF16`/`F32`).
     pub fn from_gguf_tensor(gguf: &GgufFile, name: &str, prefer_ternary: bool) -> io::Result<Self> {
         let info = gguf.tensor_info(name).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, format!("missing tensor {name}"))
@@ -2409,6 +2554,10 @@ impl LinearLayer {
             GgmlType::Q5_0 => {
                 let raw = gguf.tensor_bytes(info)?;
                 Ok(Self::Q5(Q5Matrix::from_q5_0_bytes(raw, rows, cols)))
+            }
+            GgmlType::Q3_K => {
+                let raw = gguf.tensor_bytes(info)?;
+                Ok(Self::Q3K(Q3KMatrix::from_q3_k_bytes(raw, rows, cols)))
             }
             GgmlType::Q4_K => {
                 let raw = gguf.tensor_bytes(info)?;
@@ -2442,6 +2591,7 @@ impl LinearLayer {
             Self::Tmac(m) => m.packed_bytes(),
             Self::Q4(m) => m.packed_bytes(),
             Self::Q5(m) => m.packed_bytes(),
+            Self::Q3K(m) => m.packed_bytes(),
             Self::Q4K(m) => m.packed_bytes(),
             Self::Q5K(m) => m.packed_bytes(),
             Self::Q6K(m) => m.packed_bytes(),
@@ -2454,6 +2604,7 @@ impl LinearLayer {
             Self::Tmac(_) => "T-MAC 1.58b",
             Self::Q4(_) => "Q4_0 SDOT",
             Self::Q5(_) => "Q5_0 SDOT",
+            Self::Q3K(_) => "Q3_K SDOT",
             Self::Q4K(_) => "Q4_K SDOT",
             Self::Q5K(_) => "Q5_K SDOT",
             Self::Q6K(_) => "Q6_K SDOT",
@@ -2466,6 +2617,7 @@ impl LinearLayer {
             Self::Tmac(m) => m.rows,
             Self::Q4(m) => m.rows,
             Self::Q5(m) => m.rows,
+            Self::Q3K(m) => m.rows,
             Self::Q4K(m) => m.rows,
             Self::Q5K(m) => m.rows,
             Self::Q6K(m) => m.rows,
@@ -2478,6 +2630,7 @@ impl LinearLayer {
             Self::Tmac(m) => m.cols,
             Self::Q4(m) => m.cols,
             Self::Q5(m) => m.cols,
+            Self::Q3K(m) => m.cols,
             Self::Q4K(m) => m.cols,
             Self::Q5K(m) => m.cols,
             Self::Q6K(m) => m.cols,
@@ -2587,6 +2740,45 @@ impl LinearLayer {
                         q.copy_from_slice(&q_row[b * 32..(b + 1) * 32]);
                         dst_scales.push(s_row[b]);
                         pack_i8_block32(&q, dst_qs);
+                    }
+                }
+            }
+            Self::Q3K(m) => {
+                let lut = f16_lut();
+                let sbpr = m.super_blocks_per_row;
+                let mut q_buf = [0i8; 256];
+                let mut fbuf = [0.0f32; 32];
+                for r in r0..r1 {
+                    let row_raw = &m.raw[r * sbpr * 110..(r + 1) * sbpr * 110];
+                    for sb in 0..sbpr {
+                        let raw = &row_raw[sb * 110..(sb + 1) * 110];
+                        let hmask = &raw[0..32];
+                        let qs = &raw[32..96];
+                        let sc = unpack_q3_k_scales(&raw[96..108]);
+                        let d = lut[u16::from_le_bytes([raw[108], raw[109]]) as usize];
+                        for half in 0..2 {
+                            let mut m_bit = 1u8 << (half * 4);
+                            let q = &qs[half * 32..(half + 1) * 32];
+                            for sh_i in 0..4 {
+                                let shift = sh_i * 2;
+                                let base = half * 128 + sh_i * 32;
+                                for l in 0..32 {
+                                    q_buf[base + l] = (((q[l] >> shift) & 3) as i8)
+                                        - if (hmask[l] & m_bit) != 0 { 0 } else { 4 };
+                                }
+                                m_bit <<= 1;
+                            }
+                        }
+                        for b32 in 0..8 {
+                            let sc_lo = d * (sc[b32 * 2] as f32);
+                            let sc_hi = d * (sc[b32 * 2 + 1] as f32);
+                            let off = b32 * 32;
+                            for i in 0..16 {
+                                fbuf[i] = (q_buf[off + i] as f32) * sc_lo;
+                                fbuf[i + 16] = (q_buf[off + 16 + i] as f32) * sc_hi;
+                            }
+                            quantize_f32_block32_into(&fbuf, dst_qs, dst_scales);
+                        }
                     }
                 }
             }
@@ -3430,6 +3622,7 @@ enum PoolJobKind {
     Q5Gemv,
     Q5Multi,
     Q5Batched,
+    Q3KGemv,
     Q4KGemv,
     Q4KMulti,
     Q4KBatched,
@@ -3695,6 +3888,22 @@ impl TmacPool {
                                         job.batch,
                                     );
                                     eval_q5_row_range_batched(mat, xins, job.out_ptr as *mut f32, rs, re);
+                                }
+                            }
+                        }
+                        PoolJobKind::Q3KGemv => {
+                            let rpt = job.rows.div_ceil(n);
+                            let rs = tid * rpt;
+                            let re = (rs + rpt).min(job.rows);
+                            if rs < re {
+                                unsafe {
+                                    let mat = &*(job.mat_ptr as *const Q3KMatrix);
+                                    let xin = &*(job.lut_ptr as *const Q32InputVec);
+                                    let out = std::slice::from_raw_parts_mut(
+                                        (job.out_ptr as *mut f32).add(rs),
+                                        re - rs,
+                                    );
+                                    eval_q3k_row_range(mat, xin, out, rs, re);
                                 }
                             }
                         }
@@ -4185,6 +4394,28 @@ impl TmacPool {
         );
     }
 
+    pub fn gemv_q3k_mat(&self, mat: &Q3KMatrix, x: &[f32], out: &mut [f32]) {
+        let _ = f16_lut();
+        let xin = Q32InputVec::build(x);
+        if self.n_threads == 1 || mat.rows * mat.cols < 262_144 {
+            eval_q3k_row_range(mat, &xin, out, 0, mat.rows);
+            return;
+        }
+        let re = mat.rows.div_ceil(self.n_threads).min(mat.rows);
+        let out_ptr = out.as_mut_ptr() as usize;
+        self.dispatch(
+            |g| {
+                g.kind = PoolJobKind::Q3KGemv;
+                g.mat_ptr = mat as *const Q3KMatrix as usize;
+                g.lut_ptr = &xin as *const Q32InputVec as usize;
+                g.out_ptr = out_ptr;
+                g.rows = mat.rows;
+                g.cols = mat.cols;
+            },
+            || eval_q3k_row_range(mat, &xin, &mut out[0..re], 0, re),
+        );
+    }
+
     pub fn gemv_q4k_mat(&self, mat: &Q4KMatrix, x: &[f32], out: &mut [f32]) {
         let _ = f16_lut();
         let xin = Q32InputVec::build(x);
@@ -4459,6 +4690,7 @@ impl TmacPool {
             LinearLayer::Tmac(m) => self.gemv(m, x, out),
             LinearLayer::Q4(m) => self.gemv_q4_mat(m, x, out),
             LinearLayer::Q5(m) => self.gemv_q5_mat(m, x, out),
+            LinearLayer::Q3K(m) => self.gemv_q3k_mat(m, x, out),
             LinearLayer::Q4K(m) => self.gemv_q4k_mat(m, x, out),
             LinearLayer::Q5K(m) => self.gemv_q5k_mat(m, x, out),
             LinearLayer::Q6K(m) => self.gemv_q6k_mat(m, x, out),
@@ -4558,6 +4790,15 @@ impl TmacPool {
                 }
             }
             LinearLayer::Q5(m) => self.gemm_batched_q5(m, xs, out, batch),
+            LinearLayer::Q3K(m) => {
+                for b in 0..batch {
+                    self.gemv_q3k_mat(
+                        m,
+                        &xs[b * m.cols..(b + 1) * m.cols],
+                        &mut out[b * m.rows..(b + 1) * m.rows],
+                    );
+                }
+            }
             LinearLayer::Q4K(m) => self.gemm_batched_q4k(m, xs, out, batch),
             LinearLayer::Q5K(m) => {
                 for b in 0..batch {
@@ -4897,10 +5138,11 @@ mod tests {
         };
 
         let pool = TmacPool::new(2);
-        let layers: [(&str, LinearLayer); 7] = [
+        let layers: [(&str, LinearLayer); 8] = [
             ("Tmac", LinearLayer::Tmac(TmacMatrix::from_ternary(&tm))),
             ("Q4_0", LinearLayer::Q4(Q4Matrix::from_q4_0_bytes(&crate::gguf::quantize_row_q4_0(&w_f32), rows, cols))),
             ("Q5_0", LinearLayer::Q5(Q5Matrix::from_q5_0_bytes(&crate::gguf::quantize_row_q5_0(&w_f32), rows, cols))),
+            ("Q3_K", LinearLayer::Q3K(Q3KMatrix::from_q3_k_bytes(&crate::gguf::quantize_row_q3_k(&w_f32), rows, cols))),
             ("Q4_K", LinearLayer::Q4K(Q4KMatrix::from_q4_k_bytes(&crate::gguf::quantize_row_q4_k(&w_f32), rows, cols))),
             ("Q5_K", LinearLayer::Q5K(Q5KMatrix::from_q5_k_bytes(&crate::gguf::quantize_row_q5_k(&w_f32), rows, cols))),
             ("Q6_K", LinearLayer::Q6K(Q6KMatrix::from_q6_k_bytes(&crate::gguf::quantize_row_q6_k(&w_f32), rows, cols))),
@@ -4914,6 +5156,7 @@ mod tests {
                 LinearLayer::Tmac(m) => pool.gemv(m, &x, &mut y_cpu),
                 LinearLayer::Q4(m) => pool.gemv_q4_mat(m, &x, &mut y_cpu),
                 LinearLayer::Q5(m) => pool.gemv_q5_mat(m, &x, &mut y_cpu),
+                LinearLayer::Q3K(m) => pool.gemv_q3k_mat(m, &x, &mut y_cpu),
                 LinearLayer::Q4K(m) => pool.gemv_q4k_mat(m, &x, &mut y_cpu),
                 LinearLayer::Q5K(m) => pool.gemv_q5k_mat(m, &x, &mut y_cpu),
                 LinearLayer::Q6K(m) => pool.gemv_q6k_mat(m, &x, &mut y_cpu),

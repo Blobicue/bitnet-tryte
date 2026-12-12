@@ -928,6 +928,35 @@ impl GgufBitnetModel {
             let load_mat = |name: &str| -> io::Result<LinearLayer> {
                 LinearLayer::from_gguf_tensor(gguf, name, is_bitnet)
             };
+            let kv_dim = n_kv_heads * head_dim;
+            let (wq, wk, wv) = if gguf.tensor_info(&format!("{pfx}.attn_q.weight")).is_some() {
+                (
+                    load_mat(&format!("{pfx}.attn_q.weight"))?,
+                    load_mat(&format!("{pfx}.attn_k.weight"))?,
+                    load_mat(&format!("{pfx}.attn_v.weight"))?,
+                )
+            } else {
+                // Microsoft Phi-3 / Phi-3.5 / Phi-4 fused `attn_qkv.weight` ([d_model, q_dim + 2*kv_dim])
+                let qkv_name = format!("{pfx}.attn_qkv.weight");
+                (
+                    LinearLayer::from_gguf_tensor_row_slice(gguf, &qkv_name, 0, q_dim, is_bitnet)?,
+                    LinearLayer::from_gguf_tensor_row_slice(gguf, &qkv_name, q_dim, q_dim + kv_dim, is_bitnet)?,
+                    LinearLayer::from_gguf_tensor_row_slice(gguf, &qkv_name, q_dim + kv_dim, q_dim + 2 * kv_dim, is_bitnet)?,
+                )
+            };
+            let (w_gate, w_up) = if gguf.tensor_info(&format!("{pfx}.ffn_gate.weight")).is_some() {
+                (
+                    load_mat(&format!("{pfx}.ffn_gate.weight"))?,
+                    load_mat(&format!("{pfx}.ffn_up.weight"))?,
+                )
+            } else {
+                // Microsoft Phi-3 / Phi-3.5 / Phi-4 fused `ffn_up.weight` ([d_model, 2*d_ff])
+                let up_name = format!("{pfx}.ffn_up.weight");
+                (
+                    LinearLayer::from_gguf_tensor_row_slice(gguf, &up_name, 0, d_ff, is_bitnet)?,
+                    LinearLayer::from_gguf_tensor_row_slice(gguf, &up_name, d_ff, 2 * d_ff, is_bitnet)?,
+                )
+            };
             let is_local_swa = if sliding_window > 0 {
                 if arch == "gemma3" {
                     (l + 1) % 6 != 0
@@ -945,9 +974,9 @@ impl GgufBitnetModel {
                 attn_q_norm: gguf.read_tensor_f32(&format!("{pfx}.attn_q_norm.weight")).ok(),
                 attn_k_norm: gguf.read_tensor_f32(&format!("{pfx}.attn_k_norm.weight")).ok(),
                 post_attn_norm: gguf.read_tensor_f32(&format!("{pfx}.post_attention_norm.weight")).ok(),
-                wq: load_mat(&format!("{pfx}.attn_q.weight"))?,
-                wk: load_mat(&format!("{pfx}.attn_k.weight"))?,
-                wv: load_mat(&format!("{pfx}.attn_v.weight"))?,
+                wq,
+                wk,
+                wv,
                 q_bias: gguf.read_tensor_f32(&format!("{pfx}.attn_q.bias")).ok(),
                 k_bias: gguf.read_tensor_f32(&format!("{pfx}.attn_k.bias")).ok(),
                 v_bias: gguf.read_tensor_f32(&format!("{pfx}.attn_v.bias")).ok(),
@@ -955,8 +984,8 @@ impl GgufBitnetModel {
                 ffn_norm: gguf.read_tensor_f32(&format!("{pfx}.ffn_norm.weight"))?,
                 ffn_sub_norm: gguf.read_tensor_f32(&format!("{pfx}.ffn_sub_norm.weight")).ok(),
                 post_ffn_norm: gguf.read_tensor_f32(&format!("{pfx}.post_ffw_norm.weight")).ok(),
-                w_gate: load_mat(&format!("{pfx}.ffn_gate.weight"))?,
-                w_up: load_mat(&format!("{pfx}.ffn_up.weight"))?,
+                w_gate,
+                w_up,
                 w_down: load_mat(&format!("{pfx}.ffn_down.weight"))?,
                 is_local_swa,
             })
@@ -1956,5 +1985,63 @@ mod tests {
         for i in 0..sc_b.logits.len() {
             assert!((sc_b.logits[i] - sc_t.logits[i]).abs() < 1e-2, "Gemma3 batch vs token mismatch at {i}");
         }
+    }
+
+    #[test]
+    fn gguf_phi3_fused_qkv_gate_up_and_q3_k_end_to_end() {
+        let tok = BpeTokenizer::demo_bpe();
+        let d_model = 256usize;
+        let n_heads = 4usize;
+        let n_kv_heads = 2usize;
+        let kv_dim = 128usize;
+        let d_ff = 512usize;
+        let vocab_size = tok.vocab.len();
+
+        let mut w = GgufWriter::new();
+        w.add_kv("general.architecture", GgufValue::Str("phi3".into()));
+        w.add_kv("general.name", GgufValue::Str("phi3-fused-q3k-test".into()));
+        w.add_kv("phi3.block_count", GgufValue::U32(1));
+        w.add_kv("phi3.embedding_length", GgufValue::U32(d_model as u32));
+        w.add_kv("phi3.attention.head_count", GgufValue::U32(n_heads as u32));
+        w.add_kv("phi3.attention.head_count_kv", GgufValue::U32(n_kv_heads as u32));
+        w.add_kv("phi3.feed_forward_length", GgufValue::U32(d_ff as u32));
+        w.add_kv("tokenizer.ggml.model", GgufValue::Str("gpt2".into()));
+        w.add_kv("tokenizer.ggml.bos_token_id", GgufValue::U32(tok.bos_id));
+        w.add_kv("tokenizer.ggml.eos_token_id", GgufValue::U32(tok.eos_id));
+        w.add_kv("tokenizer.ggml.tokens", GgufValue::Array(8, tok.vocab.iter().cloned().map(GgufValue::Str).collect()));
+        w.add_kv("tokenizer.ggml.merges", GgufValue::Array(8, tok.merges_as_strings().into_iter().map(GgufValue::Str).collect()));
+
+        let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let emb = synthetic_fp32_weights(vocab_size, d_model, 0.15, 81);
+        w.add_tensor("token_embd.weight", vec![d_model as u64, vocab_size as u64], GgmlType::F32, f32_bytes(&emb));
+        let ones = vec![1.0f32; d_model];
+        w.add_tensor("blk.0.attn_norm.weight", vec![d_model as u64], GgmlType::F32, f32_bytes(&ones));
+        w.add_tensor("blk.0.ffn_norm.weight", vec![d_model as u64], GgmlType::F32, f32_bytes(&ones));
+        w.add_tensor("output_norm.weight", vec![d_model as u64], GgmlType::F32, f32_bytes(&ones));
+
+        let qkv_rows = d_model + 2 * kv_dim;
+        let qkv_w = synthetic_fp32_weights(qkv_rows, d_model, 0.1, 82);
+        w.add_tensor("blk.0.attn_qkv.weight", vec![d_model as u64, qkv_rows as u64], GgmlType::Q3_K, crate::gguf::quantize_row_q3_k(&qkv_w));
+        let wo_w = synthetic_fp32_weights(d_model, d_model, 0.1, 83);
+        w.add_tensor("blk.0.attn_output.weight", vec![d_model as u64, d_model as u64], GgmlType::Q3_K, crate::gguf::quantize_row_q3_k(&wo_w));
+        let gate_up_w = synthetic_fp32_weights(2 * d_ff, d_model, 0.1, 84);
+        w.add_tensor("blk.0.ffn_up.weight", vec![d_model as u64, (2 * d_ff) as u64], GgmlType::Q3_K, crate::gguf::quantize_row_q3_k(&gate_up_w));
+        let down_w = synthetic_fp32_weights(d_model, d_ff, 0.1, 85);
+        w.add_tensor("blk.0.ffn_down.weight", vec![d_ff as u64, d_model as u64], GgmlType::Q3_K, crate::gguf::quantize_row_q3_k(&down_w));
+
+        let gguf = GgufFile::parse(&w.to_bytes()).unwrap();
+        let model = GgufBitnetModel::from_gguf(&gguf).unwrap();
+        assert_eq!(model.layers[0].wq.kind_name(), "Q3_K SDOT");
+        assert_eq!(model.layers[0].wq.rows(), d_model);
+        assert_eq!(model.layers[0].wk.rows(), kv_dim);
+        assert_eq!(model.layers[0].w_gate.rows(), d_ff);
+        assert_eq!(model.layers[0].w_up.rows(), d_ff);
+
+        let ids = model.tokenizer.encode("Tryte BitNet 1.58", true);
+        let pool = TmacPool::new(2);
+        let mut sc = ForwardScratch::new(&model.cfg);
+        let mut cache = GgufKvCache::new(1);
+        model.prefill_incremental(&ids, &mut cache, &mut sc, &pool);
+        assert!(sc.logits.iter().all(|v| v.is_finite()));
     }
 }

@@ -146,8 +146,8 @@
       <div class="brand">
         <div class="logo">{-1}</div>
         <div>
-          <h1>bitnet-tryte <span id="ver" style="color:var(--cyan);font-family:var(--mono);font-size:15px;">v0.10.1</span></h1>
-          <div class="subtitle">Zero-Dependency Pure-Rust 1.58-Bit BitNet, Gemma 2/3 &amp; Universal GGUF Engine &middot; WebGPU WGSL + <code>.tchain</code> Model Blockchain</div>
+          <h1>bitnet-tryte <span id="ver" style="color:var(--cyan);font-family:var(--mono);font-size:15px;">v0.11.0</span></h1>
+          <div class="subtitle">Zero-Dependency Pure-Rust 1.58-Bit BitNet, Gemma 2/3, Qwen3, Phi-3/4 &amp; Universal GGUF &middot; WebGPU WGSL + Ed25519 P2P <code>.tchain</code></div>
         </div>
       </div>
       <div class="links">
@@ -181,6 +181,7 @@
         <div class="row">
           <select id="preset-select" style="flex:1;min-width:200px;">
             <option value="smollm2-135m">SmolLM2-135M-Instruct Q4_K_M (105 MB — Fast)</option>
+            <option value="qwen3-06b">Qwen3-0.6B Q4_K_M (462 MB — QK-Norm)</option>
             <option value="qwen25-05b">Qwen2.5-0.5B-Instruct Q4_K_M (491 MB — Smart)</option>
           </select>
         </div>
@@ -315,22 +316,29 @@
   <!-- TAB 4: Pure-Rust .tchain Model Blockchain Explorer & Merkle Verifier -->
   <section id="pane-chain" class="pane">
     <div class="card">
-      <h2>Decentralized Model Blockchain (<code>.tchain</code>) — Hybrid Inline &amp; Merkle-Sharded Weights</h2>
+      <h2>Decentralized Model Blockchain (<code>.tchain</code>) — Ed25519 Signed &amp; P2P Syncable</h2>
       <p class="desc">
-        Pure-Rust FIPS 180-4 <strong>SHA-256</strong> + <strong>domain-separated Binary Merkle Trees</strong> (<code>0</code> external crates). Small 1.58-bit models embed inline in a single block; larger GGUFs (<code>SmolLM2</code>, <code>Qwen2.5</code>, <code>Gemma 2/3</code>, <code>Llama-3.2</code>, <code>BitNet-2B</code>) shard across Merkle-linked blocks sealed by a <code>MODEL_MANIFEST</code> + verifiable <code>INFER_RECEIPT</code> blocks.
+        Pure-Rust FIPS 180-4 <strong>SHA-256</strong> + <strong>RFC 8032 Ed25519</strong> + <strong>domain-separated Binary Merkle Trees</strong> (<code>0</code> external crates). Embeds models inline or across Merkle shards, signs models &amp; inference receipts with Ed25519, and syncs live over HTTP from any <code>bitnet-tryte chain serve</code> peer.
       </p>
       <div class="row">
         <label style="font-size:12px;color:var(--muted);">Shard KiB: <input id="chain-chunk" type="number" min="32" max="256" value="64" style="width:68px;" /></label>
         <label style="font-size:12px;color:var(--muted);">PoW Bits: <input id="chain-diff" type="number" min="4" max="12" value="8" style="width:58px;" /></label>
-        <button class="btn primary" id="btn-chain-mine" disabled>Mine Demo .tchain</button>
+        <button class="btn primary" id="btn-chain-mine" disabled>Mine Signed .tchain</button>
         <button class="btn danger" id="btn-chain-tamper" disabled>1-Bit Tamper Test</button>
         <button class="btn" id="btn-chain-load" disabled>Load On-Chain Model &rarr; Chat</button>
         <button class="btn" id="btn-chain-dl" disabled>Download .tchain</button>
+      </div>
+      <div class="row">
+        <label style="font-size:12px;color:var(--muted);flex:1;display:flex;align-items:center;gap:8px;">P2P Peer URL:
+          <input id="chain-peer" type="text" value="http://127.0.0.1:8090" style="flex:1;min-width:220px;" />
+        </label>
+        <button class="btn" id="btn-chain-sync" disabled>Sync &amp; Verify from Peer</button>
       </div>
       <div class="kpis" id="chain-kpis" style="display:none;">
         <div class="kpi"><div class="k">Audit Status</div><div class="v good" id="ck-status">--</div></div>
         <div class="kpi"><div class="k">Blocks</div><div class="v cyan" id="ck-blocks">--</div></div>
         <div class="kpi"><div class="k">Models / Receipts</div><div class="v" id="ck-models">--</div></div>
+        <div class="kpi"><div class="k">Ed25519 Signed</div><div class="v good" id="ck-sigs">--</div></div>
         <div class="kpi"><div class="k">Chain Size</div><div class="v" id="ck-bytes">--</div></div>
       </div>
       <div class="dropzone" id="chain-drop" style="margin-top:8px;">
@@ -338,7 +346,7 @@
         <div style="font-size:11.5px;color:var(--muted);">Created via CLI: <code>bitnet-tryte chain embed models.tchain smollm2-135m</code></div>
         <input type="file" id="chain-file" accept=".tchain" style="display:none;" />
       </div>
-      <pre class="out" id="chain-out">Click "Mine Demo .tchain" to mine a live SHA-256 + Merkle model blockchain directly inside WebAssembly.</pre>
+      <pre class="out" id="chain-out">Click "Mine Signed .tchain" to mine a live SHA-256 + Ed25519 + Merkle model blockchain in WASM, or sync from a running `bitnet-tryte chain serve` peer.</pre>
     </div>
   </section>
 </div>
@@ -681,7 +689,7 @@
       $('ver').textContent = 'v' + info.version;
       $('wasm-status').textContent = `Ready (v${info.version})`;
       $('wasm-simd').textContent = info.simd_backend;
-      ['btn-bench', 'btn-parity', 'btn-quant', 'btn-chain-mine'].forEach((id) => { $(id).disabled = false; });
+      ['btn-bench', 'btn-parity', 'btn-quant', 'btn-chain-mine', 'btn-chain-sync'].forEach((id) => { $(id).disabled = false; });
       await initWebGpu();
       runQuantPreview();
     } catch (err) {
@@ -794,18 +802,22 @@
   function renderChainReport(r, headerNote) {
     $('chain-kpis').style.display = 'grid';
     const stEl = $('ck-status');
-    stEl.textContent = r.valid ? 'VALID (MERKLE OK)' : 'TAMPERED / INVALID';
+    const sigModels = r.signed_models || 0;
+    const sigRcpts = r.signed_receipts || 0;
+    stEl.textContent = r.valid ? (sigModels > 0 || sigRcpts > 0 ? 'VALID (MERKLE + ED25519)' : 'VALID (MERKLE OK)') : 'TAMPERED / INVALID';
     stEl.className = 'v ' + (r.valid ? 'good' : 'amber');
     $('ck-blocks').textContent = String(r.block_count || 0);
     $('ck-models').textContent = `${r.model_count || 0} / ${r.receipt_count || 0}`;
+    $('ck-sigs').textContent = `${sigModels}m / ${sigRcpts}r`;
     $('ck-bytes').textContent = `${((r.chain_bytes || 0) / 1024).toFixed(1)} KB`;
     if (r.models && r.models.length) {
       activeChainFirstModel = r.models[r.models.length - 1].model_id;
     }
     const lines = [
       `=== .tchain Cryptographic Audit (${headerNote}) ===`,
-      `Status   : ${r.valid ? 'PASS — All block hashes, PoW targets, payload digests & Merkle roots verified' : 'FAIL — TAMPER DETECTED!'}`,
+      `Status   : ${r.valid ? 'PASS — All block hashes, PoW targets, payload digests, Merkle roots & Ed25519 signatures verified' : 'FAIL — TAMPER DETECTED!'}`,
       `Chain Tip: ${r.tip_hash || '--'}`,
+      `Ed25519  : ${sigModels} signed model(s), ${sigRcpts} signed inference receipt(s)`,
     ];
     if (r.errors && r.errors.length) {
       lines.push('');
@@ -816,7 +828,8 @@
       lines.push('');
       lines.push('Embedded Models:');
       for (const m of r.models) {
-        lines.push(`  ${m.model_id.padEnd(20)} arch=${m.arch.padEnd(7)} mode=${m.storage.padEnd(7)} shards=${String(m.shards).padEnd(3)} size=${(m.bytes / 1024).toFixed(1)} KB  merkle=${m.merkle_root.slice(0, 20)}..`);
+        const sigTag = m.signed ? `  ✓Ed25519(${(m.publisher_pubkey || '').slice(0, 12)}..)` : '';
+        lines.push(`  ${m.model_id.padEnd(20)} arch=${m.arch.padEnd(7)} mode=${m.storage.padEnd(7)} shards=${String(m.shards).padEnd(3)} size=${(m.bytes / 1024).toFixed(1)} KB  merkle=${m.merkle_root.slice(0, 18)}..${sigTag}`);
       }
     }
     if (r.blocks && r.blocks.length) {
@@ -830,7 +843,8 @@
       lines.push('');
       lines.push('Verifiable Inference Receipts:');
       for (const rc of r.receipts) {
-        lines.push(`  blk #${rc.height} model=${rc.model_id} tok=${rc.prompt_tokens}+${rc.generated_tokens} out_sha=${rc.output_sha256.slice(0, 14)}.. preview="${rc.preview}"`);
+        const sigTag = rc.signed ? ` ✓Ed25519(${(rc.signer_pubkey || '').slice(0, 12)}..)` : '';
+        lines.push(`  blk #${rc.height} model=${rc.model_id} tok=${rc.prompt_tokens}+${rc.generated_tokens} out_sha=${rc.output_sha256.slice(0, 14)}..${sigTag} preview="${rc.preview}"`);
       }
     }
     $('chain-out').textContent = lines.join('\n');
@@ -848,6 +862,35 @@
     activeChainBytes = new Uint8Array(wasm.memory.buffer, ptr, len).slice();
     ['btn-chain-tamper', 'btn-chain-load', 'btn-chain-dl'].forEach((id) => { $(id).disabled = false; });
     renderChainReport(r, `Mined in ${ms.toFixed(1)} ms`);
+  });
+
+  $('btn-chain-sync').addEventListener('click', async () => {
+    const peer = ($('chain-peer').value || '').trim().replace(/\/+$/, '');
+    if (!peer || !wasm) return;
+    $('btn-chain-sync').disabled = true;
+    $('chain-out').textContent = `Connecting to .tchain peer ${peer}/chain/raw ...`;
+    try {
+      const t0 = performance.now();
+      const resp = await fetch(`${peer}/chain/raw`, { mode: 'cors' });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const buf = new Uint8Array(await resp.arrayBuffer());
+      activeChainBytes = buf;
+      const ptr = wasm.wasm_alloc(buf.byteLength);
+      new Uint8Array(wasm.memory.buffer, ptr, buf.byteLength).set(buf);
+      try {
+        wasm.wasm_chain_inspect_verify(ptr, buf.byteLength);
+      } finally {
+        wasm.wasm_free(ptr, buf.byteLength);
+      }
+      const r = readResultJson();
+      const ms = performance.now() - t0;
+      ['btn-chain-tamper', 'btn-chain-load', 'btn-chain-dl'].forEach((id) => { $(id).disabled = !r.valid; });
+      renderChainReport(r, `P2P Synced from ${peer} in ${ms.toFixed(1)} ms`);
+    } catch (err) {
+      $('chain-out').textContent = `Peer sync failed (${peer}): ${err.message}\nStart a local node with: bitnet-tryte chain serve demo.tchain --port 8090`;
+    } finally {
+      $('btn-chain-sync').disabled = false;
+    }
   });
 
   $('btn-chain-tamper').addEventListener('click', () => {

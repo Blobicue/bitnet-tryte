@@ -9,6 +9,7 @@
 //! - **Verifiable Inference Receipts (`InferenceReceipt` blocks)** record `(model_merkle_root, prompt_sha256,
 //!   output_sha256, seed, temp, token counts)` directly on the chain tip.
 
+use crate::ed25519::{hex_decode_64, verify_signature, Ed25519Keypair};
 use crate::gguf::GgufFile;
 use crate::json::{json_escape, parse_json, JsonValue};
 use std::collections::BTreeMap;
@@ -403,6 +404,19 @@ impl ChainBlock {
         }
     }
 
+    pub fn to_wire_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 + 100 + 32 + self.payload.len());
+        let _ = self.write_to(&mut out);
+        out
+    }
+
+    pub fn from_wire_bytes(bytes: &[u8]) -> io::Result<Self> {
+        let mut cur = io::Cursor::new(bytes);
+        Self::read_from(&mut cur)?.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::UnexpectedEof, "empty block wire payload")
+        })
+    }
+
     fn write_to<W: Write>(&self, w: &mut W) -> io::Result<()> {
         w.write_all(BLOCK_MAGIC)?;
         w.write_all(&self.header_bytes())?;
@@ -468,6 +482,8 @@ pub struct EmbeddedModelInfo {
     pub shard_hashes: Vec<String>,
     pub merkle_root: String,
     pub file_sha256: String,
+    pub publisher_pubkey: Option<String>,
+    pub signature: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -483,6 +499,8 @@ pub struct InferenceReceiptInfo {
     pub prompt_tokens: usize,
     pub generated_tokens: usize,
     pub output_preview: String,
+    pub signer_pubkey: Option<String>,
+    pub signature: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -491,9 +509,24 @@ pub struct ChainVerifyReport {
     pub block_count: usize,
     pub model_count: usize,
     pub receipt_count: usize,
+    pub signed_models: usize,
+    pub signed_receipts: usize,
     pub tip_hash: String,
     pub total_model_bytes: usize,
     pub errors: Vec<String>,
+}
+
+pub fn model_signing_message(model_id: &str, merkle_root: &str, file_sha256: &str) -> String {
+    format!("bitnet-tryte-model-v1:{model_id}:{merkle_root}:{file_sha256}")
+}
+
+pub fn receipt_signing_message(
+    model_id: &str,
+    model_merkle_root: &str,
+    prompt_sha256: &str,
+    output_sha256: &str,
+) -> String {
+    format!("bitnet-tryte-receipt-v1:{model_id}:{model_merkle_root}:{prompt_sha256}:{output_sha256}")
 }
 
 fn now_unix() -> u64 {
@@ -615,6 +648,8 @@ fn parse_manifest_json(json_str: &str, manifest_height: u64, storage_mode: &str)
         shard_hashes,
         merkle_root: get_s("merkle_root"),
         file_sha256: get_s("file_sha256"),
+        publisher_pubkey: val.get("publisher_pubkey").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string()),
+        signature: val.get("signature").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string()),
     })
 }
 
@@ -664,6 +699,18 @@ impl ModelChain {
         model_id: &str,
         raw_bytes: &[u8],
         chunk_size: usize,
+        on_shard: F,
+    ) -> io::Result<EmbeddedModelInfo> {
+        self.embed_model_bytes_signed(model_id, raw_bytes, chunk_size, None, on_shard)
+    }
+
+    /// Embed a model with optional **RFC 8032 Ed25519 publisher signature** + progress callback.
+    pub fn embed_model_bytes_signed<F: FnMut(usize, usize)>(
+        &mut self,
+        model_id: &str,
+        raw_bytes: &[u8],
+        chunk_size: usize,
+        signer: Option<&Ed25519Keypair>,
         mut on_shard: F,
     ) -> io::Result<EmbeddedModelInfo> {
         if model_id.trim().is_empty() {
@@ -676,8 +723,21 @@ impl ModelChain {
 
         if raw_bytes.len() <= eff_chunk {
             let root_hex = hex_encode(&merkle_root(&[file_hash]));
+            let (pub_opt, sig_opt, sig_fields) = if let Some(kp) = signer {
+                let msg = model_signing_message(model_id, &root_hex, &file_sha_hex);
+                let sig_hex = hex_encode(&kp.sign(msg.as_bytes()));
+                let pk_hex = kp.public_hex();
+                let fields = format!(
+                    ",\"publisher_pubkey\":{},\"signature\":{}",
+                    json_escape(&pk_hex),
+                    json_escape(&sig_hex)
+                );
+                (Some(pk_hex), Some(sig_hex), fields)
+            } else {
+                (None, None, String::new())
+            };
             let meta_json = format!(
-                "{{\"model_id\":{},\"arch\":{},\"name\":{},\"format\":{},\"storage\":\"inline\",\"total_bytes\":{},\"chunk_size\":{},\"total_shards\":1,\"merkle_root\":{},\"file_sha256\":{}}}",
+                "{{\"model_id\":{},\"arch\":{},\"name\":{},\"format\":{},\"storage\":\"inline\",\"total_bytes\":{},\"chunk_size\":{},\"total_shards\":1,\"merkle_root\":{},\"file_sha256\":{}{sig_fields}}}",
                 json_escape(model_id),
                 json_escape(&arch),
                 json_escape(&display_name),
@@ -706,6 +766,8 @@ impl ModelChain {
                 shard_hashes: vec![file_sha_hex.clone()],
                 merkle_root: root_hex,
                 file_sha256: file_sha_hex,
+                publisher_pubkey: pub_opt,
+                signature: sig_opt,
             })
         } else {
             let total_shards = raw_bytes.len().div_ceil(eff_chunk);
@@ -725,10 +787,23 @@ impl ModelChain {
             }
             let root = merkle_root(&shard_raw_hashes);
             let root_hex = hex_encode(&root);
+            let (pub_opt, sig_opt, sig_fields) = if let Some(kp) = signer {
+                let msg = model_signing_message(model_id, &root_hex, &file_sha_hex);
+                let sig_hex = hex_encode(&kp.sign(msg.as_bytes()));
+                let pk_hex = kp.public_hex();
+                let fields = format!(
+                    ",\"publisher_pubkey\":{},\"signature\":{}",
+                    json_escape(&pk_hex),
+                    json_escape(&sig_hex)
+                );
+                (Some(pk_hex), Some(sig_hex), fields)
+            } else {
+                (None, None, String::new())
+            };
             let heights_json: String = shard_heights.iter().map(|h| h.to_string()).collect::<Vec<_>>().join(",");
             let hashes_json: String = shard_hexes.iter().map(|h| json_escape(h)).collect::<Vec<_>>().join(",");
             let manifest_json = format!(
-                "{{\"model_id\":{},\"arch\":{},\"name\":{},\"format\":{},\"storage\":\"sharded\",\"total_bytes\":{},\"chunk_size\":{},\"total_shards\":{},\"merkle_root\":{},\"file_sha256\":{},\"shard_heights\":[{heights_json}],\"shard_hashes\":[{hashes_json}]}}",
+                "{{\"model_id\":{},\"arch\":{},\"name\":{},\"format\":{},\"storage\":\"sharded\",\"total_bytes\":{},\"chunk_size\":{},\"total_shards\":{},\"merkle_root\":{},\"file_sha256\":{},\"shard_heights\":[{heights_json}],\"shard_hashes\":[{hashes_json}]{sig_fields}}}",
                 json_escape(model_id),
                 json_escape(&arch),
                 json_escape(&display_name),
@@ -763,6 +838,8 @@ impl ModelChain {
                 shard_hashes: shard_hexes,
                 merkle_root: root_hex,
                 file_sha256: file_sha_hex,
+                publisher_pubkey: pub_opt,
+                signature: sig_opt,
             })
         }
     }
@@ -780,11 +857,51 @@ impl ModelChain {
         prompt_tokens: usize,
         generated_tokens: usize,
     ) -> InferenceReceiptInfo {
+        self.record_inference_receipt_signed(
+            model_id,
+            model_merkle_root,
+            prompt,
+            output,
+            seed,
+            temp,
+            prompt_tokens,
+            generated_tokens,
+            None,
+        )
+    }
+
+    /// Record an immutable inference receipt with optional **RFC 8032 Ed25519 node attestation signature**.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_inference_receipt_signed(
+        &mut self,
+        model_id: &str,
+        model_merkle_root: &str,
+        prompt: &str,
+        output: &str,
+        seed: u64,
+        temp: f32,
+        prompt_tokens: usize,
+        generated_tokens: usize,
+        signer: Option<&Ed25519Keypair>,
+    ) -> InferenceReceiptInfo {
         let prompt_sha256 = hex_encode(&sha256(prompt.as_bytes()));
         let output_sha256 = hex_encode(&sha256(output.as_bytes()));
         let preview: String = output.chars().take(160).collect();
+        let (pub_opt, sig_opt, sig_fields) = if let Some(kp) = signer {
+            let msg = receipt_signing_message(model_id, model_merkle_root, &prompt_sha256, &output_sha256);
+            let sig_hex = hex_encode(&kp.sign(msg.as_bytes()));
+            let pk_hex = kp.public_hex();
+            let fields = format!(
+                ",\"signer_pubkey\":{},\"signature\":{}",
+                json_escape(&pk_hex),
+                json_escape(&sig_hex)
+            );
+            (Some(pk_hex), Some(sig_hex), fields)
+        } else {
+            (None, None, String::new())
+        };
         let json = format!(
-            "{{\"model_id\":{},\"model_merkle_root\":{},\"prompt_sha256\":{},\"output_sha256\":{},\"seed\":{seed},\"temp\":{temp:.4},\"prompt_tokens\":{prompt_tokens},\"generated_tokens\":{generated_tokens},\"output_preview\":{}}}",
+            "{{\"model_id\":{},\"model_merkle_root\":{},\"prompt_sha256\":{},\"output_sha256\":{},\"seed\":{seed},\"temp\":{temp:.4},\"prompt_tokens\":{prompt_tokens},\"generated_tokens\":{generated_tokens},\"output_preview\":{}{sig_fields}}}",
             json_escape(model_id),
             json_escape(model_merkle_root),
             json_escape(&prompt_sha256),
@@ -814,7 +931,43 @@ impl ModelChain {
             prompt_tokens,
             generated_tokens,
             output_preview: preview,
+            signer_pubkey: pub_opt,
+            signature: sig_opt,
         }
+    }
+
+    /// Cryptographically validate a single incoming block from a peer and append it to the chain tip.
+    pub fn append_verified_block(&mut self, blk: ChainBlock) -> io::Result<()> {
+        let expected_h = self.blocks.len() as u64;
+        if blk.height != expected_h {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected block height {} (expected {expected_h})", blk.height),
+            ));
+        }
+        let expected_prev = if expected_h == 0 {
+            if blk.kind != BlockKind::Genesis {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "block 0 must be GENESIS"));
+            }
+            [0u8; 32]
+        } else {
+            self.blocks[self.blocks.len() - 1].block_hash
+        };
+        if blk.prev_hash != expected_prev {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "incoming block prev_hash mismatch"));
+        }
+        if sha256(&blk.payload) != blk.payload_hash {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "incoming block payload SHA-256 mismatch"));
+        }
+        let calc_hdr = blk.compute_hash();
+        if calc_hdr != blk.block_hash {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "incoming block header hash mismatch"));
+        }
+        if leading_zero_bits(&calc_hdr) < blk.difficulty {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "incoming block failed PoW difficulty"));
+        }
+        self.blocks.push(blk);
+        Ok(())
     }
 
     /// List all embedded models in the chain (latest manifest per `model_id`).
@@ -866,6 +1019,8 @@ impl ModelChain {
                         prompt_tokens: get_f("prompt_tokens") as usize,
                         generated_tokens: get_f("generated_tokens") as usize,
                         output_preview: get_s("output_preview"),
+                        signer_pubkey: val.get("signer_pubkey").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string()),
+                        signature: val.get("signature").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string()),
                     });
                 }
             }
@@ -914,6 +1069,7 @@ impl ModelChain {
         let models = self.list_models();
         let mut known_roots = std::collections::HashSet::new();
         let mut total_model_bytes = 0usize;
+        let mut signed_models = 0usize;
         for m in &models {
             total_model_bytes += m.total_bytes;
             known_roots.insert(m.merkle_root.clone());
@@ -921,15 +1077,49 @@ impl ModelChain {
                 Ok(_) => {}
                 Err(e) => errors.push(format!("model '{}': {e}", m.model_id)),
             }
+            if m.publisher_pubkey.is_some() || m.signature.is_some() {
+                match (&m.publisher_pubkey, &m.signature) {
+                    (Some(pk_hex), Some(sig_hex)) => {
+                        let msg = model_signing_message(&m.model_id, &m.merkle_root, &m.file_sha256);
+                        match (hex_decode_32(pk_hex), hex_decode_64(sig_hex)) {
+                            (Ok(pk), Ok(sig)) if verify_signature(&pk, msg.as_bytes(), &sig) => {
+                                signed_models += 1;
+                            }
+                            _ => errors.push(format!("model '{}': Ed25519 publisher signature INVALID", m.model_id)),
+                        }
+                    }
+                    _ => errors.push(format!("model '{}': incomplete Ed25519 signature fields", m.model_id)),
+                }
+            }
         }
 
         let receipts = self.list_receipts();
+        let mut signed_receipts = 0usize;
         for rc in &receipts {
             if !known_roots.contains(&rc.model_merkle_root) {
                 errors.push(format!(
                     "receipt at block {}: unknown model_merkle_root {}",
                     rc.block_height, rc.model_merkle_root
                 ));
+            }
+            if rc.signer_pubkey.is_some() || rc.signature.is_some() {
+                match (&rc.signer_pubkey, &rc.signature) {
+                    (Some(pk_hex), Some(sig_hex)) => {
+                        let msg = receipt_signing_message(
+                            &rc.model_id,
+                            &rc.model_merkle_root,
+                            &rc.prompt_sha256,
+                            &rc.output_sha256,
+                        );
+                        match (hex_decode_32(pk_hex), hex_decode_64(sig_hex)) {
+                            (Ok(pk), Ok(sig)) if verify_signature(&pk, msg.as_bytes(), &sig) => {
+                                signed_receipts += 1;
+                            }
+                            _ => errors.push(format!("receipt at block {}: Ed25519 signature INVALID", rc.block_height)),
+                        }
+                    }
+                    _ => errors.push(format!("receipt at block {}: incomplete Ed25519 signature fields", rc.block_height)),
+                }
             }
         }
 
@@ -938,6 +1128,8 @@ impl ModelChain {
             block_count: self.blocks.len(),
             model_count: models.len(),
             receipt_count: receipts.len(),
+            signed_models,
+            signed_receipts,
             tip_hash: hex_encode(&self.tip_hash()),
             total_model_bytes,
             errors,

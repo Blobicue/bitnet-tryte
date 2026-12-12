@@ -2,6 +2,7 @@
 //! `bitnet-tryte` app (`docs/index.html`, zero `wasm-bindgen`, zero external crates!).
 
 use crate::chain::{hex_encode, ModelChain};
+use crate::ed25519::Ed25519Keypair;
 use crate::gguf::GgufFile;
 use crate::gguf_model::{
     build_demo_bitnet_gguf_bytes, sample_token, FfnActivation, ForwardScratch, GgufBitnetModel,
@@ -640,8 +641,9 @@ pub extern "C" fn wasm_gpu_model_meta() -> usize {
             FfnActivation::GeGLU => "geglu",
             FfnActivation::SiLU => "silu",
         };
+        let has_local_rope = m.rope_local.is_some();
         set_result(format!(
-            "{{\"arch\":{},\"name\":{},\"n_layers\":{},\"d_model\":{},\"n_heads\":{},\"n_kv_heads\":{},\"head_dim\":{},\"q_dim\":{},\"d_ff\":{},\"vocab_size\":{},\"rms_eps\":{:.10e},\"use_relu2\":{},\"ffn_act\":{},\"neox_rope\":{},\"embed_scale\":{:.8},\"attn_scale\":{:.10e},\"attn_logit_softcap\":{:.6},\"final_logit_softcap\":{:.6},\"has_untied_lm_head\":{has_untied},\"has_attn_sub_norm\":{has_attn_sub},\"has_ffn_sub_norm\":{has_ffn_sub},\"has_qkv_bias\":{has_qkv_bias}}}",
+            "{{\"arch\":{},\"name\":{},\"n_layers\":{},\"d_model\":{},\"n_heads\":{},\"n_kv_heads\":{},\"head_dim\":{},\"q_dim\":{},\"d_ff\":{},\"vocab_size\":{},\"rms_eps\":{:.10e},\"use_relu2\":{},\"ffn_act\":{},\"neox_rope\":{},\"embed_scale\":{:.8},\"attn_scale\":{:.10e},\"attn_logit_softcap\":{:.6},\"final_logit_softcap\":{:.6},\"sliding_window\":{},\"has_local_rope\":{has_local_rope},\"has_untied_lm_head\":{has_untied},\"has_attn_sub_norm\":{has_attn_sub},\"has_ffn_sub_norm\":{has_ffn_sub},\"has_qkv_bias\":{has_qkv_bias}}}",
             json_escape(&c.arch),
             json_escape(&m.model_name),
             c.n_layers,
@@ -660,6 +662,7 @@ pub extern "C" fn wasm_gpu_model_meta() -> usize {
             c.attn_scale,
             c.attn_logit_softcap,
             c.final_logit_softcap,
+            c.sliding_window,
         ))
     })
 }
@@ -679,6 +682,37 @@ pub extern "C" fn wasm_gpu_stage_inv_freqs() -> usize {
             v.extend_from_slice(freqs);
             v.len()
         })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_gpu_stage_inv_freqs_local() -> usize {
+    MODEL_STATE.with(|cell| {
+        let guard = cell.borrow();
+        let st = match guard.as_ref() {
+            Some(s) => s,
+            None => return 0,
+        };
+        let Some(rl) = &st.model.rope_local else {
+            return 0;
+        };
+        GPU_F32_BUF.with(|b| {
+            let mut v = b.borrow_mut();
+            v.clear();
+            v.extend_from_slice(rl.inv_freqs());
+            v.len()
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_gpu_layer_is_local_swa(layer_idx: usize) -> u32 {
+    MODEL_STATE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .and_then(|st| st.model.layers.get(layer_idx))
+            .map(|l| u32::from(l.is_local_swa))
+            .unwrap_or(0)
     })
 }
 
@@ -799,7 +833,8 @@ pub extern "C" fn wasm_gpu_stage_layer_matrix(layer_idx: usize, mat_id: u32) -> 
 }
 
 /// Stage layer `layer_idx` 1D norm/bias vector `vec_id`
-/// (`0=attn_norm, 1=attn_sub_norm, 2=q_bias, 3=k_bias, 4=v_bias, 5=ffn_norm, 6=ffn_sub_norm`)
+/// (`0=attn_norm, 1=attn_sub_norm, 2=q_bias, 3=k_bias, 4=v_bias, 5=ffn_norm, 6=ffn_sub_norm,
+///   7=attn_q_norm, 8=attn_k_norm, 9=post_attn_norm, 10=post_ffn_norm`)
 /// into `GPU_F32_BUF`, returning its length (`0` if absent).
 #[no_mangle]
 pub extern "C" fn wasm_gpu_stage_layer_vec(layer_idx: usize, vec_id: u32) -> usize {
@@ -821,6 +856,10 @@ pub extern "C" fn wasm_gpu_stage_layer_vec(layer_idx: usize, vec_id: u32) -> usi
             4 => layer.v_bias.as_deref(),
             5 => Some(&layer.ffn_norm),
             6 => layer.ffn_sub_norm.as_deref(),
+            7 => layer.attn_q_norm.as_deref(),
+            8 => layer.attn_k_norm.as_deref(),
+            9 => layer.post_attn_norm.as_deref(),
+            10 => layer.post_ffn_norm.as_deref(),
             _ => None,
         };
         GPU_F32_BUF.with(|fb| {
@@ -949,7 +988,7 @@ fn chain_summary_json(chain: &ModelChain, total_bytes: usize) -> String {
         .iter()
         .map(|m| {
             format!(
-                "{{\"model_id\":{},\"arch\":{},\"storage\":{},\"bytes\":{},\"shards\":{},\"manifest_height\":{},\"merkle_root\":{},\"file_sha256\":{}}}",
+                "{{\"model_id\":{},\"arch\":{},\"storage\":{},\"bytes\":{},\"shards\":{},\"manifest_height\":{},\"merkle_root\":{},\"file_sha256\":{},\"signed\":{},\"publisher_pubkey\":{}}}",
                 json_escape(&m.model_id),
                 json_escape(&m.arch),
                 json_escape(&m.storage_mode),
@@ -958,6 +997,8 @@ fn chain_summary_json(chain: &ModelChain, total_bytes: usize) -> String {
                 m.manifest_height,
                 json_escape(&m.merkle_root),
                 json_escape(&m.file_sha256),
+                m.publisher_pubkey.is_some() && m.signature.is_some(),
+                json_escape(m.publisher_pubkey.as_deref().unwrap_or("")),
             )
         })
         .collect();
@@ -965,7 +1006,7 @@ fn chain_summary_json(chain: &ModelChain, total_bytes: usize) -> String {
         .iter()
         .map(|r| {
             format!(
-                "{{\"height\":{},\"model_id\":{},\"merkle_root\":{},\"output_sha256\":{},\"prompt_tokens\":{},\"generated_tokens\":{},\"preview\":{}}}",
+                "{{\"height\":{},\"model_id\":{},\"merkle_root\":{},\"output_sha256\":{},\"prompt_tokens\":{},\"generated_tokens\":{},\"preview\":{},\"signed\":{},\"signer_pubkey\":{}}}",
                 r.block_height,
                 json_escape(&r.model_id),
                 json_escape(&r.model_merkle_root),
@@ -973,17 +1014,21 @@ fn chain_summary_json(chain: &ModelChain, total_bytes: usize) -> String {
                 r.prompt_tokens,
                 r.generated_tokens,
                 json_escape(&r.output_preview),
+                r.signer_pubkey.is_some() && r.signature.is_some(),
+                json_escape(r.signer_pubkey.as_deref().unwrap_or("")),
             )
         })
         .collect();
     let errs_json: Vec<String> = rep.errors.iter().map(|e| json_escape(e)).collect();
 
     format!(
-        "{{\"valid\":{},\"block_count\":{},\"model_count\":{},\"receipt_count\":{},\"chain_bytes\":{total_bytes},\"total_model_bytes\":{},\"tip_hash\":{},\"errors\":[{}],\"blocks\":[{}],\"models\":[{}],\"receipts\":[{}]}}",
+        "{{\"valid\":{},\"block_count\":{},\"model_count\":{},\"receipt_count\":{},\"signed_models\":{},\"signed_receipts\":{},\"chain_bytes\":{total_bytes},\"total_model_bytes\":{},\"tip_hash\":{},\"errors\":[{}],\"blocks\":[{}],\"models\":[{}],\"receipts\":[{}]}}",
         rep.valid,
         rep.block_count,
         rep.model_count,
         rep.receipt_count,
+        rep.signed_models,
+        rep.signed_receipts,
         rep.total_model_bytes,
         json_escape(&rep.tip_hash),
         errs_json.join(","),
@@ -993,18 +1038,31 @@ fn chain_summary_json(chain: &ModelChain, total_bytes: usize) -> String {
     )
 }
 
-/// Build a live hybrid `.tchain` blockchain inside WASM containing BOTH an inline 1.58-bit model,
-/// a Merkle-sharded model, and a verifiable inference receipt.
+/// Build a live hybrid `.tchain` blockchain inside WASM containing BOTH an Ed25519-signed inline
+/// 1.58-bit model, an Ed25519-signed Merkle-sharded model, and a signed verifiable inference receipt.
 #[no_mangle]
 pub extern "C" fn wasm_chain_build_demo(chunk_kb: usize, difficulty: u32) -> usize {
     let demo_gguf = build_demo_bitnet_gguf_bytes();
     let diff = difficulty.min(12);
+    let kp = Ed25519Keypair::from_seed([0x5Au8; 32]);
     let mut chain = ModelChain::new(diff, "bitnet-tryte browser model blockchain");
-    let _ = chain.embed_model_bytes("bitnet-demo-inline", &demo_gguf, 4 * 1024 * 1024);
+    let _ = chain.embed_model_bytes_signed(
+        "bitnet-demo-inline",
+        &demo_gguf,
+        4 * 1024 * 1024,
+        Some(&kp),
+        |_, _| {},
+    );
     let sharded = chain
-        .embed_model_bytes("bitnet-demo-sharded", &demo_gguf, chunk_kb.clamp(32, 256) * 1024)
+        .embed_model_bytes_signed(
+            "bitnet-demo-sharded",
+            &demo_gguf,
+            chunk_kb.clamp(32, 256) * 1024,
+            Some(&kp),
+            |_, _| {},
+        )
         .unwrap();
-    chain.record_inference_receipt(
+    chain.record_inference_receipt_signed(
         "bitnet-demo-sharded",
         &sharded.merkle_root,
         "Tryte BitNet",
@@ -1013,6 +1071,7 @@ pub extern "C" fn wasm_chain_build_demo(chunk_kb: usize, difficulty: u32) -> usi
         0.0,
         5,
         16,
+        Some(&kp),
     );
     let raw = chain.to_bytes();
     let len = raw.len();

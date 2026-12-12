@@ -4,6 +4,9 @@
 //! packed `5`-trits/byte + Tryte-VM `6`-trits/tryte codec, and Causal Transformer runtime.
 
 pub mod chain;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod chain_net;
+pub mod ed25519;
 pub mod gguf;
 pub mod gguf_model;
 #[cfg(not(target_arch = "wasm32"))]

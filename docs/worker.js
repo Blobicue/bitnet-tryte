@@ -9,6 +9,11 @@ const PRESETS = {
     sizeMB: 105.5,
     url: 'https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q4_K_M.gguf',
   },
+  'qwen3-06b': {
+    name: 'Qwen3-0.6B (Q4_K_M, QK-Norm)',
+    sizeMB: 462.0,
+    url: 'https://huggingface.co/bartowski/Qwen_Qwen3-0.6B-GGUF/resolve/main/Qwen_Qwen3-0.6B-Q4_K_M.gguf',
+  },
   'qwen25-05b': {
     name: 'Qwen2.5-0.5B-Instruct (Q4_K_M)',
     sizeMB: 491.4,
