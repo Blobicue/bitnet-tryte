@@ -146,8 +146,8 @@
       <div class="brand">
         <div class="logo">{-1}</div>
         <div>
-          <h1>bitnet-tryte <span id="ver" style="color:var(--cyan);font-family:var(--mono);font-size:15px;">v0.9.0</span></h1>
-          <div class="subtitle">Zero-Dependency Pure-Rust 1.58-Bit BitNet &amp; Universal GGUF Engine &middot; Full-Model WebGPU WGSL + WASM <code>simd128</code></div>
+          <h1>bitnet-tryte <span id="ver" style="color:var(--cyan);font-family:var(--mono);font-size:15px;">v0.10.0</span></h1>
+          <div class="subtitle">Zero-Dependency Pure-Rust 1.58-Bit BitNet, Gemma 2/3 &amp; Universal GGUF Engine &middot; WebGPU WGSL + <code>.tchain</code> Model Blockchain</div>
         </div>
       </div>
       <div class="links">
@@ -167,6 +167,7 @@
     <button class="tab active" data-tab="chat">1. Live In-Browser LLM Chat (Web Worker)</button>
     <button class="tab" data-tab="bench">2. WASM simd128 + WebGPU Benchmark</button>
     <button class="tab" data-tab="parity">3. Tryte-VM Parity &amp; 1.58-Bit Quantizer</button>
+    <button class="tab" data-tab="chain">4. Model Blockchain (.tchain) Explorer</button>
   </nav>
 
   <!-- TAB 1: Live In-Browser LLM Chat & GGUF Inspector -->
@@ -308,6 +309,36 @@
           <span><span class="dot" style="background:#fb7185;"></span>-1</span>
         </div>
       </div>
+    </div>
+  </section>
+
+  <!-- TAB 4: Pure-Rust .tchain Model Blockchain Explorer & Merkle Verifier -->
+  <section id="pane-chain" class="pane">
+    <div class="card">
+      <h2>Decentralized Model Blockchain (<code>.tchain</code>) — Hybrid Inline &amp; Merkle-Sharded Weights</h2>
+      <p class="desc">
+        Pure-Rust FIPS 180-4 <strong>SHA-256</strong> + <strong>domain-separated Binary Merkle Trees</strong> (<code>0</code> external crates). Small 1.58-bit models embed inline in a single block; larger GGUFs (<code>SmolLM2</code>, <code>Qwen2.5</code>, <code>Gemma 2/3</code>, <code>Llama-3.2</code>, <code>BitNet-2B</code>) shard across Merkle-linked blocks sealed by a <code>MODEL_MANIFEST</code> + verifiable <code>INFER_RECEIPT</code> blocks.
+      </p>
+      <div class="row">
+        <label style="font-size:12px;color:var(--muted);">Shard KiB: <input id="chain-chunk" type="number" min="32" max="256" value="64" style="width:68px;" /></label>
+        <label style="font-size:12px;color:var(--muted);">PoW Bits: <input id="chain-diff" type="number" min="4" max="12" value="8" style="width:58px;" /></label>
+        <button class="btn primary" id="btn-chain-mine" disabled>Mine Demo .tchain</button>
+        <button class="btn danger" id="btn-chain-tamper" disabled>1-Bit Tamper Test</button>
+        <button class="btn" id="btn-chain-load" disabled>Load On-Chain Model &rarr; Chat</button>
+        <button class="btn" id="btn-chain-dl" disabled>Download .tchain</button>
+      </div>
+      <div class="kpis" id="chain-kpis" style="display:none;">
+        <div class="kpi"><div class="k">Audit Status</div><div class="v good" id="ck-status">--</div></div>
+        <div class="kpi"><div class="k">Blocks</div><div class="v cyan" id="ck-blocks">--</div></div>
+        <div class="kpi"><div class="k">Models / Receipts</div><div class="v" id="ck-models">--</div></div>
+        <div class="kpi"><div class="k">Chain Size</div><div class="v" id="ck-bytes">--</div></div>
+      </div>
+      <div class="dropzone" id="chain-drop" style="margin-top:8px;">
+        <div style="font-weight:600;font-size:13px;margin-bottom:3px;">Or drop any local <code>.tchain</code> blockchain file to verify SHA-256 &amp; Merkle roots</div>
+        <div style="font-size:11.5px;color:var(--muted);">Created via CLI: <code>bitnet-tryte chain embed models.tchain smollm2-135m</code></div>
+        <input type="file" id="chain-file" accept=".tchain" style="display:none;" />
+      </div>
+      <pre class="out" id="chain-out">Click "Mine Demo .tchain" to mine a live SHA-256 + Merkle model blockchain directly inside WebAssembly.</pre>
     </div>
   </section>
 </div>
@@ -650,7 +681,7 @@
       $('ver').textContent = 'v' + info.version;
       $('wasm-status').textContent = `Ready (v${info.version})`;
       $('wasm-simd').textContent = info.simd_backend;
-      ['btn-bench', 'btn-parity', 'btn-quant'].forEach((id) => { $(id).disabled = false; });
+      ['btn-bench', 'btn-parity', 'btn-quant', 'btn-chain-mine'].forEach((id) => { $(id).disabled = false; });
       await initWebGpu();
       runQuantPreview();
     } catch (err) {
@@ -755,6 +786,121 @@
     ctx.putImageData(img, 0, 0);
   }
   $('btn-quant').addEventListener('click', runQuantPreview);
+
+  // Tab 4: .tchain Model Blockchain Explorer & Merkle Verifier
+  let activeChainBytes = null;
+  let activeChainFirstModel = 'bitnet-demo-sharded';
+
+  function renderChainReport(r, headerNote) {
+    $('chain-kpis').style.display = 'grid';
+    const stEl = $('ck-status');
+    stEl.textContent = r.valid ? 'VALID (MERKLE OK)' : 'TAMPERED / INVALID';
+    stEl.className = 'v ' + (r.valid ? 'good' : 'amber');
+    $('ck-blocks').textContent = String(r.block_count || 0);
+    $('ck-models').textContent = `${r.model_count || 0} / ${r.receipt_count || 0}`;
+    $('ck-bytes').textContent = `${((r.chain_bytes || 0) / 1024).toFixed(1)} KB`;
+    if (r.models && r.models.length) {
+      activeChainFirstModel = r.models[r.models.length - 1].model_id;
+    }
+    const lines = [
+      `=== .tchain Cryptographic Audit (${headerNote}) ===`,
+      `Status   : ${r.valid ? 'PASS — All block hashes, PoW targets, payload digests & Merkle roots verified' : 'FAIL — TAMPER DETECTED!'}`,
+      `Chain Tip: ${r.tip_hash || '--'}`,
+    ];
+    if (r.errors && r.errors.length) {
+      lines.push('');
+      lines.push('Errors:');
+      for (const e of r.errors) lines.push('  [!] ' + e);
+    }
+    if (r.models && r.models.length) {
+      lines.push('');
+      lines.push('Embedded Models:');
+      for (const m of r.models) {
+        lines.push(`  ${m.model_id.padEnd(20)} arch=${m.arch.padEnd(7)} mode=${m.storage.padEnd(7)} shards=${String(m.shards).padEnd(3)} size=${(m.bytes / 1024).toFixed(1)} KB  merkle=${m.merkle_root.slice(0, 20)}..`);
+      }
+    }
+    if (r.blocks && r.blocks.length) {
+      lines.push('');
+      lines.push('Block Ledger:');
+      for (const b of r.blocks) {
+        lines.push(`  #${String(b.height).padEnd(3)} ${b.kind.padEnd(14)} hash=${b.hash.slice(0, 14)}.. prev=${b.prev.slice(0, 14)}.. nonce=${String(b.nonce).padEnd(5)} ${b.payload_bytes} B`);
+      }
+    }
+    if (r.receipts && r.receipts.length) {
+      lines.push('');
+      lines.push('Verifiable Inference Receipts:');
+      for (const rc of r.receipts) {
+        lines.push(`  blk #${rc.height} model=${rc.model_id} tok=${rc.prompt_tokens}+${rc.generated_tokens} out_sha=${rc.output_sha256.slice(0, 14)}.. preview="${rc.preview}"`);
+      }
+    }
+    $('chain-out').textContent = lines.join('\n');
+  }
+
+  $('btn-chain-mine').addEventListener('click', () => {
+    const chunkKb = Math.max(32, Math.min(256, parseInt($('chain-chunk').value, 10) || 64));
+    const diff = Math.max(4, Math.min(12, parseInt($('chain-diff').value, 10) || 8));
+    const t0 = performance.now();
+    wasm.wasm_chain_build_demo(chunkKb, diff);
+    const r = readResultJson();
+    const ms = performance.now() - t0;
+    const ptr = wasm.wasm_chain_bytes_ptr();
+    const len = wasm.wasm_chain_bytes_len();
+    activeChainBytes = new Uint8Array(wasm.memory.buffer, ptr, len).slice();
+    ['btn-chain-tamper', 'btn-chain-load', 'btn-chain-dl'].forEach((id) => { $(id).disabled = false; });
+    renderChainReport(r, `Mined in ${ms.toFixed(1)} ms`);
+  });
+
+  $('btn-chain-tamper').addEventListener('click', () => {
+    wasm.wasm_chain_tamper_test();
+    const r = readResultJson();
+    renderChainReport(r, '1-Bit Weight Shard Flip Test');
+  });
+
+  $('btn-chain-dl').addEventListener('click', () => {
+    if (!activeChainBytes) return;
+    const blob = new Blob([activeChainBytes], { type: 'application/octet-stream' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'bitnet-tryte-demo.tchain';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  });
+
+  $('btn-chain-load').addEventListener('click', () => {
+    if (!activeChainBytes || !worker) return;
+    const copy = activeChainBytes.slice().buffer;
+    document.querySelector('.tab[data-tab="chat"]').click();
+    worker.postMessage({
+      type: 'load_chain_model',
+      chainBytes: copy,
+      modelId: activeChainFirstModel,
+      engine: $('engine-select').value,
+    }, [copy]);
+  });
+
+  async function handleChainFile(file) {
+    if (!file || !wasm) return;
+    const buf = new Uint8Array(await file.arrayBuffer());
+    activeChainBytes = buf;
+    const ptr = wasm.wasm_alloc(buf.byteLength);
+    new Uint8Array(wasm.memory.buffer, ptr, buf.byteLength).set(buf);
+    const t0 = performance.now();
+    try {
+      wasm.wasm_chain_inspect_verify(ptr, buf.byteLength);
+    } finally {
+      wasm.wasm_free(ptr, buf.byteLength);
+    }
+    const r = readResultJson();
+    const ms = performance.now() - t0;
+    ['btn-chain-tamper', 'btn-chain-load', 'btn-chain-dl'].forEach((id) => { $(id).disabled = !r.valid; });
+    renderChainReport(r, `Verified ${file.name} in ${ms.toFixed(1)} ms`);
+  }
+  const cdz = $('chain-drop');
+  cdz.addEventListener('click', () => $('chain-file').click());
+  $('chain-file').addEventListener('change', (e) => handleChainFile(e.target.files[0]));
+  cdz.addEventListener('dragover', (e) => { e.preventDefault(); cdz.classList.add('drag'); });
+  cdz.addEventListener('dragleave', () => cdz.classList.remove('drag'));
+  cdz.addEventListener('drop', (e) => { e.preventDefault(); cdz.classList.remove('drag'); handleChainFile(e.dataTransfer.files[0]); });
 
   initWasm();
   initWorker();

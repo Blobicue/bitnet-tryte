@@ -24,6 +24,7 @@ pub enum GgmlType {
     Q5_0 = 6,
     Q8_0 = 8,
     Q4_K = 12,
+    Q5_K = 13,
     Q6_K = 14,
     BF16 = 30,
     TQ1_0 = 34,
@@ -41,6 +42,7 @@ impl GgmlType {
             6 => Self::Q5_0,
             8 => Self::Q8_0,
             12 => Self::Q4_K,
+            13 => Self::Q5_K,
             14 => Self::Q6_K,
             30 => Self::BF16,
             34 => Self::TQ1_0,
@@ -58,6 +60,7 @@ impl GgmlType {
             Self::Q5_0 => 6,
             Self::Q8_0 => 8,
             Self::Q4_K => 12,
+            Self::Q5_K => 13,
             Self::Q6_K => 14,
             Self::BF16 => 30,
             Self::TQ1_0 => 34,
@@ -75,6 +78,7 @@ impl GgmlType {
             Self::Q5_0 => "Q5_0",
             Self::Q8_0 => "Q8_0",
             Self::Q4_K => "Q4_K",
+            Self::Q5_K => "Q5_K",
             Self::Q6_K => "Q6_K",
             Self::BF16 => "BF16",
             Self::TQ1_0 => "TQ1_0",
@@ -93,6 +97,7 @@ impl GgmlType {
             Self::Q5_0 => Some((32, 22)),
             Self::Q8_0 => Some((32, 34)),
             Self::Q4_K => Some((256, 144)),
+            Self::Q5_K => Some((256, 176)),
             Self::Q6_K => Some((256, 210)),
             Self::BF16 => Some((1, 2)),
             Self::TQ1_0 => Some((256, 54)),
@@ -685,6 +690,118 @@ pub fn quantize_row_q4_k(src: &[f32]) -> Vec<u8> {
     out
 }
 
+/// Encode a `256`-multiple `f32` slice into `llama.cpp`-exact `GGML_TYPE_Q5_K` bytes
+/// (`176 bytes / 256 weights = 5.50 bpw`).
+pub fn quantize_row_q5_k(src: &[f32]) -> Vec<u8> {
+    assert_eq!(src.len() % QK_K, 0, "Q5_K requires length multiple of 256");
+    let nb = src.len() / QK_K;
+    let mut out = Vec::with_capacity(nb * 176);
+    for b in 0..nb {
+        let blk = &src[b * QK_K..(b + 1) * QK_K];
+        let mut sc_f = [0.0f32; 8];
+        let mut mn_f = [0.0f32; 8];
+        let mut max_sc = 0.0f32;
+        let mut max_mn = 0.0f32;
+        for j in 0..8 {
+            let sub = &blk[j * 32..(j + 1) * 32];
+            let mut lo = 0.0f32;
+            let mut hi = 0.0f32;
+            for &v in sub {
+                if v < lo { lo = v; }
+                if v > hi { hi = v; }
+            }
+            let min_pos = -lo;
+            let scale = (hi - lo) / 31.0;
+            sc_f[j] = scale;
+            mn_f[j] = min_pos;
+            max_sc = max_sc.max(scale);
+            max_mn = max_mn.max(min_pos);
+        }
+        let d = max_sc / 63.0;
+        let dmin = max_mn / 63.0;
+        let inv_d = if d > 0.0 { 1.0 / d } else { 0.0 };
+        let inv_dm = if dmin > 0.0 { 1.0 / dmin } else { 0.0 };
+        let mut sc_q = [0u8; 8];
+        let mut mn_q = [0u8; 8];
+        for j in 0..8 {
+            sc_q[j] = (sc_f[j] * inv_d).round().clamp(0.0, 63.0) as u8;
+            mn_q[j] = (mn_f[j] * inv_dm).round().clamp(0.0, 63.0) as u8;
+        }
+        let mut scales = [0u8; 12];
+        for j in 0..4 {
+            scales[j] = (sc_q[j] & 63) | ((sc_q[j + 4] >> 4) << 6);
+            scales[j + 4] = (mn_q[j] & 63) | ((mn_q[j + 4] >> 4) << 6);
+            scales[j + 8] = (sc_q[j + 4] & 0x0F) | ((mn_q[j + 4] & 0x0F) << 4);
+        }
+        let d_f16 = f32_to_f16(d);
+        let dmin_f16 = f32_to_f16(dmin);
+        let d_eff = f16_to_f32(d_f16);
+        let dm_eff = f16_to_f32(dmin_f16);
+        let mut qh = [0u8; 32];
+        let mut qs = [0u8; 128];
+        for chunk in 0..4 {
+            let is = chunk * 2;
+            let d1 = d_eff * (sc_q[is] as f32);
+            let m1 = dm_eff * (mn_q[is] as f32);
+            let d2 = d_eff * (sc_q[is + 1] as f32);
+            let m2 = dm_eff * (mn_q[is + 1] as f32);
+            let id1 = if d1 > 0.0 { 1.0 / d1 } else { 0.0 };
+            let id2 = if d2 > 0.0 { 1.0 / d2 } else { 0.0 };
+            let u1 = 1u8 << (chunk * 2);
+            let u2 = 1u8 << (chunk * 2 + 1);
+            for l in 0..32 {
+                let q1 = ((blk[chunk * 64 + l] + m1) * id1).round().clamp(0.0, 31.0) as u8;
+                let q2 = ((blk[chunk * 64 + 32 + l] + m2) * id2).round().clamp(0.0, 31.0) as u8;
+                qs[chunk * 32 + l] = (q1 & 0x0F) | ((q2 & 0x0F) << 4);
+                if (q1 & 16) != 0 { qh[l] |= u1; }
+                if (q2 & 16) != 0 { qh[l] |= u2; }
+            }
+        }
+        out.extend_from_slice(&d_f16.to_le_bytes());
+        out.extend_from_slice(&dmin_f16.to_le_bytes());
+        out.extend_from_slice(&scales);
+        out.extend_from_slice(&qh);
+        out.extend_from_slice(&qs);
+    }
+    out
+}
+
+/// Dequantize `llama.cpp`-exact `GGML_TYPE_Q5_K` bytes (`176 B / 256 weights`) into `Vec<f32>`.
+pub fn dequantize_q5_k(bytes: &[u8], n_elements: usize) -> Vec<f32> {
+    assert_eq!(n_elements % QK_K, 0);
+    let nb = n_elements / QK_K;
+    assert_eq!(bytes.len(), nb * 176);
+    let mut out = vec![0.0f32; n_elements];
+    for b in 0..nb {
+        let raw = &bytes[b * 176..(b + 1) * 176];
+        let d = f16_to_f32(u16::from_le_bytes([raw[0], raw[1]]));
+        let dmin = f16_to_f32(u16::from_le_bytes([raw[2], raw[3]]));
+        let scales = &raw[4..16];
+        let qh = &raw[16..48];
+        let qs = &raw[48..176];
+        let dst = &mut out[b * QK_K..(b + 1) * QK_K];
+        for chunk in 0..4 {
+            let is = chunk * 2;
+            let (sc1, m1) = get_scale_min_k4(is, scales);
+            let (sc2, m2) = get_scale_min_k4(is + 1, scales);
+            let d1 = d * (sc1 as f32);
+            let min1 = dmin * (m1 as f32);
+            let d2 = d * (sc2 as f32);
+            let min2 = dmin * (m2 as f32);
+            let u1 = 1u8 << (chunk * 2);
+            let u2 = 1u8 << (chunk * 2 + 1);
+            let q = &qs[chunk * 32..(chunk + 1) * 32];
+            for l in 0..32 {
+                let hi1 = if (qh[l] & u1) != 0 { 16 } else { 0 };
+                let hi2 = if (qh[l] & u2) != 0 { 16 } else { 0 };
+                dst[chunk * 64 + l] = d1 * (((q[l] & 0x0F) + hi1) as f32) - min1;
+                dst[chunk * 64 + 32 + l] = d2 * (((q[l] >> 4) + hi2) as f32) - min2;
+            }
+        }
+    }
+    out
+}
+
 /// Dequantize `llama.cpp`-exact `GGML_TYPE_Q4_K` bytes (`144 B / 256 weights`) into `Vec<f32>`.
 pub fn dequantize_q4_k(bytes: &[u8], n_elements: usize) -> Vec<f32> {
     assert_eq!(n_elements % QK_K, 0);
@@ -1139,6 +1256,7 @@ impl GgufFile {
             GgmlType::Q5_0 => Ok(dequantize_q5_0(raw, n)),
             GgmlType::Q8_0 => Ok(dequantize_q8_0(raw, n)),
             GgmlType::Q4_K => Ok(dequantize_q4_k(raw, n)),
+            GgmlType::Q5_K => Ok(dequantize_q5_k(raw, n)),
             GgmlType::Q6_K => Ok(dequantize_q6_k(raw, n)),
             GgmlType::TQ1_0 => Ok(dequantize_tq1_0(raw, n)),
             GgmlType::TQ2_0 => Ok(dequantize_tq2_0(raw, n)),

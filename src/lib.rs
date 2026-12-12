@@ -3,6 +3,7 @@
 //! T-MAC SIMD register-LUT kernels (`ARM64 NEON vqtbl1q_s8` & `x86_64 AVX2 vpshufb`),
 //! packed `5`-trits/byte + Tryte-VM `6`-trits/tryte codec, and Causal Transformer runtime.
 
+pub mod chain;
 pub mod gguf;
 pub mod gguf_model;
 #[cfg(not(target_arch = "wasm32"))]

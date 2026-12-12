@@ -1,10 +1,11 @@
 //! Zero-dependency WebAssembly `simd128` (`i8x16_swizzle`) C-ABI exports for the browser-native
 //! `bitnet-tryte` app (`docs/index.html`, zero `wasm-bindgen`, zero external crates!).
 
+use crate::chain::{hex_encode, ModelChain};
 use crate::gguf::GgufFile;
 use crate::gguf_model::{
-    build_demo_bitnet_gguf_bytes, sample_token, ForwardScratch, GgufBitnetModel, GgufKvCache,
-    KvQuantMode, LoadOptions, SamplerConfig,
+    build_demo_bitnet_gguf_bytes, sample_token, FfnActivation, ForwardScratch, GgufBitnetModel,
+    GgufKvCache, KvQuantMode, LoadOptions, SamplerConfig,
 };
 use crate::json::json_escape;
 use crate::kernel::{gemv_f32_dense, gemv_i8_dense};
@@ -56,6 +57,7 @@ thread_local! {
     static GPU_TOKENIZER: RefCell<Option<BpeTokenizer>> = const { RefCell::new(None) };
     static GPU_U32_BUF: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
     static GPU_F32_BUF: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+    static CHAIN_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 fn set_result(s: String) -> usize {
@@ -633,19 +635,31 @@ pub extern "C" fn wasm_gpu_model_meta() -> usize {
         let has_qkv_bias = m.layers.first().is_some_and(|l| {
             l.q_bias.is_some() || l.k_bias.is_some() || l.v_bias.is_some()
         });
+        let ffn_act = match c.ffn_act {
+            FfnActivation::ReLU2 => "relu2",
+            FfnActivation::GeGLU => "geglu",
+            FfnActivation::SiLU => "silu",
+        };
         set_result(format!(
-            "{{\"arch\":{},\"name\":{},\"n_layers\":{},\"d_model\":{},\"n_heads\":{},\"n_kv_heads\":{},\"d_ff\":{},\"vocab_size\":{},\"rms_eps\":{:.10e},\"use_relu2\":{},\"neox_rope\":{},\"has_untied_lm_head\":{has_untied},\"has_attn_sub_norm\":{has_attn_sub},\"has_ffn_sub_norm\":{has_ffn_sub},\"has_qkv_bias\":{has_qkv_bias}}}",
+            "{{\"arch\":{},\"name\":{},\"n_layers\":{},\"d_model\":{},\"n_heads\":{},\"n_kv_heads\":{},\"head_dim\":{},\"q_dim\":{},\"d_ff\":{},\"vocab_size\":{},\"rms_eps\":{:.10e},\"use_relu2\":{},\"ffn_act\":{},\"neox_rope\":{},\"embed_scale\":{:.8},\"attn_scale\":{:.10e},\"attn_logit_softcap\":{:.6},\"final_logit_softcap\":{:.6},\"has_untied_lm_head\":{has_untied},\"has_attn_sub_norm\":{has_attn_sub},\"has_ffn_sub_norm\":{has_ffn_sub},\"has_qkv_bias\":{has_qkv_bias}}}",
             json_escape(&c.arch),
             json_escape(&m.model_name),
             c.n_layers,
             c.d_model,
             c.n_heads,
             c.n_kv_heads,
+            c.head_dim,
+            c.q_dim,
             c.d_ff,
             c.vocab_size,
             c.rms_eps,
             c.use_relu2,
+            json_escape(ffn_act),
             c.neox_rope,
+            c.embed_scale,
+            c.attn_scale,
+            c.attn_logit_softcap,
+            c.final_logit_softcap,
         ))
     })
 }
@@ -893,5 +907,165 @@ pub extern "C" fn wasm_tok_decode_one(tok_id: u32) -> usize {
             json_escape(&piece)
         )),
         None => set_result(r#"{"error":"no tokenizer loaded"}"#.into()),
+    }
+}
+
+// ============================================================================
+// Pure-Rust .tchain Model Blockchain WASM C-ABI Exports (v0.10.0)
+// ============================================================================
+
+#[no_mangle]
+pub extern "C" fn wasm_chain_bytes_ptr() -> *const u8 {
+    CHAIN_BUF.with(|b| b.borrow().as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_chain_bytes_len() -> usize {
+    CHAIN_BUF.with(|b| b.borrow().len())
+}
+
+fn chain_summary_json(chain: &ModelChain, total_bytes: usize) -> String {
+    let rep = chain.verify();
+    let models = chain.list_models();
+    let receipts = chain.list_receipts();
+
+    let blocks_json: Vec<String> = chain
+        .blocks
+        .iter()
+        .map(|b| {
+            format!(
+                "{{\"height\":{},\"kind\":{},\"hash\":{},\"prev\":{},\"nonce\":{},\"difficulty\":{},\"payload_bytes\":{}}}",
+                b.height,
+                json_escape(b.kind.name()),
+                json_escape(&hex_encode(&b.block_hash)),
+                json_escape(&hex_encode(&b.prev_hash)),
+                b.nonce,
+                b.difficulty,
+                b.payload.len(),
+            )
+        })
+        .collect();
+    let models_json: Vec<String> = models
+        .iter()
+        .map(|m| {
+            format!(
+                "{{\"model_id\":{},\"arch\":{},\"storage\":{},\"bytes\":{},\"shards\":{},\"manifest_height\":{},\"merkle_root\":{},\"file_sha256\":{}}}",
+                json_escape(&m.model_id),
+                json_escape(&m.arch),
+                json_escape(&m.storage_mode),
+                m.total_bytes,
+                m.shard_count,
+                m.manifest_height,
+                json_escape(&m.merkle_root),
+                json_escape(&m.file_sha256),
+            )
+        })
+        .collect();
+    let receipts_json: Vec<String> = receipts
+        .iter()
+        .map(|r| {
+            format!(
+                "{{\"height\":{},\"model_id\":{},\"merkle_root\":{},\"output_sha256\":{},\"prompt_tokens\":{},\"generated_tokens\":{},\"preview\":{}}}",
+                r.block_height,
+                json_escape(&r.model_id),
+                json_escape(&r.model_merkle_root),
+                json_escape(&r.output_sha256),
+                r.prompt_tokens,
+                r.generated_tokens,
+                json_escape(&r.output_preview),
+            )
+        })
+        .collect();
+    let errs_json: Vec<String> = rep.errors.iter().map(|e| json_escape(e)).collect();
+
+    format!(
+        "{{\"valid\":{},\"block_count\":{},\"model_count\":{},\"receipt_count\":{},\"chain_bytes\":{total_bytes},\"total_model_bytes\":{},\"tip_hash\":{},\"errors\":[{}],\"blocks\":[{}],\"models\":[{}],\"receipts\":[{}]}}",
+        rep.valid,
+        rep.block_count,
+        rep.model_count,
+        rep.receipt_count,
+        rep.total_model_bytes,
+        json_escape(&rep.tip_hash),
+        errs_json.join(","),
+        blocks_json.join(","),
+        models_json.join(","),
+        receipts_json.join(","),
+    )
+}
+
+/// Build a live hybrid `.tchain` blockchain inside WASM containing BOTH an inline 1.58-bit model,
+/// a Merkle-sharded model, and a verifiable inference receipt.
+#[no_mangle]
+pub extern "C" fn wasm_chain_build_demo(chunk_kb: usize, difficulty: u32) -> usize {
+    let demo_gguf = build_demo_bitnet_gguf_bytes();
+    let diff = difficulty.min(12);
+    let mut chain = ModelChain::new(diff, "bitnet-tryte browser model blockchain");
+    let _ = chain.embed_model_bytes("bitnet-demo-inline", &demo_gguf, 4 * 1024 * 1024);
+    let sharded = chain
+        .embed_model_bytes("bitnet-demo-sharded", &demo_gguf, chunk_kb.clamp(32, 256) * 1024)
+        .unwrap();
+    chain.record_inference_receipt(
+        "bitnet-demo-sharded",
+        &sharded.merkle_root,
+        "Tryte BitNet",
+        "BitNetBitNetBitNet",
+        42,
+        0.0,
+        5,
+        16,
+    );
+    let raw = chain.to_bytes();
+    let len = raw.len();
+    CHAIN_BUF.with(|b| *b.borrow_mut() = raw);
+    set_result(chain_summary_json(&chain, len))
+}
+
+/// Parse and cryptographically verify any `.tchain` byte buffer (also caches it in `CHAIN_BUF`).
+#[no_mangle]
+pub unsafe extern "C" fn wasm_chain_inspect_verify(ptr: *const u8, len: usize) -> usize {
+    let slice = std::slice::from_raw_parts(ptr, len);
+    match ModelChain::from_bytes(slice) {
+        Ok(chain) => {
+            CHAIN_BUF.with(|b| *b.borrow_mut() = slice.to_vec());
+            set_result(chain_summary_json(&chain, len))
+        }
+        Err(e) => set_result(format!("{{\"valid\":false,\"error\":{}}}", json_escape(&e.to_string()))),
+    }
+}
+
+/// Flip 1 single bit inside a weight shard of the active `CHAIN_BUF` and verify tamper detection!
+#[no_mangle]
+pub extern "C" fn wasm_chain_tamper_test() -> usize {
+    let bytes = CHAIN_BUF.with(|b| b.borrow().clone());
+    match ModelChain::from_bytes(&bytes) {
+        Ok(mut chain) => {
+            if let Some(blk) = chain
+                .blocks
+                .iter_mut()
+                .find(|b| b.kind == crate::chain::BlockKind::ModelShard || b.kind == crate::chain::BlockKind::ModelInline)
+            {
+                if let Some(last) = blk.payload.last_mut() {
+                    *last ^= 0x01;
+                }
+            }
+            set_result(chain_summary_json(&chain, bytes.len()))
+        }
+        Err(e) => set_result(format!("{{\"valid\":false,\"error\":{}}}", json_escape(&e.to_string()))),
+    }
+}
+
+/// Cryptographically verify `CHAIN_BUF`, extract `model_id` by Merkle root, and load it for chat!
+#[no_mangle]
+pub unsafe extern "C" fn wasm_chain_load_model(name_ptr: *const u8, name_len: usize) -> usize {
+    let model_id = String::from_utf8_lossy(std::slice::from_raw_parts(name_ptr, name_len)).into_owned();
+    let bytes = CHAIN_BUF.with(|b| b.borrow().clone());
+    let res = ModelChain::from_bytes(&bytes)
+        .and_then(|chain| chain.extract_model_bytes(&model_id))
+        .and_then(|(_info, raw_gguf)| GgufFile::parse(&raw_gguf))
+        .map_err(|e| e.to_string())
+        .and_then(|g| load_model_from_gguf(&g));
+    match res {
+        Ok(j) => set_result(j),
+        Err(e) => set_result(format!("{{\"error\":{}}}", json_escape(&e))),
     }
 }

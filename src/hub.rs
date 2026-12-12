@@ -57,6 +57,26 @@ pub const PRESETS: &[ModelPreset] = &[
         recommend_q8_head: false,
     },
     ModelPreset {
+        alias: "gemma-3-1b",
+        short_aliases: &["gemma3-1b", "gemma3", "gemma"],
+        display_name: "Google Gemma-3-1B-IT (1.0B, Q4_K_M, GeGLU + QK-Norm)",
+        filename: "google_gemma-3-1b-it-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/google_gemma-3-1b-it-GGUF/resolve/main/google_gemma-3-1b-it-Q4_K_M.gguf",
+        size_mb: 806,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+    },
+    ModelPreset {
+        alias: "gemma-2-2b",
+        short_aliases: &["gemma2-2b", "gemma2"],
+        display_name: "Google Gemma-2-2B-IT (2.6B, Q4_K_M, GeGLU + Softcap)",
+        filename: "gemma-2-2b-it-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/gemma-2-2b-it-GGUF/resolve/main/gemma-2-2b-it-Q4_K_M.gguf",
+        size_mb: 1708,
+        quant_summary: "Q4_K + Q6_K",
+        recommend_q8_head: true,
+    },
+    ModelPreset {
         alias: "smollm2-135m",
         short_aliases: &["smollm2", "smollm", "tiny"],
         display_name: "HuggingFace SmolLM2-135M-Instruct (135M, Q4_K_M)",
@@ -220,6 +240,8 @@ mod tests {
         assert_eq!(find_preset("BITNET").unwrap().alias, "bitnet-2b");
         assert_eq!(find_preset("llama-3.2-1b").unwrap().alias, "llama-3.2-1b");
         assert_eq!(find_preset("qwen").unwrap().alias, "qwen2.5-0.5b");
+        assert_eq!(find_preset("gemma").unwrap().alias, "gemma-3-1b");
+        assert_eq!(find_preset("gemma2").unwrap().alias, "gemma-2-2b");
         assert_eq!(find_preset("tiny").unwrap().alias, "smollm2-135m");
         assert!(find_preset("nonexistent-xyz").is_none());
         assert!(!cache_dir().as_os_str().is_empty());

@@ -8,10 +8,13 @@
 //! - `inspect <file.tryt>`             — Inspect & checksum-verify a `.tryt` tensor file
 //! - `run-demo [--steps N]`            — Run built-in 1.58-bit Causal Transformer parity demo
 
+use bitnet_tryte::chain::{
+    hex_encode, ModelChain, DEFAULT_CHUNK_BYTES, DEFAULT_DIFFICULTY,
+};
 use bitnet_tryte::gguf::GgufFile;
 use bitnet_tryte::gguf_model::{
-    export_demo_bitnet_gguf, sample_token, ForwardScratch, GgufBitnetModel, GgufKvCache,
-    KvQuantMode, LoadOptions, SamplerConfig,
+    build_demo_bitnet_gguf_bytes, export_demo_bitnet_gguf, sample_token, ForwardScratch,
+    GgufBitnetModel, GgufKvCache, KvQuantMode, LoadOptions, SamplerConfig,
 };
 use bitnet_tryte::hub::{print_presets_table, pull_preset, resolve_model_arg};
 use bitnet_tryte::server::{run_server, ServerConfig};
@@ -46,9 +49,10 @@ fn print_help() {
     println!();
     println!("USAGE:");
     println!("  bitnet-tryte models                                  List built-in model presets & cache status");
-    println!("  bitnet-tryte pull <preset>                           Download a preset GGUF (bitnet-2b, llama-3.2-1b, qwen2.5-0.5b, smollm2-135m)");
+    println!("  bitnet-tryte pull <preset>                           Download a preset GGUF (bitnet-2b, gemma-3-1b, gemma-2-2b, llama-3.2-1b, qwen2.5-0.5b, smollm2-135m)");
     println!("  bitnet-tryte run <preset|model.gguf> [--prompt TEXT] Auto-pull preset & chat (or single-shot --prompt)");
     println!("  bitnet-tryte serve <preset|model.gguf> [--host 127.0.0.1] [--port 8080] [--q8-head] [--q8-kv] [--threads T] [--system TEXT]");
+    println!("  bitnet-tryte chain <init|embed|list|inspect|verify|run> <chain.tchain> [...]  Embed, Merkle-verify & run models directly from a .tchain blockchain");
     println!("  bitnet-tryte chat <preset|model.gguf> [--q8-head] [--q8-kv] [--system TEXT] [--temp F] [--top-k K] [--top-p P] [--max-tokens N] [--threads T]");
     println!("  bitnet-tryte run-gguf <preset|model.gguf> [--prompt TEXT] [--chat] [--q8-head] [--q8-kv] [--steps N] [--temp F] [--threads T]");
     println!("  bitnet-tryte gguf-inspect <preset|model.gguf>");
@@ -750,6 +754,397 @@ fn cmd_run_demo(args: &[String]) {
     assert!(max_err < 1e-4);
 }
 
+fn print_chain_help() {
+    println!("bitnet-tryte chain — Zero-Dependency Pure-Rust Model Blockchain (.tchain)");
+    println!("USAGE:");
+    println!("  bitnet-tryte chain init <file.tchain> [--difficulty 8] [--with-demo]");
+    println!("  bitnet-tryte chain embed <file.tchain> <preset|model.gguf|demo> [--name ID] [--chunk-mb 4]");
+    println!("  bitnet-tryte chain list <file.tchain>");
+    println!("  bitnet-tryte chain inspect <file.tchain>");
+    println!("  bitnet-tryte chain verify <file.tchain>");
+    println!("  bitnet-tryte chain run <file.tchain> <model_id> [--prompt TEXT] [--chat] [--steps N] [--temp F] [--seed S] [--q8-head] [--q8-kv] [--record-receipt]");
+}
+
+fn cmd_chain(args: &[String]) {
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+        print_chain_help();
+        return;
+    }
+    match args[0].as_str() {
+        "init" => {
+            if args.len() < 2 {
+                print_chain_help();
+                std::process::exit(2);
+            }
+            let out_path = Path::new(&args[1]);
+            let mut diff = DEFAULT_DIFFICULTY;
+            let mut with_demo = false;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--difficulty" if i + 1 < args.len() => { diff = args[i + 1].parse().unwrap(); i += 2; }
+                    "--with-demo" => { with_demo = true; i += 1; }
+                    _ => i += 1,
+                }
+            }
+            let t0 = Instant::now();
+            let mut chain = ModelChain::new(diff, "bitnet-tryte decentralized model ledger");
+            if with_demo {
+                let demo = build_demo_bitnet_gguf_bytes();
+                let info = chain.embed_model_bytes("bitnet-demo-tq1", &demo, DEFAULT_CHUNK_BYTES).unwrap();
+                println!(
+                    "  Embedded inline model '{}' ({:.1} KB, merkle={}..)",
+                    info.model_id,
+                    info.total_bytes as f64 / 1024.0,
+                    &info.merkle_root[..16]
+                );
+            }
+            chain.save_file(out_path).unwrap_or_else(|e| {
+                eprintln!("Failed to write {}: {e}", out_path.display());
+                std::process::exit(1);
+            });
+            println!(
+                "Initialized .tchain -> {} ({} blocks, diff={} bits, tip={}.. in {:.1} ms)",
+                out_path.display(),
+                chain.blocks.len(),
+                diff,
+                &hex_encode(&chain.tip_hash())[..16],
+                t0.elapsed().as_secs_f64() * 1000.0,
+            );
+        }
+        "embed" => {
+            if args.len() < 3 {
+                print_chain_help();
+                std::process::exit(2);
+            }
+            let chain_path = Path::new(&args[1]);
+            let src_arg = &args[2];
+            let mut custom_name: Option<String> = None;
+            let mut chunk_bytes = DEFAULT_CHUNK_BYTES;
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--name" if i + 1 < args.len() => { custom_name = Some(args[i + 1].clone()); i += 2; }
+                    "--chunk-mb" if i + 1 < args.len() => {
+                        let mb: usize = args[i + 1].parse().unwrap();
+                        chunk_bytes = mb.max(1) * 1024 * 1024;
+                        i += 2;
+                    }
+                    "--chunk-kb" if i + 1 < args.len() => {
+                        let kb: usize = args[i + 1].parse().unwrap();
+                        chunk_bytes = kb.max(4) * 1024;
+                        i += 2;
+                    }
+                    _ => i += 1,
+                }
+            }
+            let mut chain = if chain_path.is_file() {
+                ModelChain::load_file(chain_path).unwrap_or_else(|e| {
+                    eprintln!("Failed to load {}: {e}", chain_path.display());
+                    std::process::exit(1);
+                })
+            } else {
+                ModelChain::new(DEFAULT_DIFFICULTY, "bitnet-tryte decentralized model ledger")
+            };
+
+            let (model_id, raw_bytes) = if src_arg == "demo" || src_arg == "bitnet-demo" {
+                (
+                    custom_name.unwrap_or_else(|| "bitnet-demo-tq1".to_string()),
+                    build_demo_bitnet_gguf_bytes(),
+                )
+            } else {
+                let (resolved, preset) = resolve_model_arg(src_arg, true).unwrap_or_else(|e| {
+                    eprintln!("Error resolving model '{src_arg}': {e}");
+                    std::process::exit(1);
+                });
+                let default_id = preset
+                    .map(|p| p.alias.to_string())
+                    .unwrap_or_else(|| {
+                        resolved
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("model")
+                            .to_string()
+                    });
+                let bytes = std::fs::read(&resolved).unwrap_or_else(|e| {
+                    eprintln!("Failed to read {}: {e}", resolved.display());
+                    std::process::exit(1);
+                });
+                (custom_name.unwrap_or(default_id), bytes)
+            };
+
+            let t0 = Instant::now();
+            let info = chain.embed_model_bytes(&model_id, &raw_bytes, chunk_bytes).unwrap_or_else(|e| {
+                eprintln!("Embed failed: {e}");
+                std::process::exit(1);
+            });
+            chain.save_file(chain_path).unwrap_or_else(|e| {
+                eprintln!("Failed to save {}: {e}", chain_path.display());
+                std::process::exit(1);
+            });
+            println!(
+                "Embedded '{}' into {} ({:.2} MB, mode={}, arch={}, shards={}, manifest_blk=#{}, merkle={}.., total_blocks={} in {:.2} s)",
+                info.model_id,
+                chain_path.display(),
+                info.total_bytes as f64 / (1024.0 * 1024.0),
+                info.storage_mode,
+                info.arch,
+                info.shard_count,
+                info.manifest_height,
+                &info.merkle_root[..16],
+                chain.blocks.len(),
+                t0.elapsed().as_secs_f64(),
+            );
+        }
+        "list" => {
+            if args.len() < 2 {
+                print_chain_help();
+                std::process::exit(2);
+            }
+            let chain = ModelChain::load_file(Path::new(&args[1])).unwrap_or_else(|e| {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            });
+            let models = chain.list_models();
+            let receipts = chain.list_receipts();
+            println!(
+                "=== .tchain Models: {} ({} blocks, tip={}..) ===",
+                args[1],
+                chain.blocks.len(),
+                &hex_encode(&chain.tip_hash())[..16]
+            );
+            if models.is_empty() {
+                println!("  (no embedded models yet — use `bitnet-tryte chain embed`)");
+            } else {
+                println!(
+                    "  {:<20} | {:<8} | {:<8} | {:>9} | {:>6} | {}",
+                    "Model ID", "Arch", "Storage", "Size", "Shards", "Merkle Root"
+                );
+                println!("  {}", "-".repeat(92));
+                for m in &models {
+                    println!(
+                        "  {:<20} | {:<8} | {:<8} | {:>6.2} MB | {:>6} | {}..",
+                        m.model_id,
+                        m.arch,
+                        m.storage_mode,
+                        m.total_bytes as f64 / (1024.0 * 1024.0),
+                        m.shard_count,
+                        &m.merkle_root[..24],
+                    );
+                }
+            }
+            if !receipts.is_empty() {
+                println!("\n=== Verifiable Inference Receipts ({}) ===", receipts.len());
+                for rc in &receipts {
+                    println!(
+                        "  blk #{:<4} | {:<18} | tok={}+{} | seed={} temp={:.2} | out_sha={}.. | {:?}",
+                        rc.block_height,
+                        rc.model_id,
+                        rc.prompt_tokens,
+                        rc.generated_tokens,
+                        rc.seed,
+                        rc.temp,
+                        &rc.output_sha256[..12],
+                        rc.output_preview,
+                    );
+                }
+            }
+        }
+        "inspect" => {
+            if args.len() < 2 {
+                print_chain_help();
+                std::process::exit(2);
+            }
+            let chain = ModelChain::load_file(Path::new(&args[1])).unwrap_or_else(|e| {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            });
+            println!("=== .tchain Ledger: {} ({} blocks) ===", args[1], chain.blocks.len());
+            for blk in &chain.blocks {
+                println!(
+                    "  #{:<4} {:<14} | hash={}.. | prev={}.. | nonce={:<6} | payload={:>9} B",
+                    blk.height,
+                    blk.kind.name(),
+                    &hex_encode(&blk.block_hash)[..14],
+                    &hex_encode(&blk.prev_hash)[..14],
+                    blk.nonce,
+                    blk.payload.len(),
+                );
+            }
+        }
+        "verify" => {
+            if args.len() < 2 {
+                print_chain_help();
+                std::process::exit(2);
+            }
+            let t0 = Instant::now();
+            let chain = ModelChain::load_file(Path::new(&args[1])).unwrap_or_else(|e| {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            });
+            let rep = chain.verify();
+            println!(
+                "=== .tchain Cryptographic Audit: {} ({:.1} ms) ===",
+                args[1],
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+            println!("  Status       : {}", if rep.valid { "VALID (ALL HASHES & MERKLE ROOTS VERIFIED)" } else { "INVALID / TAMPERED" });
+            println!("  Blocks       : {} | Models: {} ({:.2} MB) | Receipts: {}", rep.block_count, rep.model_count, rep.total_model_bytes as f64 / (1024.0 * 1024.0), rep.receipt_count);
+            println!("  Chain Tip    : {}", rep.tip_hash);
+            if !rep.valid {
+                for e in &rep.errors {
+                    eprintln!("  [ERROR] {e}");
+                }
+                std::process::exit(1);
+            }
+        }
+        "run" => {
+            if args.len() < 3 {
+                print_chain_help();
+                std::process::exit(2);
+            }
+            let chain_path = Path::new(&args[1]);
+            let model_id = &args[2];
+            let mut prompt = "Explain balanced ternary computing in one concise sentence.".to_string();
+            let mut system = "You are a helpful, concise AI assistant.".to_string();
+            let mut chat_mode = false;
+            let mut q8_head = true;
+            let mut kv_mode = KvQuantMode::F32;
+            let mut steps = 64usize;
+            let mut sampler = SamplerConfig::default();
+            let mut threads = default_threads();
+            let mut record_receipt = false;
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--prompt" if i + 1 < args.len() => { prompt = args[i + 1].clone(); i += 2; }
+                    "--system" if i + 1 < args.len() => { system = args[i + 1].clone(); i += 2; }
+                    "--chat" => { chat_mode = true; i += 1; }
+                    "--q8-head" => { q8_head = true; i += 1; }
+                    "--f16-head" => { q8_head = false; i += 1; }
+                    "--q8-kv" => { kv_mode = KvQuantMode::Q8; i += 1; }
+                    "--steps" | "--max-tokens" if i + 1 < args.len() => { steps = args[i + 1].parse().unwrap(); i += 2; }
+                    "--temp" if i + 1 < args.len() => { sampler.temperature = args[i + 1].parse().unwrap(); i += 2; }
+                    "--seed" if i + 1 < args.len() => { sampler.seed = args[i + 1].parse().unwrap(); i += 2; }
+                    "--threads" if i + 1 < args.len() => { threads = args[i + 1].parse().unwrap(); i += 2; }
+                    "--record-receipt" => { record_receipt = true; i += 1; }
+                    _ => i += 1,
+                }
+            }
+
+            let t_load = Instant::now();
+            let mut chain = ModelChain::load_file(chain_path).unwrap_or_else(|e| {
+                eprintln!("Failed to load {}: {e}", chain_path.display());
+                std::process::exit(1);
+            });
+            let (info, raw_gguf) = chain.extract_model_bytes(model_id).unwrap_or_else(|e| {
+                eprintln!("Blockchain model verification/extraction failed: {e}");
+                std::process::exit(1);
+            });
+            println!(
+                "Verified '{}' on-chain (mode={}, shards={}, merkle={}..) in {:.2} s",
+                info.model_id,
+                info.storage_mode,
+                info.shard_count,
+                &info.merkle_root[..16],
+                t_load.elapsed().as_secs_f64()
+            );
+            let gguf = GgufFile::parse(&raw_gguf).unwrap_or_else(|e| {
+                eprintln!("Failed to parse on-chain GGUF: {e}");
+                std::process::exit(1);
+            });
+            drop(raw_gguf);
+            let model = GgufBitnetModel::from_gguf_with_options(&gguf, LoadOptions { q8_head }).unwrap_or_else(|e| {
+                eprintln!("Failed to build model: {e}");
+                std::process::exit(1);
+            });
+            drop(gguf);
+
+            let full_prompt = if chat_mode {
+                model.tokenizer.format_chat_prompt(&system, &[], &prompt)
+            } else {
+                prompt.clone()
+            };
+            let prompt_ids = model.tokenizer.encode(&full_prompt, true);
+            let pool = TmacPool::new(threads);
+            let mut sc = ForwardScratch::new(&model.cfg);
+            let mut cache = GgufKvCache::new_with_mode(model.cfg.n_layers, kv_mode);
+
+            let t_pre = Instant::now();
+            model.prefill_incremental(&prompt_ids, &mut cache, &mut sc, &pool);
+            let pre_s = t_pre.elapsed().as_secs_f64();
+
+            let mut rng = sampler.seed.max(1);
+            let mut recent = prompt_ids.clone();
+            let mut pos = prompt_ids.len();
+            let mut next_tok = sample_token(&sc.logits, &recent, &sampler, &mut rng);
+            let mut generated_text = String::new();
+            let mut generated = 0usize;
+
+            print!("Output: ");
+            let _ = io::stdout().flush();
+            let t_dec = Instant::now();
+            for s in 0..steps {
+                if model.tokenizer.is_stop_token(next_tok) {
+                    break;
+                }
+                let piece = model.tokenizer.decode_token(next_tok);
+                print!("{piece}");
+                let _ = io::stdout().flush();
+                generated_text.push_str(&piece);
+                recent.push(next_tok);
+                generated += 1;
+                if s + 1 >= steps {
+                    break;
+                }
+                model.forward_token_pooled(next_tok, pos, &mut cache, &mut sc, &pool, true);
+                pos += 1;
+                let ws = recent.len().saturating_sub(64);
+                next_tok = sample_token(&sc.logits, &recent[ws..], &sampler, &mut rng);
+            }
+            let dec_s = t_dec.elapsed().as_secs_f64();
+            println!();
+            println!(
+                "Stats : prefill={} tok ({:.1} tok/s) | decode={} tok ({:.2} tok/s) | arch={} | merkle={}..",
+                prompt_ids.len(),
+                prompt_ids.len() as f64 / pre_s.max(1e-9),
+                generated,
+                generated.saturating_sub(1).max(1) as f64 / dec_s.max(1e-9),
+                model.cfg.arch,
+                &info.merkle_root[..16],
+            );
+
+            if record_receipt {
+                let rc = chain.record_inference_receipt(
+                    &info.model_id,
+                    &info.merkle_root,
+                    &prompt,
+                    &generated_text,
+                    sampler.seed,
+                    sampler.temperature,
+                    prompt_ids.len(),
+                    generated,
+                );
+                chain.save_file(chain_path).unwrap_or_else(|e| {
+                    eprintln!("Failed to append receipt to {}: {e}", chain_path.display());
+                    std::process::exit(1);
+                });
+                println!(
+                    "Receipt mined -> blk #{} (hash={}.., out_sha={}..)",
+                    rc.block_height,
+                    &rc.block_hash[..16],
+                    &rc.output_sha256[..16]
+                );
+            }
+        }
+        other => {
+            eprintln!("Unknown chain subcommand: {other}");
+            print_chain_help();
+            std::process::exit(2);
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
@@ -791,6 +1186,7 @@ fn main() {
         "run-gguf" => cmd_run_gguf(&args[1..]),
         "chat" => cmd_chat(&args[1..]),
         "serve" => cmd_serve(&args[1..]),
+        "chain" => cmd_chain(&args[1..]),
         "quantize" => cmd_quantize(&args[1..]),
         "inspect" => cmd_inspect(&args[1..]),
         "bench" => cmd_bench(&args[1..]),

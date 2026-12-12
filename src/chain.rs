@@ -1,0 +1,1168 @@
+//! Zero-dependency pure-Rust **Model Blockchain (`.tchain`)** (`v0.10.0`):
+//! - **FIPS 180-4 SHA-256** (pure Rust, verified against NIST test vectors, `0` crates)
+//! - **Domain-Separated Binary Merkle Trees** (`0x00` leaves / `0x01` internal nodes) + `O(log N)` inclusion proofs
+//! - **Hybrid Model Storage**:
+//!   - Small 1.58-bit models / LoRAs (`<= chunk_size`) embed directly inside a single **`ModelInline`** block.
+//!   - Larger quantized GGUFs (`SmolLM2-135M`, `Qwen2.5-0.5B`, `Gemma-3-1B`, `Llama-3.2-1B`, `BitNet-2B`)
+//!     are split into **`ModelShard`** blocks and sealed by a **`ModelManifest`** block carrying the exact
+//!     Merkle root and per-shard cryptographic commitments.
+//! - **Verifiable Inference Receipts (`InferenceReceipt` blocks)** record `(model_merkle_root, prompt_sha256,
+//!   output_sha256, seed, temp, token counts)` directly on the chain tip.
+
+use crate::gguf::GgufFile;
+use crate::json::{json_escape, parse_json, JsonValue};
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::Path;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const CHAIN_MAGIC: &[u8; 4] = b"TCHN";
+pub const BLOCK_MAGIC: &[u8; 4] = b"TBLK";
+pub const CHAIN_FORMAT_VERSION: u32 = 1;
+pub const DEFAULT_CHUNK_BYTES: usize = 4 * 1024 * 1024; // 4 MiB per shard block
+pub const DEFAULT_DIFFICULTY: u32 = 8; // 8 leading zero bits (~256 hashes, ~0.2 ms)
+
+// ============================================================================
+// Pure-Rust FIPS 180-4 SHA-256 (0 external dependencies)
+// ============================================================================
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+#[derive(Clone)]
+pub struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bits: u64,
+}
+
+impl Sha256 {
+    pub fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bits: 0,
+        }
+    }
+
+    #[inline]
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA256_K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        self.state[0] = self.state[0].wrapping_add(a);
+        self.state[1] = self.state[1].wrapping_add(b);
+        self.state[2] = self.state[2].wrapping_add(c);
+        self.state[3] = self.state[3].wrapping_add(d);
+        self.state[4] = self.state[4].wrapping_add(e);
+        self.state[5] = self.state[5].wrapping_add(f);
+        self.state[6] = self.state[6].wrapping_add(g);
+        self.state[7] = self.state[7].wrapping_add(h);
+    }
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total_bits = self.total_bits.wrapping_add((data.len() as u64) * 8);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let blk = self.buf;
+                self.compress(&blk);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let blk: &[u8; 64] = data[..64].try_into().unwrap();
+            self.compress(blk);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    pub fn finalize(mut self) -> [u8; 32] {
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            for b in &mut self.buf[self.buf_len..64] {
+                *b = 0;
+            }
+            let blk = self.buf;
+            self.compress(&blk);
+            self.buf_len = 0;
+        }
+        for b in &mut self.buf[self.buf_len..56] {
+            *b = 0;
+        }
+        self.buf[56..64].copy_from_slice(&self.total_bits.to_be_bytes());
+        let blk = self.buf;
+        self.compress(&blk);
+
+        let mut out = [0u8; 32];
+        for (i, &v) in self.state.iter().enumerate() {
+            out[i * 4..(i + 1) * 4].copy_from_slice(&v.to_be_bytes());
+        }
+        out
+    }
+}
+
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finalize()
+}
+
+pub fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    s
+}
+
+pub fn hex_decode_32(s: &str) -> io::Result<[u8; 32]> {
+    let b = s.as_bytes();
+    if b.len() != 64 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "expected 64-char hex hash"));
+    }
+    let hex_val = |c: u8| -> io::Result<u8> {
+        match c {
+            b'0'..=b'9' => Ok(c - b'0'),
+            b'a'..=b'f' => Ok(c - b'a' + 10),
+            b'A'..=b'F' => Ok(c - b'A' + 10),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "invalid hex character")),
+        }
+    };
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = (hex_val(b[i * 2])? << 4) | hex_val(b[i * 2 + 1])?;
+    }
+    Ok(out)
+}
+
+#[inline]
+pub fn leading_zero_bits(hash: &[u8; 32]) -> u32 {
+    let mut bits = 0u32;
+    for &b in hash {
+        if b == 0 {
+            bits += 8;
+        } else {
+            bits += b.leading_zeros();
+            break;
+        }
+    }
+    bits
+}
+
+// ============================================================================
+// Domain-Separated Binary Merkle Tree & Inclusion Proofs
+// ============================================================================
+
+fn merkle_leaf(raw_hash: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(&[0x00]);
+    h.update(raw_hash);
+    h.finalize()
+}
+
+fn merkle_node(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(&[0x01]);
+    h.update(left);
+    h.update(right);
+    h.finalize()
+}
+
+pub fn merkle_root(leaf_hashes: &[[u8; 32]]) -> [u8; 32] {
+    if leaf_hashes.is_empty() {
+        return sha256(&[]);
+    }
+    let mut level: Vec<[u8; 32]> = leaf_hashes.iter().map(merkle_leaf).collect();
+    while level.len() > 1 {
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
+        let mut i = 0;
+        while i < level.len() {
+            let l = &level[i];
+            let r = if i + 1 < level.len() { &level[i + 1] } else { l };
+            next.push(merkle_node(l, r));
+            i += 2;
+        }
+        level = next;
+    }
+    level[0]
+}
+
+#[derive(Debug, Clone)]
+pub struct MerkleProof {
+    pub leaf_index: usize,
+    pub leaf_hash: [u8; 32],
+    /// `(sibling_hash, sibling_is_right)` bottom-up from leaf to root.
+    pub steps: Vec<([u8; 32], bool)>,
+}
+
+impl MerkleProof {
+    pub fn build(leaf_hashes: &[[u8; 32]], leaf_index: usize) -> Option<Self> {
+        if leaf_index >= leaf_hashes.len() {
+            return None;
+        }
+        let mut level: Vec<[u8; 32]> = leaf_hashes.iter().map(merkle_leaf).collect();
+        let mut idx = leaf_index;
+        let mut steps = Vec::new();
+        while level.len() > 1 {
+            let is_right_child = (idx % 2) == 1;
+            let sib_idx = if is_right_child {
+                idx - 1
+            } else if idx + 1 < level.len() {
+                idx + 1
+            } else {
+                idx
+            };
+            steps.push((level[sib_idx], !is_right_child));
+            let mut next = Vec::with_capacity(level.len().div_ceil(2));
+            let mut i = 0;
+            while i < level.len() {
+                let l = &level[i];
+                let r = if i + 1 < level.len() { &level[i + 1] } else { l };
+                next.push(merkle_node(l, r));
+                i += 2;
+            }
+            level = next;
+            idx /= 2;
+        }
+        Some(Self { leaf_index, leaf_hash: leaf_hashes[leaf_index], steps })
+    }
+
+    pub fn verify(&self, expected_root: &[u8; 32]) -> bool {
+        let mut cur = merkle_leaf(&self.leaf_hash);
+        for &(sib, sib_is_right) in &self.steps {
+            cur = if sib_is_right {
+                merkle_node(&cur, &sib)
+            } else {
+                merkle_node(&sib, &cur)
+            };
+        }
+        &cur == expected_root
+    }
+}
+
+// ============================================================================
+// Block & Model Blockchain Structures
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum BlockKind {
+    Genesis = 0,
+    ModelInline = 1,
+    ModelShard = 2,
+    ModelManifest = 3,
+    InferenceReceipt = 4,
+}
+
+impl BlockKind {
+    pub fn from_u32(v: u32) -> io::Result<Self> {
+        match v {
+            0 => Ok(Self::Genesis),
+            1 => Ok(Self::ModelInline),
+            2 => Ok(Self::ModelShard),
+            3 => Ok(Self::ModelManifest),
+            4 => Ok(Self::InferenceReceipt),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unknown block kind {other}"),
+            )),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Genesis => "GENESIS",
+            Self::ModelInline => "MODEL_INLINE",
+            Self::ModelShard => "MODEL_SHARD",
+            Self::ModelManifest => "MODEL_MANIFEST",
+            Self::InferenceReceipt => "INFER_RECEIPT",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ChainBlock {
+    pub height: u64,
+    pub timestamp_unix: u64,
+    pub prev_hash: [u8; 32],
+    pub payload_hash: [u8; 32],
+    pub kind: BlockKind,
+    pub difficulty: u32,
+    pub nonce: u64,
+    pub block_hash: [u8; 32],
+    pub payload: Vec<u8>,
+}
+
+impl ChainBlock {
+    pub fn header_bytes(&self) -> [u8; 100] {
+        let mut out = [0u8; 100];
+        out[0..8].copy_from_slice(&self.height.to_le_bytes());
+        out[8..16].copy_from_slice(&self.timestamp_unix.to_le_bytes());
+        out[16..48].copy_from_slice(&self.prev_hash);
+        out[48..80].copy_from_slice(&self.payload_hash);
+        out[80..84].copy_from_slice(&(self.kind as u32).to_le_bytes());
+        out[84..88].copy_from_slice(&self.difficulty.to_le_bytes());
+        out[88..96].copy_from_slice(&self.nonce.to_le_bytes());
+        out[96..100].copy_from_slice(&(self.payload.len() as u32).to_le_bytes());
+        out
+    }
+
+    pub fn compute_hash(&self) -> [u8; 32] {
+        sha256(&self.header_bytes())
+    }
+
+    pub fn mine(
+        height: u64,
+        timestamp_unix: u64,
+        prev_hash: [u8; 32],
+        kind: BlockKind,
+        difficulty: u32,
+        payload: Vec<u8>,
+    ) -> Self {
+        let payload_hash = sha256(&payload);
+        let eff_diff = difficulty.min(24);
+        let mut blk = Self {
+            height,
+            timestamp_unix,
+            prev_hash,
+            payload_hash,
+            kind,
+            difficulty: eff_diff,
+            nonce: 0,
+            block_hash: [0u8; 32],
+            payload,
+        };
+        loop {
+            let h = blk.compute_hash();
+            if leading_zero_bits(&h) >= eff_diff {
+                blk.block_hash = h;
+                return blk;
+            }
+            blk.nonce = blk.nonce.wrapping_add(1);
+        }
+    }
+
+    fn write_to<W: Write>(&self, w: &mut W) -> io::Result<()> {
+        w.write_all(BLOCK_MAGIC)?;
+        w.write_all(&self.header_bytes())?;
+        w.write_all(&self.block_hash)?;
+        w.write_all(&self.payload)?;
+        Ok(())
+    }
+
+    fn read_from<R: Read>(r: &mut R) -> io::Result<Option<Self>> {
+        let mut magic = [0u8; 4];
+        match r.read_exact(&mut magic) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        if &magic != BLOCK_MAGIC {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "corrupt block magic (expected TBLK)"));
+        }
+        let mut hdr = [0u8; 100];
+        r.read_exact(&mut hdr)?;
+        let height = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
+        let timestamp_unix = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+        let mut prev_hash = [0u8; 32];
+        prev_hash.copy_from_slice(&hdr[16..48]);
+        let mut payload_hash = [0u8; 32];
+        payload_hash.copy_from_slice(&hdr[48..80]);
+        let kind = BlockKind::from_u32(u32::from_le_bytes(hdr[80..84].try_into().unwrap()))?;
+        let difficulty = u32::from_le_bytes(hdr[84..88].try_into().unwrap());
+        let nonce = u64::from_le_bytes(hdr[88..96].try_into().unwrap());
+        let payload_len = u32::from_le_bytes(hdr[96..100].try_into().unwrap()) as usize;
+
+        let mut block_hash = [0u8; 32];
+        r.read_exact(&mut block_hash)?;
+        let mut payload = vec![0u8; payload_len];
+        r.read_exact(&mut payload)?;
+
+        Ok(Some(Self {
+            height,
+            timestamp_unix,
+            prev_hash,
+            payload_hash,
+            kind,
+            difficulty,
+            nonce,
+            block_hash,
+            payload,
+        }))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EmbeddedModelInfo {
+    pub model_id: String,
+    pub arch: String,
+    pub display_name: String,
+    pub format: String,
+    pub storage_mode: String, // "inline" or "sharded"
+    pub total_bytes: usize,
+    pub chunk_size: usize,
+    pub shard_count: usize,
+    pub manifest_height: u64,
+    pub shard_heights: Vec<u64>,
+    pub shard_hashes: Vec<String>,
+    pub merkle_root: String,
+    pub file_sha256: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct InferenceReceiptInfo {
+    pub block_height: u64,
+    pub block_hash: String,
+    pub model_id: String,
+    pub model_merkle_root: String,
+    pub prompt_sha256: String,
+    pub output_sha256: String,
+    pub seed: u64,
+    pub temp: f32,
+    pub prompt_tokens: usize,
+    pub generated_tokens: usize,
+    pub output_preview: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChainVerifyReport {
+    pub valid: bool,
+    pub block_count: usize,
+    pub model_count: usize,
+    pub receipt_count: usize,
+    pub tip_hash: String,
+    pub total_model_bytes: usize,
+    pub errors: Vec<String>,
+}
+
+fn now_unix() -> u64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        1_796_980_000
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+}
+
+fn encode_inline_payload(meta_json: &str, raw_model: &[u8]) -> Vec<u8> {
+    let mb = meta_json.as_bytes();
+    let mut out = Vec::with_capacity(4 + mb.len() + raw_model.len());
+    out.extend_from_slice(&(mb.len() as u32).to_le_bytes());
+    out.extend_from_slice(mb);
+    out.extend_from_slice(raw_model);
+    out
+}
+
+fn decode_inline_payload(payload: &[u8]) -> io::Result<(&str, &[u8])> {
+    if payload.len() < 4 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated ModelInline payload"));
+    }
+    let meta_len = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+    if 4 + meta_len > payload.len() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "ModelInline meta_len out of bounds"));
+    }
+    let meta = std::str::from_utf8(&payload[4..4 + meta_len])
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok((meta, &payload[4 + meta_len..]))
+}
+
+fn encode_shard_payload(model_id: &str, shard_idx: u32, total_shards: u32, chunk: &[u8]) -> Vec<u8> {
+    let idb = model_id.as_bytes();
+    let mut out = Vec::with_capacity(12 + idb.len() + chunk.len());
+    out.extend_from_slice(&(idb.len() as u32).to_le_bytes());
+    out.extend_from_slice(idb);
+    out.extend_from_slice(&shard_idx.to_le_bytes());
+    out.extend_from_slice(&total_shards.to_le_bytes());
+    out.extend_from_slice(chunk);
+    out
+}
+
+fn decode_shard_payload(payload: &[u8]) -> io::Result<(&str, u32, u32, &[u8])> {
+    if payload.len() < 12 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated ModelShard payload"));
+    }
+    let id_len = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+    if 12 + id_len > payload.len() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "ModelShard id_len out of bounds"));
+    }
+    let id = std::str::from_utf8(&payload[4..4 + id_len])
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let off = 4 + id_len;
+    let shard_idx = u32::from_le_bytes(payload[off..off + 4].try_into().unwrap());
+    let total_shards = u32::from_le_bytes(payload[off + 4..off + 8].try_into().unwrap());
+    Ok((id, shard_idx, total_shards, &payload[off + 8..]))
+}
+
+fn detect_model_meta(raw: &[u8], fallback_id: &str) -> (String, String, String) {
+    if raw.len() >= 4 && &raw[0..4] == b"GGUF" {
+        if let Ok(g) = GgufFile::parse_header_only(raw) {
+            let arch = g
+                .metadata
+                .get("general.architecture")
+                .and_then(|v| v.as_str())
+                .unwrap_or("gguf")
+                .to_string();
+            let name = g
+                .metadata
+                .get("general.name")
+                .and_then(|v| v.as_str())
+                .unwrap_or(fallback_id)
+                .to_string();
+            return (arch, name, "GGUF".to_string());
+        }
+    }
+    if raw.len() >= 4 && &raw[0..4] == b"TRYT" {
+        return ("tryte-1.58b".to_string(), fallback_id.to_string(), "TRYT".to_string());
+    }
+    ("binary".to_string(), fallback_id.to_string(), "RAW".to_string())
+}
+
+fn parse_manifest_json(json_str: &str, manifest_height: u64, storage_mode: &str) -> io::Result<EmbeddedModelInfo> {
+    let val = parse_json(json_str).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let get_s = |k: &str| val.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let get_u = |k: &str| val.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
+    let shard_heights: Vec<u64> = val
+        .get("shard_heights")
+        .and_then(|v| match v {
+            JsonValue::Array(arr) => Some(arr.iter().filter_map(|x| x.as_f64().map(|n| n as u64)).collect()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let shard_hashes: Vec<String> = val
+        .get("shard_hashes")
+        .and_then(|v| match v {
+            JsonValue::Array(arr) => Some(arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    Ok(EmbeddedModelInfo {
+        model_id: get_s("model_id"),
+        arch: get_s("arch"),
+        display_name: get_s("name"),
+        format: get_s("format"),
+        storage_mode: storage_mode.to_string(),
+        total_bytes: get_u("total_bytes"),
+        chunk_size: get_u("chunk_size"),
+        shard_count: get_u("total_shards").max(1),
+        manifest_height,
+        shard_heights,
+        shard_hashes,
+        merkle_root: get_s("merkle_root"),
+        file_sha256: get_s("file_sha256"),
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelChain {
+    pub default_difficulty: u32,
+    pub blocks: Vec<ChainBlock>,
+}
+
+impl ModelChain {
+    /// Create a fresh `.tchain` blockchain with a mined Genesis block (`height = 0`).
+    pub fn new(difficulty: u32, note: &str) -> Self {
+        let diff = difficulty.min(24);
+        let payload = format!(
+            "{{\"chain\":\"bitnet-tryte-tchain\",\"format_version\":{},\"note\":{}}}",
+            CHAIN_FORMAT_VERSION,
+            json_escape(note)
+        )
+        .into_bytes();
+        let genesis = ChainBlock::mine(0, now_unix(), [0u8; 32], BlockKind::Genesis, diff, payload);
+        Self { default_difficulty: diff, blocks: vec![genesis] }
+    }
+
+    pub fn tip_hash(&self) -> [u8; 32] {
+        self.blocks.last().map(|b| b.block_hash).unwrap_or([0u8; 32])
+    }
+
+    pub fn next_height(&self) -> u64 {
+        self.blocks.len() as u64
+    }
+
+    /// Embed a model (`GGUF`, `TRYT`, or LoRA bytes) using Hybrid Storage:
+    /// - `<= chunk_size`: single `ModelInline` block
+    /// - `> chunk_size`: Merkle-linked `ModelShard` blocks + sealing `ModelManifest` block
+    pub fn embed_model_bytes(
+        &mut self,
+        model_id: &str,
+        raw_bytes: &[u8],
+        chunk_size: usize,
+    ) -> io::Result<EmbeddedModelInfo> {
+        if model_id.trim().is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "model_id cannot be empty"));
+        }
+        let eff_chunk = chunk_size.max(4096);
+        let (arch, display_name, format) = detect_model_meta(raw_bytes, model_id);
+        let file_hash = sha256(raw_bytes);
+        let file_sha_hex = hex_encode(&file_hash);
+
+        if raw_bytes.len() <= eff_chunk {
+            let root_hex = hex_encode(&merkle_root(&[file_hash]));
+            let meta_json = format!(
+                "{{\"model_id\":{},\"arch\":{},\"name\":{},\"format\":{},\"storage\":\"inline\",\"total_bytes\":{},\"chunk_size\":{},\"total_shards\":1,\"merkle_root\":{},\"file_sha256\":{}}}",
+                json_escape(model_id),
+                json_escape(&arch),
+                json_escape(&display_name),
+                json_escape(&format),
+                raw_bytes.len(),
+                eff_chunk,
+                json_escape(&root_hex),
+                json_escape(&file_sha_hex),
+            );
+            let payload = encode_inline_payload(&meta_json, raw_bytes);
+            let h = self.next_height();
+            let blk = ChainBlock::mine(h, now_unix(), self.tip_hash(), BlockKind::ModelInline, self.default_difficulty, payload);
+            self.blocks.push(blk);
+            Ok(EmbeddedModelInfo {
+                model_id: model_id.to_string(),
+                arch,
+                display_name,
+                format,
+                storage_mode: "inline".to_string(),
+                total_bytes: raw_bytes.len(),
+                chunk_size: eff_chunk,
+                shard_count: 1,
+                manifest_height: h,
+                shard_heights: vec![h],
+                shard_hashes: vec![file_sha_hex.clone()],
+                merkle_root: root_hex,
+                file_sha256: file_sha_hex,
+            })
+        } else {
+            let total_shards = raw_bytes.len().div_ceil(eff_chunk);
+            let mut shard_heights = Vec::with_capacity(total_shards);
+            let mut shard_raw_hashes = Vec::with_capacity(total_shards);
+            let mut shard_hexes = Vec::with_capacity(total_shards);
+            for (idx, chunk) in raw_bytes.chunks(eff_chunk).enumerate() {
+                let ch = sha256(chunk);
+                shard_raw_hashes.push(ch);
+                shard_hexes.push(hex_encode(&ch));
+                let payload = encode_shard_payload(model_id, idx as u32, total_shards as u32, chunk);
+                let h = self.next_height();
+                let blk = ChainBlock::mine(h, now_unix(), self.tip_hash(), BlockKind::ModelShard, self.default_difficulty, payload);
+                shard_heights.push(h);
+                self.blocks.push(blk);
+            }
+            let root = merkle_root(&shard_raw_hashes);
+            let root_hex = hex_encode(&root);
+            let heights_json: String = shard_heights.iter().map(|h| h.to_string()).collect::<Vec<_>>().join(",");
+            let hashes_json: String = shard_hexes.iter().map(|h| json_escape(h)).collect::<Vec<_>>().join(",");
+            let manifest_json = format!(
+                "{{\"model_id\":{},\"arch\":{},\"name\":{},\"format\":{},\"storage\":\"sharded\",\"total_bytes\":{},\"chunk_size\":{},\"total_shards\":{},\"merkle_root\":{},\"file_sha256\":{},\"shard_heights\":[{heights_json}],\"shard_hashes\":[{hashes_json}]}}",
+                json_escape(model_id),
+                json_escape(&arch),
+                json_escape(&display_name),
+                json_escape(&format),
+                raw_bytes.len(),
+                eff_chunk,
+                total_shards,
+                json_escape(&root_hex),
+                json_escape(&file_sha_hex),
+            );
+            let mh = self.next_height();
+            let mblk = ChainBlock::mine(
+                mh,
+                now_unix(),
+                self.tip_hash(),
+                BlockKind::ModelManifest,
+                self.default_difficulty,
+                manifest_json.into_bytes(),
+            );
+            self.blocks.push(mblk);
+            Ok(EmbeddedModelInfo {
+                model_id: model_id.to_string(),
+                arch,
+                display_name,
+                format,
+                storage_mode: "sharded".to_string(),
+                total_bytes: raw_bytes.len(),
+                chunk_size: eff_chunk,
+                shard_count: total_shards,
+                manifest_height: mh,
+                shard_heights,
+                shard_hashes: shard_hexes,
+                merkle_root: root_hex,
+                file_sha256: file_sha_hex,
+            })
+        }
+    }
+
+    /// Record an immutable verifiable inference receipt on the chain tip.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_inference_receipt(
+        &mut self,
+        model_id: &str,
+        model_merkle_root: &str,
+        prompt: &str,
+        output: &str,
+        seed: u64,
+        temp: f32,
+        prompt_tokens: usize,
+        generated_tokens: usize,
+    ) -> InferenceReceiptInfo {
+        let prompt_sha256 = hex_encode(&sha256(prompt.as_bytes()));
+        let output_sha256 = hex_encode(&sha256(output.as_bytes()));
+        let preview: String = output.chars().take(160).collect();
+        let json = format!(
+            "{{\"model_id\":{},\"model_merkle_root\":{},\"prompt_sha256\":{},\"output_sha256\":{},\"seed\":{seed},\"temp\":{temp:.4},\"prompt_tokens\":{prompt_tokens},\"generated_tokens\":{generated_tokens},\"output_preview\":{}}}",
+            json_escape(model_id),
+            json_escape(model_merkle_root),
+            json_escape(&prompt_sha256),
+            json_escape(&output_sha256),
+            json_escape(&preview),
+        );
+        let h = self.next_height();
+        let blk = ChainBlock::mine(
+            h,
+            now_unix(),
+            self.tip_hash(),
+            BlockKind::InferenceReceipt,
+            self.default_difficulty,
+            json.into_bytes(),
+        );
+        let block_hash = hex_encode(&blk.block_hash);
+        self.blocks.push(blk);
+        InferenceReceiptInfo {
+            block_height: h,
+            block_hash,
+            model_id: model_id.to_string(),
+            model_merkle_root: model_merkle_root.to_string(),
+            prompt_sha256,
+            output_sha256,
+            seed,
+            temp,
+            prompt_tokens,
+            generated_tokens,
+            output_preview: preview,
+        }
+    }
+
+    /// List all embedded models in the chain (latest manifest per `model_id`).
+    pub fn list_models(&self) -> Vec<EmbeddedModelInfo> {
+        let mut by_id: BTreeMap<String, EmbeddedModelInfo> = BTreeMap::new();
+        for blk in &self.blocks {
+            match blk.kind {
+                BlockKind::ModelInline => {
+                    if let Ok((meta_str, _)) = decode_inline_payload(&blk.payload) {
+                        if let Ok(mut info) = parse_manifest_json(meta_str, blk.height, "inline") {
+                            info.shard_heights = vec![blk.height];
+                            by_id.insert(info.model_id.clone(), info);
+                        }
+                    }
+                }
+                BlockKind::ModelManifest => {
+                    if let Ok(s) = std::str::from_utf8(&blk.payload) {
+                        if let Ok(info) = parse_manifest_json(s, blk.height, "sharded") {
+                            by_id.insert(info.model_id.clone(), info);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        by_id.into_values().collect()
+    }
+
+    /// List all verifiable inference receipts recorded on the chain.
+    pub fn list_receipts(&self) -> Vec<InferenceReceiptInfo> {
+        let mut out = Vec::new();
+        for blk in &self.blocks {
+            if blk.kind != BlockKind::InferenceReceipt {
+                continue;
+            }
+            if let Ok(s) = std::str::from_utf8(&blk.payload) {
+                if let Ok(val) = parse_json(s) {
+                    let get_s = |k: &str| val.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let get_f = |k: &str| val.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    out.push(InferenceReceiptInfo {
+                        block_height: blk.height,
+                        block_hash: hex_encode(&blk.block_hash),
+                        model_id: get_s("model_id"),
+                        model_merkle_root: get_s("model_merkle_root"),
+                        prompt_sha256: get_s("prompt_sha256"),
+                        output_sha256: get_s("output_sha256"),
+                        seed: get_f("seed") as u64,
+                        temp: get_f("temp") as f32,
+                        prompt_tokens: get_f("prompt_tokens") as usize,
+                        generated_tokens: get_f("generated_tokens") as usize,
+                        output_preview: get_s("output_preview"),
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// Full cryptographic audit: checks genesis, prev-hash links, SHA-256 block headers, PoW difficulty,
+    /// payload digests, every inline/sharded model's Merkle root + full file SHA-256, and receipt anchors!
+    pub fn verify(&self) -> ChainVerifyReport {
+        let mut errors = Vec::new();
+        if self.blocks.is_empty() {
+            errors.push("empty chain (missing genesis block)".into());
+        }
+        for (i, blk) in self.blocks.iter().enumerate() {
+            if blk.height != i as u64 {
+                errors.push(format!("block {i}: height mismatch (found {})", blk.height));
+            }
+            if i == 0 {
+                if blk.kind != BlockKind::Genesis {
+                    errors.push("block 0 must be GENESIS".into());
+                }
+                if blk.prev_hash != [0u8; 32] {
+                    errors.push("block 0 prev_hash must be all-zero".into());
+                }
+            } else if blk.prev_hash != self.blocks[i - 1].block_hash {
+                errors.push(format!("block {i}: prev_hash link broken"));
+            }
+            let calc_payload = sha256(&blk.payload);
+            if calc_payload != blk.payload_hash {
+                errors.push(format!("block {i}: payload SHA-256 mismatch (tampered payload!)"));
+            }
+            let calc_hdr = blk.compute_hash();
+            if calc_hdr != blk.block_hash {
+                errors.push(format!("block {i}: header hash mismatch (tampered header!)"));
+            }
+            if leading_zero_bits(&calc_hdr) < blk.difficulty {
+                errors.push(format!(
+                    "block {i}: PoW failed ({} < {} zero bits)",
+                    leading_zero_bits(&calc_hdr),
+                    blk.difficulty
+                ));
+            }
+        }
+
+        let models = self.list_models();
+        let mut known_roots = std::collections::HashSet::new();
+        let mut total_model_bytes = 0usize;
+        for m in &models {
+            total_model_bytes += m.total_bytes;
+            known_roots.insert(m.merkle_root.clone());
+            match self.verify_and_assemble_model(m) {
+                Ok(_) => {}
+                Err(e) => errors.push(format!("model '{}': {e}", m.model_id)),
+            }
+        }
+
+        let receipts = self.list_receipts();
+        for rc in &receipts {
+            if !known_roots.contains(&rc.model_merkle_root) {
+                errors.push(format!(
+                    "receipt at block {}: unknown model_merkle_root {}",
+                    rc.block_height, rc.model_merkle_root
+                ));
+            }
+        }
+
+        ChainVerifyReport {
+            valid: errors.is_empty(),
+            block_count: self.blocks.len(),
+            model_count: models.len(),
+            receipt_count: receipts.len(),
+            tip_hash: hex_encode(&self.tip_hash()),
+            total_model_bytes,
+            errors,
+        }
+    }
+
+    fn verify_and_assemble_model(&self, info: &EmbeddedModelInfo) -> io::Result<Vec<u8>> {
+        let expected_root = hex_decode_32(&info.merkle_root)?;
+        let expected_file = hex_decode_32(&info.file_sha256)?;
+        if info.storage_mode == "inline" {
+            let blk = self.blocks.get(info.manifest_height as usize).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "inline block height out of range")
+            })?;
+            if blk.kind != BlockKind::ModelInline {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "expected ModelInline block"));
+            }
+            let (_, raw) = decode_inline_payload(&blk.payload)?;
+            if raw.len() != info.total_bytes {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "inline model byte length mismatch"));
+            }
+            let fh = sha256(raw);
+            if fh != expected_file {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "inline model SHA-256 mismatch"));
+            }
+            if merkle_root(&[fh]) != expected_root {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "inline model Merkle root mismatch"));
+            }
+            return Ok(raw.to_vec());
+        }
+
+        if info.shard_heights.len() != info.shard_count || info.shard_hashes.len() != info.shard_count {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "manifest shard count mismatch"));
+        }
+        let mut assembled = Vec::with_capacity(info.total_bytes);
+        let mut leaf_hashes = Vec::with_capacity(info.shard_count);
+        for (expected_idx, &h) in info.shard_heights.iter().enumerate() {
+            let blk = self.blocks.get(h as usize).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("shard block {h} missing"))
+            })?;
+            if blk.kind != BlockKind::ModelShard {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("block {h} is not ModelShard")));
+            }
+            let (mid, sidx, stotal, chunk) = decode_shard_payload(&blk.payload)?;
+            if mid != info.model_id || sidx as usize != expected_idx || stotal as usize != info.shard_count {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("shard {expected_idx} metadata mismatch")));
+            }
+            let ch = sha256(chunk);
+            let exp_ch = hex_decode_32(&info.shard_hashes[expected_idx])?;
+            if ch != exp_ch {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("shard {expected_idx} hash mismatch")));
+            }
+            leaf_hashes.push(ch);
+            assembled.extend_from_slice(chunk);
+        }
+        if merkle_root(&leaf_hashes) != expected_root {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "sharded model Merkle root mismatch"));
+        }
+        if assembled.len() != info.total_bytes || sha256(&assembled) != expected_file {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "reassembled model SHA-256 mismatch"));
+        }
+        Ok(assembled)
+    }
+
+    /// Cryptographically verify the chain & Merkle root and extract a model's raw `.gguf` bytes in memory.
+    pub fn extract_model_bytes(&self, model_id: &str) -> io::Result<(EmbeddedModelInfo, Vec<u8>)> {
+        let rep = self.verify();
+        if !rep.valid {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("chain verification failed: {}", rep.errors.join("; ")),
+            ));
+        }
+        let info = self
+            .list_models()
+            .into_iter()
+            .find(|m| m.model_id.eq_ignore_ascii_case(model_id))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("model '{model_id}' not found in blockchain"),
+                )
+            })?;
+        let raw = self.verify_and_assemble_model(&info)?;
+        Ok((info, raw))
+    }
+
+    /// Generate a Merkle inclusion proof for shard `shard_index` of an embedded model.
+    pub fn prove_shard(&self, model_id: &str, shard_index: usize) -> io::Result<(EmbeddedModelInfo, MerkleProof)> {
+        let info = self
+            .list_models()
+            .into_iter()
+            .find(|m| m.model_id.eq_ignore_ascii_case(model_id))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("model '{model_id}' not found")))?;
+        let mut leaves = Vec::with_capacity(info.shard_hashes.len());
+        for hex in &info.shard_hashes {
+            leaves.push(hex_decode_32(hex)?);
+        }
+        let proof = MerkleProof::build(&leaves, shard_index).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "shard_index out of range")
+        })?;
+        Ok((info, proof))
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(CHAIN_MAGIC);
+        out.extend_from_slice(&CHAIN_FORMAT_VERSION.to_le_bytes());
+        out.extend_from_slice(&self.default_difficulty.to_le_bytes());
+        for blk in &self.blocks {
+            let _ = blk.write_to(&mut out);
+        }
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> io::Result<Self> {
+        let mut cursor = io::Cursor::new(bytes);
+        Self::read_from(&mut cursor)
+    }
+
+    pub fn read_from<R: Read>(r: &mut R) -> io::Result<Self> {
+        let mut hdr = [0u8; 12];
+        r.read_exact(&mut hdr)?;
+        if &hdr[0..4] != CHAIN_MAGIC {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid .tchain magic (expected TCHN)"));
+        }
+        let ver = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+        if ver != CHAIN_FORMAT_VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported .tchain version {ver}"),
+            ));
+        }
+        let default_difficulty = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+        let mut blocks = Vec::new();
+        while let Some(blk) = ChainBlock::read_from(r)? {
+            blocks.push(blk);
+        }
+        Ok(Self { default_difficulty, blocks })
+    }
+
+    pub fn save_file(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let mut f = io::BufWriter::new(File::create(path)?);
+        f.write_all(CHAIN_MAGIC)?;
+        f.write_all(&CHAIN_FORMAT_VERSION.to_le_bytes())?;
+        f.write_all(&self.default_difficulty.to_le_bytes())?;
+        for blk in &self.blocks {
+            blk.write_to(&mut f)?;
+        }
+        f.flush()
+    }
+
+    pub fn load_file(path: &Path) -> io::Result<Self> {
+        let mut f = io::BufReader::new(File::open(path)?);
+        Self::read_from(&mut f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gguf_model::build_demo_bitnet_gguf_bytes;
+
+    #[test]
+    fn sha256_matches_nist_fips_180_4_vectors() {
+        assert_eq!(
+            hex_encode(&sha256(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            hex_encode(&sha256(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            hex_encode(&sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn hybrid_model_chain_embed_verify_merkle_proof_and_tamper_detection() {
+        let demo_gguf = build_demo_bitnet_gguf_bytes();
+        let mut chain = ModelChain::new(6, "unit-test-chain");
+
+        // 1. Embed inline (chunk_size > demo_gguf.len())
+        let m_inline = chain.embed_model_bytes("demo-inline", &demo_gguf, 4 * 1024 * 1024).unwrap();
+        assert_eq!(m_inline.storage_mode, "inline");
+        assert_eq!(m_inline.arch, "bitnet");
+        assert_eq!(m_inline.shard_count, 1);
+
+        // 2. Embed sharded (chunk_size = 64 KiB -> multiple Merkle-linked shard blocks + manifest)
+        let m_sharded = chain.embed_model_bytes("demo-sharded", &demo_gguf, 64 * 1024).unwrap();
+        assert_eq!(m_sharded.storage_mode, "sharded");
+        assert!(m_sharded.shard_count >= 5, "expected >= 5 shards, got {}", m_sharded.shard_count);
+
+        // 3. Record an inference receipt anchored to the sharded model's Merkle root
+        let rec = chain.record_inference_receipt(
+            "demo-sharded",
+            &m_sharded.merkle_root,
+            "Tryte BitNet",
+            "BitNetBitNet",
+            42,
+            0.0,
+            5,
+            4,
+        );
+        assert_eq!(rec.model_merkle_root, m_sharded.merkle_root);
+
+        // 4. Round-trip serialize/deserialize + full cryptographic verification
+        let raw_chain = chain.to_bytes();
+        let loaded = ModelChain::from_bytes(&raw_chain).unwrap();
+        let rep = loaded.verify();
+        assert!(rep.valid, "chain verification failed: {:?}", rep.errors);
+        assert_eq!(rep.model_count, 2);
+        assert_eq!(rep.receipt_count, 1);
+
+        // 5. Extract both inline & sharded models and verify bit-exact equality with original GGUF!
+        let (_, back_inline) = loaded.extract_model_bytes("demo-inline").unwrap();
+        let (_, back_sharded) = loaded.extract_model_bytes("demo-sharded").unwrap();
+        assert_eq!(back_inline, demo_gguf);
+        assert_eq!(back_sharded, demo_gguf);
+
+        // 6. Verify O(log N) Merkle inclusion proof for shard #2
+        let (mi, proof) = loaded.prove_shard("demo-sharded", 2).unwrap();
+        let root32 = hex_decode_32(&mi.merkle_root).unwrap();
+        assert!(proof.verify(&root32));
+
+        // 7. Flip ONE SINGLE BIT in a weight shard and confirm verify() catches it!
+        let mut tampered = loaded.clone();
+        let shard_blk = &mut tampered.blocks[m_sharded.shard_heights[1] as usize];
+        let last_idx = shard_blk.payload.len() - 1;
+        shard_blk.payload[last_idx] ^= 0x01;
+        let trep = tampered.verify();
+        assert!(!trep.valid, "1-bit weight tamper MUST fail verification!");
+        assert!(!trep.errors.is_empty());
+    }
+}

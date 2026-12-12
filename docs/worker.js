@@ -350,6 +350,40 @@ async function loadLocalFile(name, fileSize, headerBytes, fullBytes, enginePref)
   }
 }
 
+async function loadChainModel(chainBytes, modelId, enginePref) {
+  abortRequested = true;
+  await initWasm();
+  unloadAll();
+  const chainU8 = new Uint8Array(chainBytes);
+  const nameU8 = te.encode(modelId);
+  self.postMessage({ type: 'progress', stage: 'compiling', loaded: chainU8.byteLength, total: chainU8.byteLength, pct: 100 });
+  const t0 = performance.now();
+  const loadIntoWasm = () => {
+    withWasmBytes(chainU8, (cp, cn) => wasm.wasm_chain_inspect_verify(cp, cn));
+    const vres = readResultJson();
+    if (!vres.valid) {
+      throw new Error('Chain verification failed: ' + (vres.errors || [vres.error]).join('; '));
+    }
+    withWasmBytes(nameU8, (np, nn) => wasm.wasm_chain_load_model(np, nn));
+    return readResultJson();
+  };
+  const res = loadIntoWasm();
+  if (res.error) throw new Error(res.error);
+  const backendInfo = await maybePromoteToWebGpu(enginePref || 'auto', loadIntoWasm);
+  const loadMs = performance.now() - t0;
+  const cachedKeys = await idbKeys();
+  self.postMessage({
+    type: 'loaded',
+    id: modelId === 'bitnet-demo-inline' || modelId === 'bitnet-demo-sharded' ? 'demo-tq1' : 'chain',
+    label: `chain://${modelId}`,
+    model: res,
+    loadMs,
+    fromCache: true,
+    cachedKeys,
+    ...backendInfo,
+  });
+}
+
 async function startChatWebGpu(msg, payloadBytes) {
   const nIds = withWasmBytes(payloadBytes, (p, n) => wasm.wasm_tok_encode_turns(p, n));
   if (!nIds) {
@@ -534,6 +568,8 @@ self.onmessage = async (ev) => {
       await loadDemo(msg.engine);
     } else if (msg.type === 'load_file') {
       await loadLocalFile(msg.name, msg.fileSize, msg.headerBytes, msg.fullBytes, msg.engine);
+    } else if (msg.type === 'load_chain_model') {
+      await loadChainModel(msg.chainBytes, msg.modelId, msg.engine);
     } else if (msg.type === 'chat') {
       if (!generating) await startChat(msg);
     } else if (msg.type === 'stop') {

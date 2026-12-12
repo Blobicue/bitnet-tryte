@@ -47,6 +47,7 @@ pub struct BpeTokenizer {
     pub eos_id: u32,
     pub eot_id: Option<u32>,
     pub add_bos_default: bool,
+    pub add_space_prefix: bool,
     pub is_gpt2_style: bool,
     /// Recognized special/control tokens (e.g. `<|begin_of_text|>`, `<|start_header_id|>`, `<|eot_id|>`).
     pub special_tokens: Vec<(String, u32)>,
@@ -97,6 +98,7 @@ impl BpeTokenizer {
         let eot_id = token_to_id
             .get("<|eot_id|>")
             .copied()
+            .or_else(|| token_to_id.get("<end_of_turn>").copied())
             .or_else(|| {
                 let im_end = token_to_id.get("<|im_end|>").copied();
                 if im_end.is_some() && im_end != Some(eos_id) {
@@ -105,6 +107,8 @@ impl BpeTokenizer {
                     token_to_id.get("<|endoftext|>").copied().filter(|&id| id != eos_id).or(im_end)
                 }
             });
+        let has_gemma_turns = token_to_id.contains_key("<start_of_turn>")
+            && token_to_id.contains_key("<end_of_turn>");
         let has_chatml_only = token_to_id.contains_key("<|im_start|>")
             && token_to_id.contains_key("<|im_end|>")
             && !token_to_id.contains_key("<|start_header_id|>");
@@ -112,17 +116,26 @@ impl BpeTokenizer {
             Some(crate::gguf::GgufValue::Bool(b)) => *b,
             _ => !has_chatml_only,
         };
+        let add_space_prefix = match gguf.metadata.get("tokenizer.ggml.add_space_prefix") {
+            Some(crate::gguf::GgufValue::Bool(b)) => *b,
+            _ => !has_gemma_turns,
+        };
         let model_kind = gguf
             .metadata
             .get("tokenizer.ggml.model")
             .and_then(|v| v.as_str())
             .unwrap_or("gpt2");
-        let is_gpt2_style = model_kind == "gpt2" || !merge_ranks.is_empty();
+        let is_gpt2_style = model_kind == "gpt2" || (!merge_ranks.is_empty() && model_kind != "llama");
 
-        // Collect special control tokens `<|...|>` for exact pre-BPE splitting (sorted longest-first)
+        // Collect special control tokens (`<|...|>`, Gemma `<start_of_turn>`/`<end_of_turn>`, `<bos>`/`<eos>`)
         let mut special_tokens: Vec<(String, u32)> = Vec::new();
         for (i, tok) in vocab.iter().enumerate() {
-            if tok.len() >= 5 && tok.starts_with("<|") && tok.ends_with("|>") {
+            let is_pipe_special = tok.len() >= 5 && tok.starts_with("<|") && tok.ends_with("|>");
+            let is_gemma_special = matches!(
+                tok.as_str(),
+                "<start_of_turn>" | "<end_of_turn>" | "<bos>" | "<eos>" | "<s>" | "</s>"
+            );
+            if is_pipe_special || is_gemma_special {
                 special_tokens.push((tok.clone(), i as u32));
             }
         }
@@ -138,6 +151,7 @@ impl BpeTokenizer {
             eos_id,
             eot_id,
             add_bos_default,
+            add_space_prefix,
             is_gpt2_style,
             special_tokens,
             byte_to_unicode,
@@ -187,6 +201,7 @@ impl BpeTokenizer {
             eos_id: 1,
             eot_id: None,
             add_bos_default: true,
+            add_space_prefix: false,
             is_gpt2_style: true,
             special_tokens: Vec::new(),
             byte_to_unicode,
@@ -223,6 +238,8 @@ impl BpeTokenizer {
             && self.token_to_id.contains_key("<|eot_id|>");
         let has_chatml_headers = self.token_to_id.contains_key("<|im_start|>")
             && self.token_to_id.contains_key("<|im_end|>");
+        let has_gemma_turns = self.token_to_id.contains_key("<start_of_turn>")
+            && self.token_to_id.contains_key("<end_of_turn>");
 
         let mut s = String::new();
         if has_llama3_headers {
@@ -241,6 +258,27 @@ impl BpeTokenizer {
             s.push_str("<|start_header_id|>user<|end_header_id|>\n\n");
             s.push_str(user_msg);
             s.push_str("<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n");
+        } else if has_gemma_turns {
+            let mut sys_pending = !system.is_empty();
+            for (u, a) in history {
+                s.push_str("<start_of_turn>user\n");
+                if sys_pending {
+                    s.push_str(system);
+                    s.push_str("\n\n");
+                    sys_pending = false;
+                }
+                s.push_str(u);
+                s.push_str("<end_of_turn>\n<start_of_turn>model\n");
+                s.push_str(a);
+                s.push_str("<end_of_turn>\n");
+            }
+            s.push_str("<start_of_turn>user\n");
+            if sys_pending {
+                s.push_str(system);
+                s.push_str("\n\n");
+            }
+            s.push_str(user_msg);
+            s.push_str("<end_of_turn>\n<start_of_turn>model\n");
         } else if has_chatml_headers {
             if !system.is_empty() {
                 s.push_str("<|im_start|>system\n");
@@ -446,11 +484,12 @@ impl BpeTokenizer {
             return out;
         }
 
-        // Split around special tokens (`<|start_header_id|>`, `<|eot_id|>`, etc.)
+        // Split around special tokens (`<|start_header_id|>`, `<start_of_turn>`, `<end_of_turn>`, etc.)
         let mut rest = text;
+        let mut is_first_chunk = true;
         while !rest.is_empty() {
             let mut earliest: Option<(usize, usize, u32)> = None;
-            if !self.special_tokens.is_empty() && rest.contains("<|") {
+            if !self.special_tokens.is_empty() && rest.contains('<') {
                 for (st, id) in &self.special_tokens {
                     if let Some(pos) = rest.find(st.as_str()) {
                         if earliest.map_or(true, |(ep, _, _)| pos < ep) {
@@ -473,7 +512,11 @@ impl BpeTokenizer {
                         self.encode_piece(chunk, &mut out);
                     }
                 } else {
-                    let normalized = format!("▁{}", plain.replace(' ', "▁"));
+                    let normalized = if self.add_space_prefix && is_first_chunk {
+                        format!("▁{}", plain.replace(' ', "▁"))
+                    } else {
+                        plain.replace(' ', "▁")
+                    };
                     self.encode_piece(&normalized, &mut out);
                 }
             }
@@ -481,6 +524,7 @@ impl BpeTokenizer {
             if let Some((len, id)) = special_after {
                 out.push(id);
                 rest = &rest[plain.len() + len..];
+                is_first_chunk = false;
             } else {
                 break;
             }
@@ -496,7 +540,9 @@ impl BpeTokenizer {
         let Some(tok) = self.vocab.get(id as usize) else {
             return String::new();
         };
-        if tok.starts_with("<|") && tok.ends_with("|>") {
+        if (tok.starts_with("<|") && tok.ends_with("|>"))
+            || matches!(tok.as_str(), "<start_of_turn>" | "<end_of_turn>" | "<bos>" | "<eos>")
+        {
             return String::new();
         }
         if tok.len() == 6 && tok.starts_with("<0x") && tok.ends_with('>') {
@@ -530,7 +576,9 @@ impl BpeTokenizer {
             let Some(tok) = self.vocab.get(id as usize) else {
                 continue;
             };
-            if tok.starts_with("<|") && tok.ends_with("|>") {
+            if (tok.starts_with("<|") && tok.ends_with("|>"))
+                || matches!(tok.as_str(), "<start_of_turn>" | "<end_of_turn>" | "<bos>" | "<eos>")
+            {
                 continue;
             }
             if tok.len() == 6 && tok.starts_with("<0x") && tok.ends_with('>') {
