@@ -28,7 +28,9 @@ use crate::gguf_model::{
 use crate::hub::{download_cached_asset, find_local_preset, resolve_model_arg, PRESETS};
 use crate::json::{json_escape, parse_json, JsonObjectState, JsonValue};
 use crate::tmac::{TmacMatrix, TmacPool};
-use crate::vision::{base64_decode, format_smolvlm_image_prompt, ClipVisionModel, RgbImage};
+use crate::vision::{
+    base64_decode, format_multimodal_images_prompt, ClipVisionModel, RgbImage,
+};
 use crate::whisper::{WhisperModel, WHISPER_TINY_EN_FILENAME, WHISPER_TINY_EN_URL};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -1163,11 +1165,11 @@ fn handle_audio_transcriptions(
     send_response_with_headers(stream, "200 OK", "application/json", &extra_headers, body.as_bytes())
 }
 
-/// Extract the first attached image from OpenAI `messages[].content[].image_url.url`
-/// (`data:image/...;base64,...`) or Ollama `messages[].images[0]` base64 payload.
-fn extract_first_image_from_messages(messages: &[JsonValue]) -> Option<(Result<RgbImage, String>, String)> {
+/// Extract ALL attached images from OpenAI `messages[].content[].image_url.url`
+/// (`data:image/...;base64,...`) or Ollama `messages[].images[]` base64 payloads (multi-image!).
+fn extract_images_from_messages(messages: &[JsonValue]) -> Option<(Result<Vec<RgbImage>, String>, String)> {
     let mut last_user_text = String::new();
-    let mut found_img: Option<Result<RgbImage, String>> = None;
+    let mut found: Vec<RgbImage> = Vec::new();
     for msg in messages {
         if msg.get("role").and_then(|v| v.as_str()) != Some("user") {
             continue;
@@ -1180,21 +1182,32 @@ fn extract_first_image_from_messages(messages: &[JsonValue]) -> Option<(Result<R
                         .get("image_url")
                         .and_then(|iu| iu.get("url").and_then(|u| u.as_str()).or_else(|| iu.as_str()))
                         .unwrap_or("");
-                    if let Some((_, b64)) = url.split_once(";base64,") {
-                        found_img = Some(base64_decode(b64).and_then(|raw| RgbImage::decode_bytes(&raw)));
+                    let decoded = if let Some((_, b64)) = url.split_once(";base64,") {
+                        base64_decode(b64).and_then(|raw| RgbImage::decode_bytes(&raw))
                     } else if !url.is_empty() && std::path::Path::new(url).is_file() {
-                        found_img = Some(RgbImage::load_file(std::path::Path::new(url)));
+                        RgbImage::load_file(std::path::Path::new(url))
+                    } else {
+                        continue;
+                    };
+                    match decoded {
+                        Ok(im) => found.push(im),
+                        Err(e) => return Some((Err(e), last_user_text)),
                     }
                 }
             }
         }
         if let Some(imgs) = msg.get("images").and_then(|v| v.as_array()) {
-            if let Some(b64) = imgs.first().and_then(|v| v.as_str()) {
-                found_img = Some(base64_decode(b64).and_then(|raw| RgbImage::decode_bytes(&raw)));
+            for entry in imgs {
+                if let Some(b64) = entry.as_str() {
+                    match base64_decode(b64).and_then(|raw| RgbImage::decode_bytes(&raw)) {
+                        Ok(im) => found.push(im),
+                        Err(e) => return Some((Err(e), last_user_text)),
+                    }
+                }
             }
         }
     }
-    found_img.map(|res| (res, last_user_text))
+    if found.is_empty() { None } else { Some((Ok(found), last_user_text)) }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1244,8 +1257,8 @@ fn run_generation(
     let t_pre = Instant::now();
 
     if let Some(msgs) = chat_messages {
-        if let Some((img_res, user_q)) = extract_first_image_from_messages(msgs) {
-            let img = match img_res {
+        if let Some((imgs_res, user_q)) = extract_images_from_messages(msgs) {
+            let imgs = match imgs_res {
                 Ok(im) => im,
                 Err(e) => {
                     let msg = format!("{{\"error\":{{\"message\":{}}}}}", json_escape(&format!("image decode failed: {e}")));
@@ -1259,21 +1272,35 @@ fn run_generation(
                     r#"{"error":{"message":"image_url received but server has no mmproj vision encoder loaded (launch with `bitnet-tryte serve smolvlm-256m` or `--mmproj <file.gguf>`)"}}"#,
                 );
             };
-            let (vis_embs, n_vis, proj_dim) = vision.encode_image(&img, &engine.pool);
-            if proj_dim != engine.model.cfg.d_model {
-                return send_json(
-                    stream,
-                    "400 Bad Request",
-                    r#"{"error":{"message":"mmproj projection dim does not match active text model d_model"}}"#,
-                );
+            let encoded = vision.encode_images(&imgs, &engine.pool);
+            for (_, _, proj_dim) in &encoded {
+                if *proj_dim != engine.model.cfg.d_model {
+                    return send_json(
+                        stream,
+                        "400 Bad Request",
+                        r#"{"error":{"message":"mmproj projection dim does not match active text model d_model"}}"#,
+                    );
+                }
             }
-            let q_clean = if user_q.trim().is_empty() { "Describe this image concisely." } else { user_q.trim() };
-            let (prefix_ids, suffix_ids) = format_smolvlm_image_prompt(&engine.model.tokenizer, q_clean);
+            let q_clean = if user_q.trim().is_empty() {
+                if imgs.len() > 1 { "Compare and describe these images concisely." } else { "Describe this image concisely." }
+            } else {
+                user_q.trim()
+            };
+            let (prefix_ids, between_ids, suffix_ids) = format_multimodal_images_prompt(&engine.model.tokenizer, q_clean);
             engine.cache.clear();
+            let mut total_vis = 0usize;
             if !prefix_ids.is_empty() {
                 engine.model.forward_batch_pooled(&prefix_ids, 0, &mut engine.cache, &mut engine.scratch, &engine.pool, false);
             }
-            engine.model.forward_embeddings_prefill(&vis_embs, n_vis, &mut engine.cache, &mut engine.scratch, &engine.pool, false);
+            for (idx, (vis_embs, n_vis, _)) in encoded.iter().enumerate() {
+                if idx > 0 && !between_ids.is_empty() {
+                    let pos = engine.cache.tokens.len();
+                    engine.model.forward_batch_pooled(&between_ids, pos, &mut engine.cache, &mut engine.scratch, &engine.pool, false);
+                }
+                engine.model.forward_embeddings_prefill(vis_embs, *n_vis, &mut engine.cache, &mut engine.scratch, &engine.pool, false);
+                total_vis += *n_vis;
+            }
             let suf_base = engine.cache.tokens.len();
             let mut off = 0usize;
             while off < suffix_ids.len() {
@@ -1289,7 +1316,7 @@ fn run_generation(
                 );
                 off += chunk;
             }
-            new_prefill_toks = prefix_ids.len() + n_vis + suffix_ids.len();
+            new_prefill_toks = prefix_ids.len() + total_vis + between_ids.len() * encoded.len().saturating_sub(1) + suffix_ids.len();
             prompt_ids = suffix_ids;
             multimodal_used = true;
         }

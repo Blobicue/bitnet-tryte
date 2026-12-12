@@ -1325,6 +1325,9 @@ pub fn mmproj_spec_for_preset(alias: &str) -> Option<&'static str> {
         "smolvlm-500m" | "vlm-500m" => {
             Some("hf:ggml-org/SmolVLM-500M-Instruct-GGUF:mmproj-SmolVLM-500M-Instruct-Q8_0.gguf")
         }
+        "gemma-3-4b" | "gemma3-4b" => {
+            Some("hf:ggml-org/gemma-3-4b-it-GGUF:mmproj-model-f16.gguf")
+        }
         _ => None,
     }
 }

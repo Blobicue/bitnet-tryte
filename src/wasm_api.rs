@@ -3,10 +3,10 @@
 
 use crate::chain::{hex_encode, ModelChain, VaultChunk};
 use crate::ed25519::Ed25519Keypair;
-use crate::gguf::GgufFile;
+use crate::gguf::{GgmlType, GgufFile, GgufValue};
 use crate::gguf_model::{
     build_demo_bitnet_gguf_bytes, sample_token, FfnActivation, ForwardScratch, GgufBitnetModel,
-    GgufKvCache, KvQuantMode, LoadOptions, SamplerConfig,
+    GgufKvCache, KvQuantMode, LoadOptions, RopeCache, SamplerConfig,
 };
 use crate::json::{json_escape, parse_json};
 use crate::kernel::{gemv_f32_dense, gemv_i8_dense};
@@ -1895,4 +1895,286 @@ pub unsafe extern "C" fn wasm_vision_project_features(feat_ptr: *const f32, n_se
         GPU_F32_BUF.with(|b| *b.borrow_mut() = embs);
         set_result(format!("{{\"ok\":true,\"n_tokens\":{n_tok},\"dim\":{dim}}}"))
     })
+}
+
+// ============================================================================
+// Streaming Layer-by-Layer WebGPU GGUF Loader (v0.21.0 — < 64 MB Peak WASM RAM)
+// ============================================================================
+
+/// Parse ONLY the GGUF v2/v3 header (`< 24 MB`), install the `BpeTokenizer` into `GPU_TOKENIZER`,
+/// and return full WebGPU `meta` + exact per-tensor `[file_offset, byte_size, dtype_id, row_bytes, dims...]`
+/// so JS can stream layers one-by-one into WebGPU VRAM without ever copying the whole GGUF into WASM RAM!
+#[no_mangle]
+pub unsafe extern "C" fn wasm_stream_open_header(hdr_ptr: *const u8, hdr_len: usize) -> usize {
+    let hdr_bytes = std::slice::from_raw_parts(hdr_ptr, hdr_len);
+    let gguf = match GgufFile::parse_header_only(hdr_bytes) {
+        Ok(g) => g,
+        Err(e) => return set_result(format!("{{\"error\":{}}}", json_escape(&e.to_string()))),
+    };
+    let tok = match BpeTokenizer::from_gguf(&gguf) {
+        Ok(t) => t,
+        Err(e) => return set_result(format!("{{\"error\":{}}}", json_escape(&e.to_string()))),
+    };
+    let arch = gguf
+        .metadata
+        .get("general.architecture")
+        .and_then(|v| v.as_str())
+        .unwrap_or("bitnet")
+        .to_string();
+    let model_name = gguf
+        .metadata
+        .get("general.name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&arch)
+        .to_string();
+    let get_u32 = |suffix: &str| -> Option<usize> {
+        gguf.metadata
+            .get(&format!("{arch}.{suffix}"))
+            .or_else(|| gguf.metadata.get(&format!("bitnet-b1.58.{suffix}")))
+            .or_else(|| gguf.metadata.get(&format!("llama.{suffix}")))
+            .or_else(|| gguf.metadata.get(&format!("bitnet.{suffix}")))
+            .and_then(|v| v.as_u32())
+            .map(|v| v as usize)
+    };
+    let get_f32 = |suffix: &str, default: f32| -> f32 {
+        gguf.metadata
+            .get(&format!("{arch}.{suffix}"))
+            .or_else(|| gguf.metadata.get(&format!("bitnet-b1.58.{suffix}")))
+            .or_else(|| gguf.metadata.get(&format!("llama.{suffix}")))
+            .or_else(|| gguf.metadata.get(&format!("bitnet.{suffix}")))
+            .and_then(|v| v.as_f32())
+            .unwrap_or(default)
+    };
+    let Some(emb_info) = gguf.tensor_info("token_embd.weight") else {
+        return set_result(r#"{"error":"missing token_embd.weight"}"#.into());
+    };
+    let d_model = get_u32("embedding_length").unwrap_or(emb_info.dims[0] as usize);
+    let vocab_size = emb_info.dims.get(1).copied().unwrap_or(tok.vocab.len() as u64) as usize;
+    let n_layers = get_u32("block_count").unwrap_or(1);
+    let n_heads = get_u32("attention.head_count").unwrap_or(4);
+    let n_kv_heads = get_u32("attention.head_count_kv").unwrap_or(n_heads);
+    let head_dim = get_u32("attention.key_length").unwrap_or(d_model / n_heads);
+    let q_dim = n_heads * head_dim;
+    let d_ff = get_u32("feed_forward_length").unwrap_or(d_model * 2);
+    let is_bitnet = arch.contains("bitnet");
+    let has_bitnet_scales = is_bitnet && gguf.tensor_info("blk.0.attn_q.scale").is_some();
+    let is_bitnet_b158 = arch == "bitnet-b1.58" || (is_bitnet && !has_bitnet_scales);
+    let is_gemma = arch == "gemma" || arch == "gemma2" || arch == "gemma3";
+    let rms_eps = get_f32("attention.layer_norm_rms_epsilon", if is_gemma { 1e-6 } else { 1e-5 });
+    let rope_theta = get_f32(
+        "rope.freq_base",
+        if arch == "gemma3" { 1_000_000.0 } else if is_gemma { 10_000.0 } else { 500_000.0 },
+    );
+    let rope_scale_linear = {
+        let sl = get_f32("rope.scale_linear", 0.0);
+        if sl > 0.0 {
+            sl
+        } else {
+            let st = gguf
+                .metadata
+                .get(&format!("{arch}.rope.scaling.type"))
+                .or_else(|| gguf.metadata.get("llama.rope.scaling.type"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if st == "linear" {
+                get_f32("rope.scaling.factor", 1.0)
+            } else {
+                1.0
+            }
+        }
+    };
+    let ffn_act = if is_bitnet_b158 { "relu2" } else if is_gemma { "geglu" } else { "silu" };
+    let neox_rope = is_bitnet_b158
+        || arch == "qwen2"
+        || arch == "qwen2moe"
+        || arch == "qwen3"
+        || arch == "qwen3moe"
+        || arch == "phi3"
+        || arch == "phi2"
+        || arch == "exaone"
+        || arch == "olmo2"
+        || arch == "olmoe"
+        || is_gemma;
+    let n_experts = get_u32("expert_count").unwrap_or(0);
+    let n_experts_used = get_u32("expert_used_count").unwrap_or(if n_experts > 0 { 2 } else { 0 });
+    let expert_weights_scale = get_f32("expert_weights_scale", 1.0);
+    let expert_weights_norm = match gguf.metadata.get(&format!("{arch}.expert_weights_norm")) {
+        Some(GgufValue::Bool(b)) => *b,
+        _ => arch != "olmoe",
+    };
+    let no_rope_layer_step = if arch == "smollm3" {
+        get_u32("rope.no_rope_layer_step").unwrap_or(4)
+    } else {
+        get_u32("rope.no_rope_layer_step").unwrap_or(0)
+    };
+    let embed_scale = if is_gemma { (d_model as f32).sqrt() } else { get_f32("embedding_scale", 1.0) };
+    let explicit_attn_scale = get_f32("attention.scale", 0.0);
+    let pre_attn_scalar = get_f32("attention.query_pre_attn_scalar", 0.0);
+    let attn_scale = if explicit_attn_scale > 0.0 {
+        explicit_attn_scale
+    } else if pre_attn_scalar > 0.0 {
+        1.0 / pre_attn_scalar.sqrt()
+    } else {
+        1.0 / (head_dim as f32).sqrt()
+    };
+    let attn_logit_softcap = get_f32("attn_logit_softcapping", 0.0);
+    let final_logit_softcap = get_f32("final_logit_softcapping", 0.0);
+    let residual_scale = get_f32("residual_scale", 1.0);
+    let logit_scale = get_f32("logit_scale", 1.0);
+    let sliding_window = get_u32("attention.sliding_window").unwrap_or(0);
+    let rot_dim = get_u32("rope.dimension_count").unwrap_or(head_dim).min(head_dim);
+    let has_local_rope = arch == "gemma3" || gguf.metadata.contains_key(&format!("{arch}.rope.freq_base_local"));
+    let local_theta = get_f32("rope.freq_base_local", 10_000.0);
+    let has_untied = gguf.tensor_info("output.weight").is_some();
+    let has_attn_sub = gguf.tensor_info("blk.0.attn_sub_norm.weight").is_some();
+    let has_ffn_sub = gguf.tensor_info("blk.0.ffn_sub_norm.weight").is_some();
+    let has_qkv_bias = gguf.tensor_info("blk.0.attn_q.bias").is_some()
+        || gguf.tensor_info("blk.0.attn_k.bias").is_some()
+        || gguf.tensor_info("blk.0.attn_v.bias").is_some();
+
+    // Release any old CPU weights and install tokenizer directly for WebGPU chat!
+    MODEL_STATE.with(|c| *c.borrow_mut() = None);
+    GPU_TOKENIZER.with(|c| *c.borrow_mut() = Some(tok));
+
+    let mut t_json = String::from("{");
+    let mut first = true;
+    for t in &gguf.tensors {
+        let bsz = t.byte_size().unwrap_or(0);
+        let cols = t.dims.first().copied().unwrap_or(0) as usize;
+        let rbsz = t.dtype.row_byte_size(cols).unwrap_or(0);
+        let d0 = t.dims.first().copied().unwrap_or(0);
+        let d1 = t.dims.get(1).copied().unwrap_or(1);
+        let d2 = t.dims.get(2).copied().unwrap_or(1);
+        let dtype_u32: u32 = match t.dtype {
+            GgmlType::F32 => 0,
+            GgmlType::F16 => 1,
+            GgmlType::Q4_0 => 2,
+            GgmlType::Q4_1 => 3,
+            GgmlType::Q5_0 => 6,
+            GgmlType::Q5_1 => 7,
+            GgmlType::Q8_0 => 8,
+            GgmlType::Q2_K => 10,
+            GgmlType::Q3_K => 11,
+            GgmlType::Q4_K => 12,
+            GgmlType::Q5_K => 13,
+            GgmlType::Q6_K => 14,
+            GgmlType::IQ4_NL => 20,
+            GgmlType::BF16 => 30,
+            GgmlType::TQ1_0 => 34,
+            GgmlType::TQ2_0 => 35,
+            GgmlType::I2_S => 36,
+            GgmlType::Unknown(id) => id,
+        };
+        if !first {
+            t_json.push(',');
+        }
+        first = false;
+        t_json.push_str(&format!(
+            "{}:[{},{},{},{},{},{},{}]",
+            json_escape(&t.name),
+            (gguf.data_offset as u64) + t.offset,
+            bsz,
+            dtype_u32,
+            rbsz,
+            d0,
+            d1,
+            d2
+        ));
+    }
+    t_json.push('}');
+
+    set_result(format!(
+        "{{\"arch\":{},\"name\":{},\"n_layers\":{n_layers},\"d_model\":{d_model},\"n_heads\":{n_heads},\"n_kv_heads\":{n_kv_heads},\"head_dim\":{head_dim},\"rot_dim\":{rot_dim},\"q_dim\":{q_dim},\"d_ff\":{d_ff},\"vocab_size\":{vocab_size},\"rms_eps\":{rms_eps:.10e},\"use_relu2\":{is_bitnet_b158},\"ffn_act\":{},\"neox_rope\":{neox_rope},\"embed_scale\":{embed_scale:.8},\"attn_scale\":{attn_scale:.10e},\"attn_logit_softcap\":{attn_logit_softcap:.6},\"final_logit_softcap\":{final_logit_softcap:.6},\"residual_scale\":{residual_scale:.8},\"logit_scale\":{logit_scale:.8},\"sliding_window\":{sliding_window},\"n_experts\":{n_experts},\"n_experts_used\":{n_experts_used},\"expert_weights_scale\":{expert_weights_scale:.8},\"expert_weights_norm\":{expert_weights_norm},\"no_rope_layer_step\":{no_rope_layer_step},\"rope_theta\":{rope_theta:.8},\"rope_scale_linear\":{rope_scale_linear:.8},\"local_theta\":{local_theta:.8},\"has_local_rope\":{has_local_rope},\"has_untied_lm_head\":{has_untied},\"has_attn_sub_norm\":{has_attn_sub},\"has_ffn_sub_norm\":{has_ffn_sub},\"has_qkv_bias\":{has_qkv_bias},\"data_offset\":{},\"n_tensors\":{},\"tensors\":{t_json}}}",
+        json_escape(&arch),
+        json_escape(&model_name),
+        json_escape(ffn_act),
+        gguf.data_offset,
+        gguf.tensors.len(),
+    ))
+}
+
+/// Compute RoPE `inv_freqs` into `GPU_F32_BUF` (optionally applying `rope_freqs.weight` raw slice).
+#[no_mangle]
+pub unsafe extern "C" fn wasm_stream_stage_rope_freqs(
+    head_dim: usize,
+    rot_dim: usize,
+    theta: f32,
+    scale_linear: f32,
+    freqs_ptr: *const u8,
+    freqs_len: usize,
+    freqs_dtype: u32,
+) -> usize {
+    let opt_freqs = if !freqs_ptr.is_null() && freqs_len > 0 {
+        let raw = std::slice::from_raw_parts(freqs_ptr, freqs_len);
+        let n = rot_dim.min(head_dim) / 2;
+        GgufFile::dequantize_raw_f32(raw, GgmlType::from_u32(freqs_dtype), n).ok()
+    } else {
+        None
+    };
+    let rc = RopeCache::new(head_dim, rot_dim, theta, opt_freqs.as_deref(), scale_linear, 1);
+    GPU_F32_BUF.with(|b| {
+        let mut v = b.borrow_mut();
+        v.clear();
+        v.extend_from_slice(rc.inv_freqs());
+        v.len()
+    })
+}
+
+/// Decode any 1D GGUF tensor slice into `GPU_F32_BUF`, returning its element count.
+#[no_mangle]
+pub unsafe extern "C" fn wasm_stream_stage_vec_f32(
+    dtype_id: u32,
+    n_elems: usize,
+    data_ptr: *const u8,
+    data_len: usize,
+) -> usize {
+    let raw = std::slice::from_raw_parts(data_ptr, data_len);
+    match GgufFile::dequantize_raw_f32(raw, GgmlType::from_u32(dtype_id), n_elems) {
+        Ok(vec) => {
+            let len = vec.len();
+            GPU_F32_BUF.with(|b| *b.borrow_mut() = vec);
+            len
+        }
+        Err(_) => 0,
+    }
+}
+
+/// Convert a single 2D raw tensor (or row chunk) directly into GPU `Q4_32` (`quant_q4 != 0`) or `Q8_32`
+/// inside `GPU_U32_BUF`/`GPU_F32_BUF`, applying optional scalar `post_scale`, with zero full-model RAM!
+#[no_mangle]
+pub unsafe extern "C" fn wasm_stream_stage_matrix_raw(
+    dtype_id: u32,
+    rows: usize,
+    cols: usize,
+    data_ptr: *const u8,
+    data_len: usize,
+    quant_q4: u32,
+    post_scale: f32,
+) -> usize {
+    let raw = std::slice::from_raw_parts(data_ptr, data_len);
+    let dtype = GgmlType::from_u32(dtype_id);
+    let mut tmp_qs = Vec::new();
+    let mut tmp_sc = Vec::new();
+    let (nr, cp) = match crate::tmac::export_raw_tensor_to_q8_32(
+        raw, dtype, rows, cols, post_scale, &mut tmp_qs, &mut tmp_sc,
+    ) {
+        Ok(v) => v,
+        Err(e) => return set_result(format!("{{\"error\":{}}}", json_escape(&e.to_string()))),
+    };
+    let (qs_len, sc_len) = GPU_U32_BUF.with(|ub| {
+        GPU_F32_BUF.with(|fb| {
+            let mut qs = ub.borrow_mut();
+            let mut sc = fb.borrow_mut();
+            if quant_q4 != 0 {
+                crate::tmac::convert_q8_32_to_q4_32(&tmp_qs, &tmp_sc, &mut qs, &mut sc);
+            } else {
+                *qs = tmp_qs;
+                *sc = tmp_sc;
+            }
+            (qs.len(), sc.len())
+        })
+    });
+    set_result(format!(
+        "{{\"rows\":{nr},\"cols\":{cp},\"qs_words\":{qs_len},\"scales_len\":{sc_len}}}"
+    ))
 }

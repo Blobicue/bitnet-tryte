@@ -12,6 +12,14 @@ const PRESETS = {
     mmprojMB: 99.0,
     mmprojUrl: 'https://huggingface.co/ggml-org/SmolVLM-256M-Instruct-GGUF/resolve/main/mmproj-SmolVLM-256M-Instruct-Q8_0.gguf',
   },
+  'smolvlm-500m': {
+    name: 'HuggingFace SmolVLM-500M-Instruct (500M Vision VLM + mmproj)',
+    sizeMB: 417.0,
+    url: 'https://huggingface.co/ggml-org/SmolVLM-500M-Instruct-GGUF/resolve/main/SmolVLM-500M-Instruct-Q8_0.gguf',
+    mmprojKey: 'smolvlm-500m-mmproj',
+    mmprojMB: 103.7,
+    mmprojUrl: 'https://huggingface.co/ggml-org/SmolVLM-500M-Instruct-GGUF/resolve/main/mmproj-SmolVLM-500M-Instruct-Q8_0.gguf',
+  },
   'smollm2-135m': {
     name: 'SmolLM2-135M-Instruct (Q4_K_M)',
     sizeMB: 105.5,
@@ -127,6 +135,26 @@ const PRESETS = {
     name: 'Microsoft BitNet-b1.58-2B-4T (I2_S 1.58b — WebGPU Q4_32)',
     sizeMB: 1180.0,
     url: 'https://huggingface.co/microsoft/bitnet-b1.58-2B-4T-gguf/resolve/main/ggml-model-i2_s.gguf',
+  },
+  'exaone-24b-q2k': {
+    name: 'LG EXAONE-3.5-2.4B-Instruct (Q2_K — Streaming WebGPU)',
+    sizeMB: 1045.7,
+    url: 'https://huggingface.co/bartowski/EXAONE-3.5-2.4B-Instruct-GGUF/resolve/main/EXAONE-3.5-2.4B-Instruct-Q2_K.gguf',
+  },
+  'qwen3-17b': {
+    name: 'Alibaba Qwen3-1.7B (Q4_K_M — Streaming WebGPU Q4_32)',
+    sizeMB: 1223.0,
+    url: 'https://huggingface.co/bartowski/Qwen_Qwen3-1.7B-GGUF/resolve/main/Qwen_Qwen3-1.7B-Q4_K_M.gguf',
+  },
+  'smollm3-3b-q2k': {
+    name: 'HuggingFace SmolLM3-3B (Q2_K NoPE — Streaming WebGPU)',
+    sizeMB: 1195.2,
+    url: 'https://huggingface.co/bartowski/HuggingFaceTB_SmolLM3-3B-GGUF/resolve/main/HuggingFaceTB_SmolLM3-3B-Q2_K.gguf',
+  },
+  'llama-32-3b-q2k': {
+    name: 'Meta Llama-3.2-3B-Instruct (Q2_K 3.2B — Streaming WebGPU)',
+    sizeMB: 1300.7,
+    url: 'https://huggingface.co/unsloth/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q2_K.gguf',
   },
 };
 
@@ -290,12 +318,79 @@ async function initWasm() {
     type: 'ready',
     info,
     cachedKeys,
+    coi: !!(self.crossOriginIsolated && typeof SharedArrayBuffer !== 'undefined'),
+    cores: (navigator && navigator.hardwareConcurrency) || 1,
     webgpu: {
       available: gpuProbe.available,
       adapterName: gpuProbe.adapterName || '',
       reason: gpuProbe.reason || '',
     },
   });
+}
+
+async function loadRawBytesWithStreaming(rawBytes, enginePref) {
+  const pref = enginePref || 'auto';
+  const wantGpu = (pref === 'webgpu' || pref === 'webgpu-q4' || pref === 'webgpu-q8' || pref === 'webgpu-f32kv') || (pref !== 'wasm' && gpuProbe && gpuProbe.available);
+  const quantMode = pref === 'webgpu-q8' ? 'q8' : 'q4';
+  const kvMode = pref === 'webgpu-f32kv' ? 'f32' : 'q8';
+  if (wantGpu && gpuProbe && gpuProbe.available && wasm.wasm_stream_open_header) {
+    try {
+      gpuEngine = new self.WebGpuLlmEngine(gpuProbe.device, gpuProbe.adapterName);
+      const gpuStats = await gpuEngine.loadFromStream(wasm, rawBytes, readResultJson, (li, total) => {
+        if (li === 0 || li + 1 === total || li % 3 === 0) {
+          self.postMessage({
+            type: 'progress',
+            stage: 'uploading_gpu',
+            loaded: li + 1,
+            total,
+            pct: Math.min(100, (100 * (li + 1)) / Math.max(total, 1)),
+          });
+        }
+      }, quantMode, kvMode);
+      activeBackend = 'webgpu';
+      const m = gpuEngine.meta;
+      return {
+        res: {
+          loaded: true,
+          arch: m.arch,
+          name: m.name,
+          layers: m.n_layers,
+          d_model: m.d_model,
+          n_heads: m.n_heads,
+          n_kv_heads: m.n_kv_heads,
+          d_ff: m.d_ff,
+          vocab_size: m.vocab_size,
+          tmac_kb: Math.round(gpuStats.vramBytes / 1024),
+          emb_kb: 0,
+          streamed: true,
+        },
+        backendInfo: {
+          backend: 'webgpu',
+          vramBytes: gpuStats.vramBytes,
+          maxSeq: gpuStats.maxSeq,
+          quantLabel: gpuStats.quantLabel || 'Q4_32',
+          kvLabel: gpuStats.kvLabel || 'Q8',
+          streamLoaded: true,
+          adapterName: gpuProbe.adapterName,
+          fallbackReason: '',
+        },
+      };
+    } catch (err) {
+      if (gpuEngine) {
+        gpuEngine.destroy();
+        gpuEngine = null;
+      }
+      if (pref.startsWith('webgpu')) throw err;
+    }
+  }
+  const loadIntoWasm = () => {
+    withWasmBytes(rawBytes, (p, n) => wasm.wasm_load_gguf_bytes(p, n));
+    return readResultJson();
+  };
+  const res = loadIntoWasm();
+  if (res.error) throw new Error(res.error);
+  const backendInfo = await maybePromoteToWebGpu(pref, loadIntoWasm);
+  return { res, backendInfo };
 }
 
 async function maybePromoteToWebGpu(enginePref, reloadWasmFn) {
@@ -416,13 +511,7 @@ async function loadPreset(id, enginePref) {
   }
   self.postMessage({ type: 'progress', stage: 'compiling', loaded: bytes.byteLength, total: bytes.byteLength, pct: 100 });
   const t0 = performance.now();
-  const loadIntoWasm = () => {
-    withWasmBytes(bytes, (p, n) => wasm.wasm_load_gguf_bytes(p, n));
-    return readResultJson();
-  };
-  const res = loadIntoWasm();
-  if (res.error) throw new Error(res.error);
-  const backendInfo = await maybePromoteToWebGpu(enginePref || 'auto', loadIntoWasm);
+  const { res, backendInfo } = await loadRawBytesWithStreaming(bytes, enginePref || 'auto');
 
   // If this preset is a Vision VLM (e.g. SmolVLM-256M), also fetch/cache & load its mmproj GGUF!
   activeVisionInfo = null;
@@ -489,13 +578,7 @@ async function loadHfUrl(spec, enginePref) {
   }
   self.postMessage({ type: 'progress', stage: 'compiling', loaded: bytes.byteLength, total: bytes.byteLength, pct: 100 });
   const t0 = performance.now();
-  const loadIntoWasm = () => {
-    withWasmBytes(bytes, (p, n) => wasm.wasm_load_gguf_bytes(p, n));
-    return readResultJson();
-  };
-  const res = loadIntoWasm();
-  if (res.error) throw new Error(res.error);
-  const backendInfo = await maybePromoteToWebGpu(enginePref || 'auto', loadIntoWasm);
+  const { res, backendInfo } = await loadRawBytesWithStreaming(bytes, enginePref || 'auto');
   const loadMs = performance.now() - t0;
   const cachedKeys = await idbKeys();
   activeModelId = cacheKey;
@@ -618,13 +701,7 @@ async function loadLocalFile(name, fileSize, headerBytes, fullBytes, enginePref)
     const fullU8 = new Uint8Array(fullBytes);
     self.postMessage({ type: 'progress', stage: 'compiling', loaded: fileSize, total: fileSize, pct: 100 });
     const tl = performance.now();
-    const loadIntoWasm = () => {
-      withWasmBytes(fullU8, (p, n) => wasm.wasm_load_gguf_bytes(p, n));
-      return readResultJson();
-    };
-    const res = loadIntoWasm();
-    if (res.error) throw new Error(res.error);
-    const backendInfo = await maybePromoteToWebGpu(enginePref || 'auto', loadIntoWasm);
+    const { res, backendInfo } = await loadRawBytesWithStreaming(fullU8, enginePref || 'auto');
     const loadMs = performance.now() - tl;
     const cachedKeys = await idbKeys();
     activeModelId = name.replace(/\.gguf$/i, '');
@@ -882,55 +959,72 @@ async function embedTextBatch(reqId, texts) {
 
 async function startVisionChat(msg) {
   if (!wasm) throw new Error('WASM not initialized');
-  if (!activeVisionInfo) throw new Error('Load SmolVLM-256M (Vision VLM) first to chat with images.');
+  if (!activeVisionInfo) throw new Error('Load SmolVLM-256M or SmolVLM-500M (Vision VLM) first to chat with images.');
   abortRequested = false;
   generating = true;
 
   const tEnc = performance.now();
-  const rgb = new Uint8Array(msg.rgbBytes);
-  let encRes;
+  const imgList = Array.isArray(msg.images) && msg.images.length
+    ? msg.images
+    : [{ rgbBytes: msg.rgbBytes, width: msg.width, height: msg.height }];
   let visionBackend = 'wasm';
-  if (gpuVision) {
-    const useGpuPatch = !!(gpuVision.patchMat && wasm.wasm_vision_gather_patches_rgb);
-    if (useGpuPatch) {
-      withWasmBytes(rgb, (p, _n) => wasm.wasm_vision_gather_patches_rgb(p, msg.width, msg.height));
+  const encodedImgs = [];
+  let totalImgTokens = 0;
+  let dim = 0;
+
+  for (const item of imgList) {
+    const rgb = new Uint8Array(item.rgbBytes);
+    let encRes;
+    if (gpuVision) {
+      const useGpuPatch = !!(gpuVision.patchMat && wasm.wasm_vision_gather_patches_rgb);
+      if (useGpuPatch) {
+        withWasmBytes(rgb, (p, _n) => wasm.wasm_vision_gather_patches_rgb(p, item.width, item.height));
+      } else {
+        withWasmBytes(rgb, (p, _n) => wasm.wasm_vision_embed_patches_rgb(p, item.width, item.height));
+      }
+      const pInfo = readResultJson();
+      if (pInfo.error) {
+        generating = false;
+        self.postMessage({ type: 'error', error: pInfo.error });
+        return;
+      }
+      const pPtr = wasm.wasm_gpu_f32_ptr() >>> 0;
+      const flatLen = useGpuPatch ? (pInfo.n_seq * pInfo.patch_in_dim) : (pInfo.n_seq * pInfo.d_model);
+      const xPatches = new Float32Array(wasm.memory.buffer, pPtr, flatLen).slice();
+      const gpuFeat = await gpuVision.encodePatches(xPatches, pInfo.n_seq, useGpuPatch);
+      const fBytes = gpuFeat.byteLength;
+      const dstPtr = wasm.wasm_alloc(fBytes) >>> 0;
+      try {
+        new Float32Array(wasm.memory.buffer, dstPtr, gpuFeat.length).set(gpuFeat);
+        wasm.wasm_vision_project_features(dstPtr, pInfo.n_seq, pInfo.d_model);
+      } finally {
+        wasm.wasm_free(dstPtr, fBytes);
+      }
+      encRes = readResultJson();
+      visionBackend = 'webgpu';
     } else {
-      withWasmBytes(rgb, (p, _n) => wasm.wasm_vision_embed_patches_rgb(p, msg.width, msg.height));
+      withWasmBytes(rgb, (p, _n) => wasm.wasm_vision_encode_rgb(p, item.width, item.height));
+      encRes = readResultJson();
     }
-    const pInfo = readResultJson();
-    if (pInfo.error) {
+    if (encRes.error) {
       generating = false;
-      self.postMessage({ type: 'error', error: pInfo.error });
+      self.postMessage({ type: 'error', error: encRes.error });
       return;
     }
-    const pPtr = wasm.wasm_gpu_f32_ptr() >>> 0;
-    const flatLen = useGpuPatch ? (pInfo.n_seq * pInfo.patch_in_dim) : (pInfo.n_seq * pInfo.d_model);
-    const xPatches = new Float32Array(wasm.memory.buffer, pPtr, flatLen).slice();
-    const gpuFeat = await gpuVision.encodePatches(xPatches, pInfo.n_seq, useGpuPatch);
-    const fBytes = gpuFeat.byteLength;
-    const dstPtr = wasm.wasm_alloc(fBytes) >>> 0;
-    try {
-      new Float32Array(wasm.memory.buffer, dstPtr, gpuFeat.length).set(gpuFeat);
-      wasm.wasm_vision_project_features(dstPtr, pInfo.n_seq, pInfo.d_model);
-    } finally {
-      wasm.wasm_free(dstPtr, fBytes);
-    }
-    encRes = readResultJson();
-    visionBackend = 'webgpu';
-  } else {
-    withWasmBytes(rgb, (p, _n) => wasm.wasm_vision_encode_rgb(p, msg.width, msg.height));
-    encRes = readResultJson();
-  }
-  if (encRes.error) {
-    generating = false;
-    self.postMessage({ type: 'error', error: encRes.error });
-    return;
+    dim = encRes.dim;
+    const fPtr = wasm.wasm_gpu_f32_ptr() >>> 0;
+    const chunk = new Float32Array(wasm.memory.buffer, fPtr, encRes.n_tokens * dim).slice();
+    encodedImgs.push(chunk);
+    totalImgTokens += encRes.n_tokens;
   }
   const encMs = performance.now() - tEnc;
-  const nImg = encRes.n_tokens;
-  const dim = encRes.dim;
-  const fPtr = wasm.wasm_gpu_f32_ptr() >>> 0;
-  const imgF32 = new Float32Array(wasm.memory.buffer, fPtr, nImg * dim).slice();
+  const nImg = totalImgTokens;
+  const imgF32 = new Float32Array(nImg * dim);
+  let fOff = 0;
+  for (const ch of encodedImgs) {
+    imgF32.set(ch, fOff);
+    fOff += ch.length;
+  }
 
   const qBytes = te.encode(msg.user || 'Describe this image concisely.');
   withWasmBytes(qBytes, (p, n) => wasm.wasm_vision_format_prompt(p, n));

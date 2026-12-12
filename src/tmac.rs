@@ -4306,6 +4306,104 @@ pub fn export_f16_q8_32_range(
     (n_rows, bpr * Q32_BLOCK)
 }
 
+/// Export a raw 2D GGUF tensor slice (`rows × cols` of ANY of the 17 supported `GgmlType`s)
+/// directly into GPU `Q8_32` (`dst_qs`, `dst_scales`), applying optional scalar `post_scale`
+/// (`1bitLLM/bitnet_b1_58-large`), with zero persistent full-model WASM memory allocation!
+pub fn export_raw_tensor_to_q8_32(
+    raw: &[u8],
+    dtype: GgmlType,
+    rows: usize,
+    cols: usize,
+    post_scale: f32,
+    dst_qs: &mut Vec<u32>,
+    dst_scales: &mut Vec<f32>,
+) -> io::Result<(usize, usize)> {
+    let n = rows * cols;
+    let res = match dtype {
+        GgmlType::Q4_0 => {
+            let m = LinearLayer::Q4(Q4Matrix::from_q4_0_bytes(raw, rows, cols));
+            m.export_q8_32_range(0, rows, dst_qs, dst_scales)
+        }
+        GgmlType::Q5_0 => {
+            let m = LinearLayer::Q5(Q5Matrix::from_q5_0_bytes(raw, rows, cols));
+            m.export_q8_32_range(0, rows, dst_qs, dst_scales)
+        }
+        GgmlType::Q2_K => {
+            let m = LinearLayer::Q2K(Q2KMatrix::from_q2_k_bytes(raw, rows, cols));
+            m.export_q8_32_range(0, rows, dst_qs, dst_scales)
+        }
+        GgmlType::Q3_K => {
+            let m = LinearLayer::Q3K(Q3KMatrix::from_q3_k_bytes(raw, rows, cols));
+            m.export_q8_32_range(0, rows, dst_qs, dst_scales)
+        }
+        GgmlType::Q4_K => {
+            let m = LinearLayer::Q4K(Q4KMatrix::from_q4_k_bytes(raw, rows, cols));
+            m.export_q8_32_range(0, rows, dst_qs, dst_scales)
+        }
+        GgmlType::Q5_K => {
+            let m = LinearLayer::Q5K(Q5KMatrix::from_q5_k_bytes(raw, rows, cols));
+            m.export_q8_32_range(0, rows, dst_qs, dst_scales)
+        }
+        GgmlType::Q6_K => {
+            let m = LinearLayer::Q6K(Q6KMatrix::from_q6_k_bytes(raw, rows, cols));
+            m.export_q8_32_range(0, rows, dst_qs, dst_scales)
+        }
+        GgmlType::Q8_0 => {
+            let m = LinearLayer::Q8(Q8Matrix::from_q8_0_bytes(raw, rows, cols));
+            m.export_q8_32_range(0, rows, dst_qs, dst_scales)
+        }
+        GgmlType::TQ1_0 => {
+            let (trits, scales) = unpack_tq1_0(raw, n);
+            let m = LinearLayer::Tmac(TmacMatrix::from_trits_blocked(rows, cols, &trits, scales));
+            m.export_q8_32_range(0, rows, dst_qs, dst_scales)
+        }
+        GgmlType::TQ2_0 => {
+            let (trits, scales) = unpack_tq2_0(raw, n);
+            let m = LinearLayer::Tmac(TmacMatrix::from_trits_blocked(rows, cols, &trits, scales));
+            m.export_q8_32_range(0, rows, dst_qs, dst_scales)
+        }
+        GgmlType::I2_S => {
+            let (trits, gamma) = unpack_i2_s(raw, n);
+            let m = LinearLayer::Tmac(TmacMatrix::from_trits_uniform(rows, cols, gamma, &trits));
+            m.export_q8_32_range(0, rows, dst_qs, dst_scales)
+        }
+        GgmlType::F16 => {
+            let bits: Vec<u16> = raw
+                .chunks_exact(2)
+                .take(n)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .collect();
+            export_f16_q8_32_range(&bits, rows, cols, 0, rows, dst_qs, dst_scales)
+        }
+        _ => {
+            let f32s = GgufFile::dequantize_raw_f32(raw, dtype, n)?;
+            let bpr = cols.div_ceil(Q32_BLOCK);
+            dst_qs.clear();
+            dst_scales.clear();
+            dst_qs.reserve(rows * bpr * 8);
+            dst_scales.reserve(rows * bpr);
+            let mut fbuf = [0.0f32; 32];
+            for r in 0..rows {
+                let row = &f32s[r * cols..(r + 1) * cols];
+                for b in 0..bpr {
+                    let c0 = b * 32;
+                    for i in 0..32 {
+                        fbuf[i] = if c0 + i < cols { row[c0 + i] } else { 0.0 };
+                    }
+                    quantize_f32_block32_into(&fbuf, dst_qs, dst_scales);
+                }
+            }
+            (rows, bpr * Q32_BLOCK)
+        }
+    };
+    if post_scale.is_finite() && (post_scale - 1.0).abs() > 1e-7 {
+        for sc in dst_scales.iter_mut() {
+            *sc *= post_scale;
+        }
+    }
+    Ok(res)
+}
+
 pub const TILE_ROWS: usize = 32;
 
 /// T-MAC `TL1` (`2` trits/nibble, `4` trits/byte) tiled weight matrix optimized for

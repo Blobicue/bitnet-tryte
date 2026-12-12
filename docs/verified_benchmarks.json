@@ -1,10 +1,10 @@
 {
-  "version": "0.20.0",
+  "version": "0.21.0",
   "verified_at": "2026-12-12",
   "host": "Windows 11 ARM64 (Snapdragon X Elite, 8 threads NEON/dotprod; Node.js v24 single-thread WASM simd128; Chromium WebGPU Adreno-7xx)",
   "summary": {
-    "browser_models_passed": 24,
-    "browser_models_total": 24,
+    "browser_models_passed": 29,
+    "browser_models_total": 29,
     "wasm_formats_and_archs_passed": 32,
     "wasm_formats_and_archs_total": 32,
     "cli_hub_presets_passed": 105,
@@ -14,10 +14,13 @@
   },
   "chromium_webgpu_verified": {
     "model": "gemma-3-1b-q2k",
-    "gpu": "Qualcomm Adreno-7xx (WebGPU Q4_32)",
-    "vram_mb": 650.6,
-    "load_s": 20.2,
-    "decode_tps": 21.8,
+    "gpu": "Qualcomm Adreno-7xx (Streaming WebGPU Q4_32 + Q8 KV 4096 ctx + Tiled Prefill)",
+    "vram_mb": 652.3,
+    "kv_kb": 435.7,
+    "ctx_len": 4096,
+    "streamed": true,
+    "load_s": 25.79,
+    "decode_tps": 26.9,
     "output": "Paris",
     "console_errors": 0,
     "ed25519_receipt_verified": true
@@ -52,6 +55,22 @@
       "native_decode_tps": 88.31,
       "native_ram_mb": 830,
       "verified_output": "The capital of France is Paris.",
+      "status": "PASS"
+    },
+    {
+      "id": "smolvlm-500m-mmproj",
+      "name": "SmolVLM-500M SigLIP Vision Encoder (Q8_0, 103.7 MiB) + Multi-Image",
+      "layers": 12,
+      "image_size": 512,
+      "gpu_patch_conv": true,
+      "multi_image": true,
+      "status": "PASS"
+    },
+    {
+      "id": "gemma-3-vision-projector",
+      "name": "Gemma-3-4B Vision Projector (mm.soft_emb_norm + 4x4 AvgPool + input_projection)",
+      "avg_pool": "4x4",
+      "multi_image": true,
       "status": "PASS"
     }
   ],
@@ -512,6 +531,106 @@
       "native_ram_mb": 829.6,
       "verified_output": "Paris",
       "status": "PASS"
+    },
+    {
+      "id": "smolvlm-500m",
+      "name": "HuggingFace SmolVLM-500M-Instruct (500M Vision VLM + mmproj)",
+      "arch": "llama",
+      "layers": 32,
+      "d_model": 960,
+      "vocab_size": 49280,
+      "size_mib": 416.6,
+      "wasm_load_s": 4.12,
+      "wasm_prefill_tps": 6.6,
+      "wasm_decode_tps": 8.66,
+      "wasm_ram_mb": 436.2,
+      "gpu_q4_stage_ok": true,
+      "native_prefill_tps": 88.5,
+      "native_decode_tps": 14.53,
+      "native_ram_mb": 436.2,
+      "verified_output": "Paris.",
+      "vision_ok": true,
+      "status": "PASS"
+    },
+    {
+      "id": "exaone-24b-q2k",
+      "name": "LG EXAONE-3.5-2.4B-Instruct (Q2_K — Streaming WebGPU)",
+      "arch": "exaone",
+      "layers": 30,
+      "d_model": 2560,
+      "vocab_size": 102400,
+      "size_mib": 1045.7,
+      "wasm_load_s": 12.52,
+      "wasm_prefill_tps": 0.9,
+      "wasm_decode_tps": 0.95,
+      "wasm_ram_mb": 1224.7,
+      "gpu_q4_stage_ok": true,
+      "native_prefill_tps": 10,
+      "native_decode_tps": 3.85,
+      "native_ram_mb": 1224.6,
+      "verified_output": "The capital of France is Paris.",
+      "status": "PASS"
+    },
+    {
+      "id": "smollm3-3b-q2k",
+      "name": "HuggingFace SmolLM3-3B (Q2_K NoPE — Streaming WebGPU)",
+      "arch": "smollm3",
+      "layers": 36,
+      "d_model": 2048,
+      "vocab_size": 128256,
+      "size_mib": 1195.2,
+      "wasm_load_s": 12.94,
+      "wasm_prefill_tps": 0.7,
+      "wasm_decode_tps": 0.74,
+      "wasm_ram_mb": 1247.9,
+      "gpu_q4_stage_ok": true,
+      "native_prefill_tps": 7,
+      "native_decode_tps": 4.39,
+      "native_ram_mb": 1247.9,
+      "verified_output": "<think> </think> The capital of France is Paris.",
+      "status": "PASS"
+    },
+    {
+      "id": "qwen3-17b",
+      "name": "Alibaba Qwen3-1.7B (Q4_K_M — Streaming WebGPU Q4_32)",
+      "arch": "qwen3",
+      "layers": 28,
+      "d_model": 2048,
+      "vocab_size": 151936,
+      "size_mib": 1223,
+      "wasm_load_s": 39.76,
+      "wasm_prefill_tps": null,
+      "wasm_decode_tps": null,
+      "wasm_ram_mb": 122.6,
+      "stream_peak_wasm_mb": 122.6,
+      "stream_matrices_staged": 197,
+      "gpu_q4_stage_ok": true,
+      "native_prefill_tps": 24.8,
+      "native_decode_tps": 6.89,
+      "native_ram_mb": 1365.3,
+      "verified_output": "<think> </think> Paris",
+      "status": "PASS"
+    },
+    {
+      "id": "llama-32-3b-q2k",
+      "name": "Meta Llama-3.2-3B-Instruct (Q2_K 3.2B — Streaming WebGPU)",
+      "arch": "llama",
+      "layers": 28,
+      "d_model": 3072,
+      "vocab_size": 128256,
+      "size_mib": 1300.8,
+      "wasm_load_s": 78.28,
+      "wasm_prefill_tps": null,
+      "wasm_decode_tps": null,
+      "wasm_ram_mb": 216,
+      "stream_peak_wasm_mb": 216,
+      "stream_matrices_staged": 197,
+      "gpu_q4_stage_ok": true,
+      "native_prefill_tps": 5.7,
+      "native_decode_tps": 3.75,
+      "native_ram_mb": 1383.6,
+      "verified_output": "The capital of France is Paris.",
+      "status": "PASS"
     }
   ],
   "wasm_format_matrix": [
@@ -851,5 +970,33 @@
       "passed": true,
       "ms": 1215
     }
-  ]
+  ],
+  "chromium_arena_verified": {
+    "model_a": {
+      "id": "smollm2-135m",
+      "decode_tps": 64.4,
+      "load_s": 1.8,
+      "output": "The capital of France is Paris.",
+      "ed25519_receipt": true
+    },
+    "model_b": {
+      "id": "gemma-3-270m",
+      "decode_tps": 39.8,
+      "load_s": 2.2,
+      "output": "The capital of France is Paris.",
+      "ed25519_receipt": true
+    },
+    "winner": "smollm2-135m",
+    "console_errors": 0
+  },
+  "p2p_mesh_verified": {
+    "endpoint": "/chain/info + /chain/peers + /chain/delta/0",
+    "blocks": 2,
+    "valid": true,
+    "models": [
+      "bitnet-demo-tq1"
+    ],
+    "ed25519_signed": true,
+    "browser_cors_ok": true
+  }
 }

@@ -8,11 +8,32 @@
 
 use crate::chain::{hex_encode, ChainBlock, ModelChain};
 use crate::json::{json_escape, parse_json};
+use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// Shared `.tchain` P2P node state holding the immutable chain + live gossip peer registry.
+pub struct MeshNodeState {
+    pub chain: ModelChain,
+    pub self_url: String,
+    pub peers: Mutex<BTreeSet<String>>,
+}
+
+impl MeshNodeState {
+    pub fn new(chain: ModelChain, self_url: String, seed_peers: &[String]) -> Self {
+        let mut set = BTreeSet::new();
+        for p in seed_peers {
+            let clean = p.trim().trim_end_matches('/').to_string();
+            if (clean.starts_with("http://") || clean.starts_with("https://")) && clean != self_url {
+                set.insert(clean);
+            }
+        }
+        Self { chain, self_url, peers: Mutex::new(set) }
+    }
+}
 
 fn build_chain_info_json(chain: &ModelChain) -> String {
     let rep = chain.verify();
@@ -68,7 +89,7 @@ fn send_http(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
          Access-Control-Allow-Origin: *\r\n\
-         Access-Control-Allow-Methods: GET, OPTIONS\r\n\
+         Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
          Access-Control-Allow-Headers: Content-Type\r\n\
          Connection: close\r\n\r\n",
         body.len()
@@ -78,9 +99,9 @@ fn send_http(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u
     stream.flush()
 }
 
-pub fn handle_chain_connection(mut stream: TcpStream, chain: Arc<ModelChain>) {
+pub fn handle_mesh_connection(mut stream: TcpStream, node: Arc<MeshNodeState>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let mut buf = [0u8; 4096];
+    let mut buf = [0u8; 8192];
     let n = match stream.read(&mut buf) {
         Ok(n) if n > 0 => n,
         _ => return,
@@ -91,18 +112,89 @@ pub fn handle_chain_connection(mut stream: TcpStream, chain: Arc<ModelChain>) {
     let method = parts.next().unwrap_or("");
     let raw_path = parts.next().unwrap_or("/");
     let path = raw_path.split('?').next().unwrap_or("/");
+    let body_str = req.split_once("\r\n\r\n").map(|(_, b)| b.trim()).unwrap_or("");
 
     if method == "OPTIONS" {
         let _ = send_http(&mut stream, "204 No Content", "text/plain", &[]);
         return;
     }
-    if method != "GET" {
-        let _ = send_http(&mut stream, "405 Method Not Allowed", "application/json", br#"{"error":"GET only"}"#);
+
+    if method == "POST" && path == "/chain/peers/announce" {
+        let peer_candidate = parse_json(body_str)
+            .ok()
+            .and_then(|v| v.get("peer").and_then(|p| p.as_str()).map(|s| s.to_string()))
+            .unwrap_or_else(|| body_str.trim_matches('"').to_string());
+        let clean = peer_candidate.trim().trim_end_matches('/').to_string();
+        let mut added = false;
+        if (clean.starts_with("http://") || clean.starts_with("https://"))
+            && clean.len() <= 256
+            && clean != node.self_url
+        {
+            let mut guard = node.peers.lock().unwrap();
+            if guard.len() < 128 {
+                added = guard.insert(clean.clone());
+            }
+        }
+        let peers_list: Vec<String> = node.peers.lock().unwrap().iter().map(|p| json_escape(p)).collect();
+        let out = format!(
+            "{{\"ok\":true,\"added\":{added},\"self_url\":{},\"peers\":[{}]}}",
+            json_escape(&node.self_url),
+            peers_list.join(","),
+        );
+        let _ = send_http(&mut stream, "200 OK", "application/json; charset=utf-8", out.as_bytes());
         return;
     }
 
+    if method != "GET" {
+        let _ = send_http(&mut stream, "405 Method Not Allowed", "application/json", br#"{"error":"GET or POST /chain/peers/announce only"}"#);
+        return;
+    }
+
+    let chain = &node.chain;
+    if path == "/chain/peers" {
+        let peers_list: Vec<String> = node.peers.lock().unwrap().iter().map(|p| json_escape(p)).collect();
+        let out = format!(
+            "{{\"self_url\":{},\"peer_count\":{},\"peers\":[{}]}}",
+            json_escape(&node.self_url),
+            peers_list.len(),
+            peers_list.join(","),
+        );
+        let _ = send_http(&mut stream, "200 OK", "application/json; charset=utf-8", out.as_bytes());
+        return;
+    }
+    if let Some(h_str) = path.strip_prefix("/chain/delta/") {
+        if let Ok(from_h) = h_str.parse::<usize>() {
+            let total = chain.blocks.len();
+            let avail = total.saturating_sub(from_h);
+            let rep = chain.verify();
+            let from_u64 = from_h as u64;
+            let new_models: Vec<String> = chain
+                .list_models()
+                .into_iter()
+                .filter(|m| m.manifest_height >= from_u64)
+                .map(|m| {
+                    format!(
+                        "{{\"model_id\":{},\"manifest_height\":{},\"merkle_root\":{},\"signed\":{}}}",
+                        json_escape(&m.model_id),
+                        m.manifest_height,
+                        json_escape(&m.merkle_root),
+                        m.signature.is_some(),
+                    )
+                })
+                .collect();
+            let new_receipts = chain.list_receipts().into_iter().filter(|r| r.block_height >= from_u64).count();
+            let out = format!(
+                "{{\"from\":{from_h},\"to\":{total},\"blocks_available\":{avail},\"tip_hash\":{},\"valid\":{},\"delta_models\":[{}],\"delta_receipts\":{new_receipts}}}",
+                json_escape(&rep.tip_hash),
+                rep.valid,
+                new_models.join(","),
+            );
+            let _ = send_http(&mut stream, "200 OK", "application/json; charset=utf-8", out.as_bytes());
+            return;
+        }
+    }
     if path == "/" || path == "/chain/info" {
-        let body = build_chain_info_json(&chain);
+        let body = build_chain_info_json(chain);
         let _ = send_http(&mut stream, "200 OK", "application/json; charset=utf-8", body.as_bytes());
         return;
     }
@@ -152,17 +244,73 @@ pub fn handle_chain_connection(mut stream: TcpStream, chain: Arc<ModelChain>) {
     let _ = send_http(&mut stream, "404 Not Found", "application/json", br#"{"error":"not found"}"#);
 }
 
-/// Serve a verified `.tchain` file over HTTP/1.1 (`0` external crates, CORS-enabled).
-pub fn serve_chain(chain: ModelChain, host: &str, port: u16) -> io::Result<()> {
+pub fn handle_chain_connection(stream: TcpStream, chain: Arc<ModelChain>) {
+    let node = Arc::new(MeshNodeState::new((*chain).clone(), String::new(), &[]));
+    handle_mesh_connection(stream, node);
+}
+
+/// Announce `self_url` to a peer `.tchain` node (`POST /chain/peers/announce`) and return its known peers.
+pub fn announce_and_discover_peers(peer_url: &str, self_url: &str) -> io::Result<Vec<String>> {
+    let base = peer_url.trim_end_matches('/');
+    let (host, port, _) = parse_http_url(base)?;
+    let mut stream = TcpStream::connect((host.as_str(), port))?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let body = format!("{{\"peer\":{}}}", json_escape(self_url));
+    let req = format!(
+        "POST /chain/peers/announce HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes())?;
+    stream.flush()?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw)?;
+    let hdr_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed HTTP response"))?;
+    let text = std::str::from_utf8(&raw[hdr_end + 4..])
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let val = parse_json(text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let mut out = Vec::new();
+    if let Some(arr) = val.get("peers").and_then(|v| v.as_array()) {
+        for p in arr {
+            if let Some(s) = p.as_str() {
+                out.push(s.to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Serve a verified `.tchain` file with P2P mesh gossip discovery (`--peers`), delta verification, and full CORS!
+pub fn serve_chain_with_peers(chain: ModelChain, host: &str, port: u16, seed_peers: &[String]) -> io::Result<()> {
     let addr = format!("{host}:{port}");
+    let self_url = format!("http://{addr}");
     let listener = TcpListener::bind(&addr)?;
-    let shared = Arc::new(chain);
-    println!("Listening on http://{addr}/chain/info (CORS enabled for CLI & Browser Tab 4)");
+    let node = Arc::new(MeshNodeState::new(chain, self_url.clone(), seed_peers));
+    // 1-hop gossip handshake with seed peers on startup
+    for seed in seed_peers {
+        if let Ok(discovered) = announce_and_discover_peers(seed, &self_url) {
+            let mut guard = node.peers.lock().unwrap();
+            for p in discovered {
+                if p != self_url {
+                    guard.insert(p);
+                }
+            }
+        }
+    }
+    let peer_cnt = node.peers.lock().unwrap().len();
+    println!("Listening on http://{addr}/chain/info (Mesh P2P gossip ready: {peer_cnt} peers, /chain/peers, /chain/delta/<h>, CORS enabled)");
     for stream in listener.incoming().flatten() {
-        let ch = Arc::clone(&shared);
-        std::thread::spawn(move || handle_chain_connection(stream, ch));
+        let st = Arc::clone(&node);
+        std::thread::spawn(move || handle_mesh_connection(stream, st));
     }
     Ok(())
+}
+
+/// Serve a verified `.tchain` file over HTTP/1.1 (`0` external crates, CORS-enabled).
+pub fn serve_chain(chain: ModelChain, host: &str, port: u16) -> io::Result<()> {
+    serve_chain_with_peers(chain, host, port, &[])
 }
 
 // ============================================================================
@@ -374,5 +522,32 @@ mod tests {
         let _ = http_get_bytes(&format!("{peer_url}/chain/info"));
         let _ = srv_handle.join();
         let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn mesh_peer_gossip_announce_and_delta_endpoint() {
+        let demo = build_demo_bitnet_gguf_bytes();
+        let mut src = ModelChain::new(4, "mesh-gossip-test");
+        src.embed_model_bytes("mesh-demo", &demo, 64 * 1024).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let self_url = format!("http://127.0.0.1:{port}");
+        let node = Arc::new(MeshNodeState::new(src, self_url.clone(), &["http://127.0.0.1:18099".into()]));
+        let n_srv = Arc::clone(&node);
+        let h = std::thread::spawn(move || {
+            for stream in listener.incoming().take(3).flatten() {
+                handle_mesh_connection(stream, Arc::clone(&n_srv));
+            }
+        });
+        let peers = announce_and_discover_peers(&self_url, "http://127.0.0.1:18098").unwrap();
+        assert!(peers.contains(&"http://127.0.0.1:18099".to_string()));
+        assert!(peers.contains(&"http://127.0.0.1:18098".to_string()));
+        let peers_raw = http_get_bytes(&format!("{self_url}/chain/peers")).unwrap();
+        assert!(std::str::from_utf8(&peers_raw).unwrap().contains("18098"));
+        let delta_raw = http_get_bytes(&format!("{self_url}/chain/delta/1")).unwrap();
+        let delta_str = std::str::from_utf8(&delta_raw).unwrap();
+        assert!(delta_str.contains("\"mesh-demo\""));
+        assert!(delta_str.contains("\"valid\":true"));
+        let _ = h.join();
     }
 }

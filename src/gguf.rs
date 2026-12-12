@@ -145,6 +145,15 @@ impl GgmlType {
         }
         Some((n_elements / blck) * sz)
     }
+
+    /// Byte size of one row of `cols` elements when rows are independently sliceable (`None` for `I2_S`).
+    pub fn row_byte_size(self, cols: usize) -> Option<usize> {
+        let (blck, sz) = self.block_layout()?;
+        if cols % blck != 0 {
+            return None;
+        }
+        Some((cols / blck) * sz)
+    }
 }
 
 /// IEEE-754 half-precision (`f16`) -> `f32` conversion (zero dependencies).
@@ -1570,24 +1579,22 @@ impl GgufFile {
         Ok(&self.raw_data[start..end])
     }
 
-    /// Decode any supported tensor (`F32`, `F16`, `BF16`, `Q8_0`, `TQ1_0`, `TQ2_0`) into `Vec<f32>`.
-    pub fn read_tensor_f32(&self, name: &str) -> io::Result<Vec<f32>> {
-        let info = self.tensor_info(name).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, format!("missing GGUF tensor: {name}"))
-        })?;
-        let raw = self.tensor_bytes(info)?;
-        let n = info.n_elements();
-        match info.dtype {
+    /// Decode any raw GGUF tensor byte slice into `Vec<f32>` (used by both full-file and streaming loaders).
+    pub fn dequantize_raw_f32(raw: &[u8], dtype: GgmlType, n: usize) -> io::Result<Vec<f32>> {
+        match dtype {
             GgmlType::F32 => Ok(raw
                 .chunks_exact(4)
+                .take(n)
                 .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
                 .collect()),
             GgmlType::F16 => Ok(raw
                 .chunks_exact(2)
+                .take(n)
                 .map(|b| f16_to_f32(u16::from_le_bytes([b[0], b[1]])))
                 .collect()),
             GgmlType::BF16 => Ok(raw
                 .chunks_exact(2)
+                .take(n)
                 .map(|b| bf16_to_f32(u16::from_le_bytes([b[0], b[1]])))
                 .collect()),
             GgmlType::Q4_0 => Ok(dequantize_q4_0(raw, n)),
@@ -1606,9 +1613,18 @@ impl GgufFile {
             GgmlType::I2_S => Ok(dequantize_i2_s(raw, n)),
             GgmlType::Unknown(id) => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                format!("unsupported GGUF tensor dtype {id} for {name}"),
+                format!("unsupported GGUF tensor dtype {id}"),
             )),
         }
+    }
+
+    /// Decode any supported tensor (`F32`, `F16`, `BF16`, `Q8_0`, `TQ1_0`, `TQ2_0`, ...) into `Vec<f32>`.
+    pub fn read_tensor_f32(&self, name: &str) -> io::Result<Vec<f32>> {
+        let info = self.tensor_info(name).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("missing GGUF tensor: {name}"))
+        })?;
+        let raw = self.tensor_bytes(info)?;
+        Self::dequantize_raw_f32(raw, info.dtype, info.n_elements())
     }
 
     /// Read any supported tensor directly as compact IEEE-754 `f16` bits (`Vec<u16>`),

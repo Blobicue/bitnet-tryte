@@ -1192,6 +1192,11 @@ enum VisionProjector {
         w2: LinearLayer,
         b2: Option<Vec<f32>>,
     },
+    /// Google Gemma-3 Vision (`mm.soft_emb_norm.weight` RMSNorm + `4×4` avg-pool + `mm.input_projection.weight`).
+    Gemma3 {
+        soft_emb_norm: Vec<f32>,
+        input_proj: LinearLayer,
+    },
 }
 
 /// Complete pure-Rust SigLIP / CLIP `mmproj` Vision Encoder loaded directly from GGUF (`0` crates).
@@ -1266,6 +1271,42 @@ pub fn pixel_shuffle_idefics3(
                     out[dst_base + sub_off..dst_base + sub_off + d]
                         .copy_from_slice(&x[src_tok * d..(src_tok + 1) * d]);
                 }
+            }
+        }
+    }
+    out
+}
+
+/// Google Gemma-3 2D spatial average pooling: `(grid_h, grid_w, d)` -> `(grid_h/s, grid_w/s, d)`.
+pub fn avg_pool_2d_gemma3(
+    x: &[f32],
+    grid_h: usize,
+    grid_w: usize,
+    d: usize,
+    scale_factor: usize,
+) -> Vec<f32> {
+    let s = scale_factor.max(1);
+    if s == 1 {
+        return x.to_vec();
+    }
+    let out_h = grid_h / s;
+    let out_w = grid_w / s;
+    let inv = 1.0f32 / ((s * s) as f32);
+    let mut out = vec![0.0f32; out_h * out_w * d];
+    for bh in 0..out_h {
+        for bw in 0..out_w {
+            let dst = &mut out[(bh * out_w + bw) * d..(bh * out_w + bw + 1) * d];
+            for dh in 0..s {
+                for dw in 0..s {
+                    let src_tok = (bh * s + dh) * grid_w + (bw * s + dw);
+                    let src = &x[src_tok * d..(src_tok + 1) * d];
+                    for c in 0..d {
+                        dst[c] += src[c];
+                    }
+                }
+            }
+            for c in 0..d {
+                dst[c] *= inv;
             }
         }
     }
@@ -1425,10 +1466,29 @@ impl ClipVisionModel {
                 w2: LinearLayer::from_gguf_tensor(gguf, "mm.2.weight", false)?,
                 b2: gguf.read_tensor_f32("mm.2.bias").ok(),
             }
+        } else if gguf.tensor_info("mm.input_projection.weight").is_some() {
+            let soft_emb_norm = gguf
+                .read_tensor_f32("mm.soft_emb_norm.weight")
+                .unwrap_or_else(|_| vec![1.0f32; d_model]);
+            let info = gguf.tensor_info("mm.input_projection.weight").unwrap();
+            let input_proj = if info.dims.len() == 2 && info.dims[0] as usize != d_model && info.dims[1] as usize == d_model {
+                let raw_f32 = gguf.read_tensor_f32("mm.input_projection.weight")?;
+                let proj_dim = info.dims[0] as usize;
+                let mut trans = vec![0.0f32; proj_dim * d_model];
+                for c in 0..d_model {
+                    for r in 0..proj_dim {
+                        trans[r * d_model + c] = raw_f32[c * proj_dim + r];
+                    }
+                }
+                LinearLayer::Q8(crate::tmac::Q8Matrix::from_f32(&trans, proj_dim, d_model))
+            } else {
+                LinearLayer::from_gguf_tensor(gguf, "mm.input_projection.weight", false)?
+            };
+            VisionProjector::Gemma3 { soft_emb_norm, input_proj }
         } else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "unsupported mmproj projector tensors (expected mm.model.fc.weight or mm.0/mm.2)",
+                "unsupported mmproj projector tensors (expected mm.model.fc.weight, mm.input_projection.weight, or mm.0/mm.2)",
             ));
         };
 
@@ -1751,9 +1811,32 @@ impl ClipVisionModel {
                         }
                     }
                 }
-        (out, n_out, proj_dim)
+                (out, n_out, proj_dim)
+            }
+            VisionProjector::Gemma3 { soft_emb_norm, input_proj } => {
+                let sf = if self.cfg.scale_factor > 1 { self.cfg.scale_factor } else { 4 };
+                let mut pooled = avg_pool_2d_gemma3(patch_feats, grid, grid, d, sf);
+                let out_grid = grid / sf.max(1);
+                let n_out = out_grid * out_grid;
+                for t in 0..n_out {
+                    let sl = &mut pooled[t * d..(t + 1) * d];
+                    let ss: f32 = sl.iter().map(|v| v * v).sum::<f32>() / (d as f32);
+                    let inv = 1.0f32 / (ss + 1e-6).sqrt();
+                    for i in 0..d {
+                        sl[i] = sl[i] * inv * soft_emb_norm[i];
+                    }
+                }
+                let proj_dim = input_proj.rows();
+                let mut out = vec![0.0f32; n_out * proj_dim];
+                pool.linear_gemm_batched(input_proj, &pooled, &mut out, n_out);
+                (out, n_out, proj_dim)
             }
         }
+    }
+
+    /// Encode multiple images sequentially into a list of `(flat_f32, n_tokens, proj_dim)`.
+    pub fn encode_images(&self, imgs: &[RgbImage], pool: &TmacPool) -> Vec<(Vec<f32>, usize, usize)> {
+        imgs.iter().map(|img| self.encode_image(img, pool)).collect()
     }
 
     /// Stage 1 of split Vision encoding (powers WebGPU SigLIP acceleration!):
@@ -1872,6 +1955,24 @@ impl ClipVisionModel {
                         }
                     }
                 }
+                (out, n_out, proj_dim)
+            }
+            VisionProjector::Gemma3 { soft_emb_norm, input_proj } => {
+                let sf = if self.cfg.scale_factor > 1 { self.cfg.scale_factor } else { 4 };
+                let mut pooled = avg_pool_2d_gemma3(patch_feats, grid, grid, d, sf);
+                let out_grid = grid / sf.max(1);
+                let n_out = out_grid * out_grid;
+                for t in 0..n_out {
+                    let sl = &mut pooled[t * d..(t + 1) * d];
+                    let ss: f32 = sl.iter().map(|v| v * v).sum::<f32>() / (d as f32);
+                    let inv = 1.0f32 / (ss + 1e-6).sqrt();
+                    for i in 0..d {
+                        sl[i] = sl[i] * inv * soft_emb_norm[i];
+                    }
+                }
+                let proj_dim = input_proj.rows();
+                let mut out = vec![0.0f32; n_out * proj_dim];
+                pool.linear_gemm_batched(input_proj, &pooled, &mut out, n_out);
                 (out, n_out, proj_dim)
             }
         }
@@ -1998,12 +2099,39 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Format exact SmolVLM / Idefics3 single-image prompt token IDs `(prefix_ids, suffix_ids)`
-/// wrapping the projected visual embeddings (`[64 × d_model]`).
-pub fn format_smolvlm_image_prompt(tok: &BpeTokenizer, question: &str) -> (Vec<u32>, Vec<u32>) {
+/// Format exact multimodal prompt token IDs `(prefix_ids, between_ids, suffix_ids)` supporting
+/// BOTH **SmolVLM / Idefics3** (`<fake_token_around_image><global-img>`) and **Google Gemma-3 Vision**
+/// (`<start_of_image>`/`<end_of_image>`), for 1 or multiple attached images!
+pub fn format_multimodal_images_prompt(
+    tok: &BpeTokenizer,
+    question: &str,
+) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
     let find_tok = |s: &str| -> Option<u32> {
         tok.vocab.iter().position(|t| t == s).map(|i| i as u32)
     };
+    if let (Some(sot), Some(eot), Some(soi), Some(eoi)) = (
+        find_tok("<start_of_turn>"),
+        find_tok("<end_of_turn>"),
+        find_tok("<start_of_image>"),
+        find_tok("<end_of_image>"),
+    ) {
+        let mut prefix = vec![tok.bos_id, sot];
+        prefix.extend(tok.encode("user\n", false));
+        prefix.push(soi);
+
+        let mut between = vec![eoi];
+        between.extend(tok.encode("\n", false));
+        between.push(soi);
+
+        let mut suffix = vec![eoi];
+        suffix.extend(tok.encode(&format!("\n{}", question.trim()), false));
+        suffix.push(eot);
+        suffix.extend(tok.encode("\n", false));
+        suffix.push(sot);
+        suffix.extend(tok.encode("model\n", false));
+        return (prefix, between, suffix);
+    }
+
     let mut prefix = Vec::new();
     if let Some(im_start) = find_tok("<|im_start|>") {
         prefix.push(im_start);
@@ -2018,6 +2146,14 @@ pub fn format_smolvlm_image_prompt(tok: &BpeTokenizer, question: &str) -> (Vec<u
         prefix.push(gimg);
     }
 
+    let mut between = Vec::new();
+    if let Some(fake) = find_tok("<fake_token_around_image>") {
+        between.push(fake);
+    }
+    if let Some(gimg) = find_tok("<global-img>") {
+        between.push(gimg);
+    }
+
     let mut suffix = Vec::new();
     if let Some(fake) = find_tok("<fake_token_around_image>") {
         suffix.push(fake);
@@ -2027,6 +2163,12 @@ pub fn format_smolvlm_image_prompt(tok: &BpeTokenizer, question: &str) -> (Vec<u
         suffix.push(eou);
     }
     suffix.extend(tok.encode("\nAssistant:", false));
+    (prefix, between, suffix)
+}
+
+/// Format exact SmolVLM / Gemma-3 single-image prompt token IDs `(prefix_ids, suffix_ids)`.
+pub fn format_smolvlm_image_prompt(tok: &BpeTokenizer, question: &str) -> (Vec<u32>, Vec<u32>) {
+    let (prefix, _between, suffix) = format_multimodal_images_prompt(tok, question);
     (prefix, suffix)
 }
 
@@ -2148,5 +2290,34 @@ mod tests {
         // DC=0 -> level-shifted 128 gray across all 64 pixels!
         assert_eq!(img.data[0], 128);
         assert_eq!(img.data[191], 128);
+    }
+
+    #[test]
+    fn test_gemma3_avg_pool_and_multi_image_prompt() {
+        // 4x4 grid, d=2, scale=2 -> 2x2 avg-pooled tokens
+        let mut x = vec![0.0f32; 16 * 2];
+        for h in 0..4 {
+            for w in 0..4 {
+                x[(h * 4 + w) * 2] = (h * 4 + w) as f32;
+                x[(h * 4 + w) * 2 + 1] = 10.0;
+            }
+        }
+        let y = avg_pool_2d_gemma3(&x, 4, 4, 2, 2);
+        assert_eq!(y.len(), 4 * 2);
+        // Top-left 2x2 block indices: 0, 1, 4, 5 -> avg = 2.5
+        assert!((y[0] - 2.5).abs() < 1e-5);
+        assert!((y[1] - 10.0).abs() < 1e-5);
+        // Gemma-3 multi-image prompt markers
+        let mut tok = BpeTokenizer::demo_bpe();
+        for s in ["<start_of_turn>", "<end_of_turn>", "<start_of_image>", "<end_of_image>"] {
+            let id = tok.vocab.len() as u32;
+            tok.vocab.push(s.into());
+            tok.token_to_id.insert(s.into(), id);
+        }
+        let (pre, btw, suf) = format_multimodal_images_prompt(&tok, "Compare");
+        assert!(pre.contains(&tok.token_to_id["<start_of_image>"]));
+        assert!(btw.contains(&tok.token_to_id["<end_of_image>"]));
+        assert!(btw.contains(&tok.token_to_id["<start_of_image>"]));
+        assert!(suf.contains(&tok.token_to_id["<end_of_image>"]));
     }
 }

@@ -11,7 +11,7 @@
 use bitnet_tryte::chain::{
     hex_encode, BlockKind, ModelChain, DEFAULT_CHUNK_BYTES, DEFAULT_DIFFICULTY,
 };
-use bitnet_tryte::chain_net::{serve_chain, sync_chain_from_peer};
+use bitnet_tryte::chain_net::{serve_chain_with_peers, sync_chain_from_peer};
 use bitnet_tryte::ed25519::Ed25519Keypair;
 use bitnet_tryte::gguf::GgufFile;
 use bitnet_tryte::gguf_model::{
@@ -844,6 +844,28 @@ fn cmd_bench(args: &[String]) {
             "--cols" if i + 1 < args.len() => { cols = args[i + 1].parse().unwrap(); i += 2; }
             "--iters" if i + 1 < args.len() => { iters = args[i + 1].parse().unwrap(); i += 2; }
             "--threads" if i + 1 < args.len() => { threads = args[i + 1].parse().unwrap(); i += 2; }
+            "--model" if i + 1 < args.len() => {
+                let spec = args[i + 1].clone();
+                let mut m_args = vec![
+                    spec,
+                    "--q8-head".to_string(),
+                    "--chat".to_string(),
+                    "--temp".to_string(),
+                    "0.0".to_string(),
+                    "--max-tokens".to_string(),
+                    "32".to_string(),
+                    "--prompt".to_string(),
+                    "What is the capital of France? Answer in one short sentence.".to_string(),
+                ];
+                if let Some(ti) = args.iter().position(|a| a == "--threads") {
+                    if ti + 1 < args.len() {
+                        m_args.push("--threads".to_string());
+                        m_args.push(args[ti + 1].clone());
+                    }
+                }
+                cmd_run_gguf(&m_args);
+                return;
+            }
             _ => i += 1,
         }
     }
@@ -1061,11 +1083,19 @@ fn cmd_chain(args: &[String]) {
             let chain_path = Path::new(&args[1]);
             let mut host = "127.0.0.1".to_string();
             let mut port = 8090u16;
+            let mut seed_peers: Vec<String> = Vec::new();
             let mut i = 2;
             while i < args.len() {
                 match args[i].as_str() {
                     "--host" if i + 1 < args.len() => { host = args[i + 1].clone(); i += 2; }
                     "--port" if i + 1 < args.len() => { port = args[i + 1].parse().unwrap(); i += 2; }
+                    "--peers" if i + 1 < args.len() => {
+                        for p in args[i + 1].split(',') {
+                            let s = p.trim();
+                            if !s.is_empty() { seed_peers.push(s.to_string()); }
+                        }
+                        i += 2;
+                    }
                     _ => i += 1,
                 }
             }
@@ -1079,14 +1109,15 @@ fn cmd_chain(args: &[String]) {
                 std::process::exit(1);
             }
             term::print_card(
-                &term::bold_violet(".tchain P2P HTTP Sync Node"),
+                &term::bold_violet(".tchain P2P Mesh Sync Node"),
                 &[
                     format!("{} {} ({} blocks, {} models, {} Ed25519 signed)", term::dim("Chain  :"), term::cyan(&args[1]), rep.block_count, rep.model_count, rep.signed_models),
                     format!("{} {}", term::dim("Info   :"), term::emerald(&format!("http://{host}:{port}/chain/info"))),
+                    format!("{} {}", term::dim("Peers  :"), term::cyan(&format!("http://{host}:{port}/chain/peers ({} seed peers)", seed_peers.len()))),
                     format!("{} {}", term::dim("Sync   :"), term::cyan(&format!("bitnet-tryte chain sync local.tchain http://{host}:{port}"))),
                 ],
             );
-            if let Err(e) = serve_chain(chain, &host, port) {
+            if let Err(e) = serve_chain_with_peers(chain, &host, port, &seed_peers) {
                 eprintln!("Chain server error: {e}");
                 std::process::exit(1);
             }
@@ -2993,6 +3024,74 @@ fn cmd_mcp(args: &[String]) {
     }
 }
 
+fn cmd_doctor(args: &[String]) {
+    let as_json = args.iter().any(|a| a == "--json");
+    let threads = default_threads();
+    let backend = TmacMatrix::simd_backend_name();
+    let os = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
+
+    // 1. Hardware Tryte-VM Parity Self-Test
+    let t0 = Instant::now();
+    let tv = verify_trytevm_parity();
+    let tv_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let tv_ok = tv.roundtrip_ok && tv.cm_mlp_correct == tv.cm_mlp_total;
+
+    // 2. Cryptographic Ed25519 + SHA-256 + Merkle .tchain Self-Test
+    let t1 = Instant::now();
+    let kp = Ed25519Keypair::from_seed([0x21u8; 32]);
+    let demo = build_demo_bitnet_gguf_bytes();
+    let mut ch = ModelChain::new(4, "doctor-self-test");
+    let m = ch
+        .embed_model_bytes_signed("doctor-demo", &demo, 64 * 1024, Some(&kp), |_, _| {})
+        .expect("doctor chain embed failed");
+    ch.record_inference_receipt_signed("doctor-demo", &m.merkle_root, "doctor", "ok", 1, 0.0, 1, 1, Some(&kp));
+    let crep = ch.verify();
+    let chain_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+    // 3. Local Model Cache Inventory
+    let cdir = bitnet_tryte::hub::cache_dir();
+    let mut cached_files = 0usize;
+    let mut cached_bytes = 0u64;
+    if let Ok(rd) = std::fs::read_dir(&cdir) {
+        for e in rd.flatten() {
+            if let Ok(md) = e.metadata() {
+                if md.is_file() {
+                    cached_files += 1;
+                    cached_bytes += md.len();
+                }
+            }
+        }
+    }
+    let all_ok = tv_ok && crep.valid && crep.signed_models == 1 && crep.signed_receipts == 1;
+    if as_json {
+        println!(
+            "{{\"version\":{},\"ok\":{all_ok},\"os\":{},\"arch\":{},\"simd_backend\":{},\"threads\":{threads},\"external_crates\":0,\"hub_presets\":{},\"cached_files\":{cached_files},\"cached_mb\":{:.1},\"trytevm_parity_ok\":{tv_ok},\"trytevm_ops\":{},\"trytevm_ms\":{tv_ms:.2},\"tchain_ed25519_ok\":{},\"tchain_blocks\":{},\"tchain_ms\":{chain_ms:.2}}}",
+            bitnet_tryte::json::json_escape(env!("CARGO_PKG_VERSION")),
+            bitnet_tryte::json::json_escape(os),
+            bitnet_tryte::json::json_escape(arch),
+            bitnet_tryte::json::json_escape(backend),
+            PRESETS.len(),
+            cached_bytes as f64 / 1_048_576.0,
+            tv.core_ops,
+            crep.valid,
+            crep.block_count,
+        );
+        return;
+    }
+    term::print_card(
+        &format!("{} {}", term::bold_cyan("bitnet-tryte doctor"), term::dim(&format!("v{} · Zero-Dependency Self-Audit", env!("CARGO_PKG_VERSION")))),
+        &[
+            format!("{} {os}/{arch} · {} ({threads} persistent threads)", term::dim("Platform :"), term::cyan(backend)),
+            format!("{} {} external crates (100% pure Rust std)", term::dim("Supply   :"), term::emerald("0")),
+            format!("{} {} ({} ops, {}/{} CM MLP in {:.1} ms)", term::dim("Tryte-VM :"), if tv_ok { term::emerald("✓ PASS") } else { term::rose("✗ FAIL") }, tv.core_ops, tv.cm_mlp_correct, tv.cm_mlp_total, tv_ms),
+            format!("{} {} ({} blocks, Ed25519 + SHA-256 + Merkle in {:.1} ms)", term::dim(".tchain  :"), if crep.valid { term::emerald("✓ PASS") } else { term::rose("✗ FAIL") }, crep.block_count, chain_ms),
+            format!("{} {} verified presets | {} cached file(s) ({:.1} MB) in {}", term::dim("ModelHub :"), PRESETS.len(), cached_files, cached_bytes as f64 / 1_048_576.0, cdir.display()),
+            format!("{} {}", term::dim("Overall  :"), if all_ok { term::emerald("✓ HEALTHY — Ready for local LLM, Vision, Whisper, RAG, MCP & .tchain!") } else { term::rose("✗ CHECK FAILED") }),
+        ],
+    );
+}
+
 fn main() {
     term::init();
     let args: Vec<String> = env::args().skip(1).collect();
@@ -3083,6 +3182,7 @@ fn main() {
         "quantize" => cmd_quantize(&args[1..]),
         "inspect" => cmd_inspect(&args[1..]),
         "bench" => cmd_bench(&args[1..]),
+        "doctor" | "check" => cmd_doctor(&args[1..]),
         "run-demo" => cmd_run_demo(&args[1..]),
         other => {
             eprintln!("Unknown command: {other}");

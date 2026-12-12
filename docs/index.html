@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>bitnet-tryte v0.20.0 — Zero-Dep 1.58-Bit BitNet, WebGPU Vision &amp; 24/24 Verified WASM Studio</title>
+<title>bitnet-tryte v0.21.0 — Streaming WebGPU 3B LLMs, Q8 KV, Vision &amp; Model Arena</title>
 <style>
   :root {
     --bg: #080b11;
@@ -168,8 +168,8 @@
       <div class="brand">
         <div class="logo">{-1}</div>
         <div>
-          <h1>bitnet-tryte <span id="ver" style="color:var(--cyan);font-family:var(--mono);font-size:15px;">v0.20.0</span></h1>
-          <div class="subtitle">Zero-Dependency Pure-Rust 1.58-Bit BitNet, WebGPU SigLIP Vision &amp; Sparse MoE, Whisper Voice STT/TTS &amp; 105-Model Hub &middot; 24/24 Models &amp; 17/17 GGUF Formats WASM-Verified</div>
+          <h1>bitnet-tryte <span id="ver" style="color:var(--cyan);font-family:var(--mono);font-size:15px;">v0.21.0</span></h1>
+          <div class="subtitle">Zero-Dependency Pure-Rust 1.58-Bit BitNet, Streaming WebGPU 3B LLMs (Q4_32 + Q8 KV 4K), Multi-Image SigLIP Vision, Whisper Voice, Model Arena &amp; P2P <code>.tchain</code> Mesh</div>
         </div>
       </div>
       <div class="links">
@@ -181,16 +181,18 @@
       <span class="badge ok">WASM Engine <b id="wasm-status">Loading bitnet_tryte.wasm...</b></span>
       <span class="badge cyan">Active Kernel <b id="wasm-simd">...</b></span>
       <span class="badge">WebGPU <b id="gpu-status">Checking...</b></span>
-      <span class="badge ok">Verified <b id="audit-badge">24/24 Models &middot; 17/17 Dtypes &middot; 12/12 Archs &middot; 105/105 Hub &#x2713;</b></span>
+      <span class="badge">COI/SAB <b id="coi-status">Checking...</b></span>
+      <span class="badge ok">Verified <b id="audit-badge">29 Models &middot; 17/17 Dtypes &middot; 12/12 Archs &middot; 105/105 Hub &#x2713;</b></span>
       <span class="badge">External Crates <b>0</b></span>
     </div>
   </header>
 
   <nav class="tabs">
-    <button class="tab active" data-tab="chat">1. Live In-Browser LLM Chat (Web Worker)</button>
-    <button class="tab" data-tab="bench">2. WASM simd128 + WebGPU Benchmark</button>
+    <button class="tab active" data-tab="chat">1. Live In-Browser LLM Chat</button>
+    <button class="tab" data-tab="bench">2. Verified Benchmarks &amp; Kernel Lab</button>
     <button class="tab" data-tab="parity">3. Tryte-VM Parity &amp; 1.58-Bit Quantizer</button>
-    <button class="tab" data-tab="chain">4. Model Blockchain (.tchain) Explorer</button>
+    <button class="tab" data-tab="chain">4. .tchain P2P Mesh &amp; Ledger</button>
+    <button class="tab" data-tab="arena">5. Side-by-Side Model Arena</button>
   </nav>
 
   <!-- TAB 1: Live In-Browser LLM Chat & GGUF Inspector -->
@@ -203,8 +205,9 @@
         </p>
         <div class="row">
           <select id="preset-select" style="flex:1;min-width:200px;">
-            <optgroup label="Multimodal Vision VLM (Image + Text)">
+            <optgroup label="Multimodal Vision VLM (Multi-Image + Text)">
               <option value="smolvlm-256m">HuggingFace SmolVLM-256M-Instruct (167 MB + 99 MB mmproj — Vision VLM)</option>
+              <option value="smolvlm-500m">HuggingFace SmolVLM-500M-Instruct (417 MB + 104 MB mmproj — 500M VLM)</option>
             </optgroup>
             <optgroup label="Ultra-Fast Edge (105–323 MB)">
               <option value="smollm2-135m">SmolLM2-135M-Instruct Q4_K_M (105 MB — Ultra-Fast)</option>
@@ -235,16 +238,23 @@
               <option value="deepseek-r1-15b">DeepSeek-R1-Distill-Qwen-1.5B Q4_K_M (1.07 GB — CoT)</option>
               <option value="bitnet-2b">Microsoft BitNet-b1.58-2B-4T I2_S (1.18 GB — 1.58b)</option>
             </optgroup>
+            <optgroup label="Streaming WebGPU 1.7B–3.2B Class (&lt;64 MB Peak WASM RAM)">
+              <option value="exaone-24b-q2k">LG EXAONE-3.5-2.4B-Instruct Q2_K (1.05 GB — Streaming GPU)</option>
+              <option value="smollm3-3b-q2k">HuggingFace SmolLM3-3B Q2_K (1.20 GB — NoPE 3B GPU)</option>
+              <option value="qwen3-17b">Alibaba Qwen3-1.7B Q4_K_M (1.22 GB — Thinking GPU)</option>
+              <option value="llama-32-3b-q2k">Meta Llama-3.2-3B-Instruct Q2_K (1.30 GB — 3.2B GPU)</option>
+            </optgroup>
           </select>
         </div>
         <div id="preset-bench-chip" style="margin:-4px 0 8px;padding:6px 9px;border-radius:8px;background:rgba(52,211,153,0.08);border:1px solid rgba(52,211,153,0.35);font-family:var(--mono);font-size:11px;color:var(--emerald);line-height:1.45;">
           &#x2713; Loading verified benchmark ledger...
         </div>
         <div class="row">
-          <select id="engine-select" style="flex:1;min-width:170px;" title="Choose full-model inference backend">
-            <option value="auto">Engine: Auto (WebGPU Q4_32 &rarr; WASM)</option>
-            <option value="webgpu-q4">Engine: WebGPU Q4_32 (2&times; Less VRAM / Faster)</option>
-            <option value="webgpu-q8">Engine: WebGPU Q8_32 (Max Precision GPU)</option>
+          <select id="engine-select" style="flex:1;min-width:170px;" title="Choose full-model inference backend &amp; KV cache precision">
+            <option value="auto">Engine: Auto (Streaming WebGPU Q4_32 + Q8 KV 4K &rarr; WASM)</option>
+            <option value="webgpu-q4">Engine: Streaming WebGPU Q4_32 + Q8 KV (4K ctx, Lowest VRAM)</option>
+            <option value="webgpu-f32kv">Engine: Streaming WebGPU Q4_32 + F32 KV (Lossless KV)</option>
+            <option value="webgpu-q8">Engine: Streaming WebGPU Q8_32 + Q8 KV (Max Weight Precision)</option>
             <option value="wasm">Engine: WASM simd128 (CPU Only)</option>
           </select>
         </div>
@@ -301,12 +311,21 @@
       <div class="card" style="display:flex;flex-direction:column;">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
           <h2 style="margin:0;">2. Streaming Local Chat <span id="active-model-pill" style="font-family:var(--mono);font-size:12px;color:var(--emerald);font-weight:500;"></span></h2>
-          <div style="display:flex;gap:6px;align-items:center;">
-            <label style="font-size:11.5px;color:var(--muted);">Temp <input id="chat-temp" type="number" step="0.1" min="0" max="1.5" value="0.2" style="width:54px;padding:4px 5px;font-size:12px;" /></label>
-            <label style="font-size:11.5px;color:var(--muted);">Max <input id="chat-max" type="number" min="16" max="512" value="128" style="width:58px;padding:4px 5px;font-size:12px;" /></label>
+          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+            <select id="sys-preset" style="font-size:11px;padding:4px 6px;" title="System prompt persona">
+              <option value="default">Persona: Concise AI</option>
+              <option value="coder">Persona: Senior Coder</option>
+              <option value="json">Persona: Strict JSON</option>
+              <option value="research">Persona: Researcher</option>
+              <option value="vision">Persona: Vision Analyst</option>
+            </select>
+            <label style="font-size:11.5px;color:var(--muted);">Temp <input id="chat-temp" type="number" step="0.1" min="0" max="1.5" value="0.2" style="width:52px;padding:4px 5px;font-size:12px;" /></label>
+            <label style="font-size:11.5px;color:var(--muted);">Max <input id="chat-max" type="number" min="16" max="512" value="128" style="width:56px;padding:4px 5px;font-size:12px;" /></label>
             <label style="font-size:11px;color:var(--cyan);display:inline-flex;align-items:center;gap:4px;cursor:pointer;" title="Run multi-step local tool calling (calc, list_files, read_file, search_text, verify_tchain) in Browser Tab 1"><input id="agent-mode-toggle" type="checkbox" /> &#x1F916; Agent</label>
             <label style="font-size:11px;color:var(--emerald);display:inline-flex;align-items:center;gap:4px;cursor:pointer;" title="Automatically append a verified Ed25519 .tchain inference receipt to each reply"><input id="auto-sign-chain" type="checkbox" checked /> Sign .tchain</label>
-            <button class="btn" id="btn-chat-reset" style="padding:5px 9px;font-size:12px;">Reset KV</button>
+            <button class="btn" id="btn-export-md" style="padding:4px 7px;font-size:11px;" title="Export chat transcript as Markdown">Export MD</button>
+            <button class="btn" id="btn-export-json" style="padding:4px 7px;font-size:11px;" title="Export chat transcript + metadata as JSON">JSON</button>
+            <button class="btn" id="btn-chat-reset" style="padding:4px 8px;font-size:11.5px;">Reset KV</button>
           </div>
         </div>
         <div class="rag-bar" id="rag-bar">
@@ -326,10 +345,11 @@
           </div>
           <div class="rag-pills" id="rag-pills" style="display:none;"></div>
         </div>
-        <div class="vis-preview" id="vis-preview">
-          <img id="vis-thumb" alt="Attached vision image" />
+        <div class="vis-preview" id="vis-preview" style="flex-wrap:wrap;">
+          <div id="vis-thumbs" style="display:flex;gap:6px;align-items:center;"></div>
+          <img id="vis-thumb" alt="Attached vision image" style="display:none;" />
           <span id="vis-label" style="flex:1;">Image attached</span>
-          <button class="btn" id="btn-vis-clear" style="padding:3px 8px;font-size:11px;">Remove</button>
+          <button class="btn" id="btn-vis-clear" style="padding:3px 8px;font-size:11px;">Clear All</button>
         </div>
         <div id="cam-panel" style="display:none;align-items:center;gap:10px;padding:8px 10px;margin-bottom:8px;border-radius:10px;background:rgba(56,189,248,0.08);border:1px solid rgba(56,189,248,0.4);">
           <video id="cam-video" autoplay playsinline muted style="width:128px;height:96px;object-fit:cover;border-radius:8px;border:1px solid var(--border);background:#000;"></video>
@@ -495,8 +515,10 @@
         <label style="font-size:12px;color:var(--muted);flex:1;display:flex;align-items:center;gap:8px;">P2P Peer URL:
           <input id="chain-peer" type="text" value="http://127.0.0.1:8090" style="flex:1;min-width:220px;" />
         </label>
+        <button class="btn" id="btn-chain-inspect-mesh" disabled title="Query /chain/info, /chain/peers &amp; /chain/delta/0 from a running P2P node">Inspect Mesh &amp; Peers</button>
         <button class="btn" id="btn-chain-sync" disabled>Sync &amp; Verify from Peer</button>
       </div>
+      <div id="mesh-panel" style="display:none;margin:8px 0;padding:10px;border-radius:10px;background:var(--bg);border:1px solid var(--border);font-family:var(--mono);font-size:11.5px;"></div>
       <div class="kpis" id="chain-kpis" style="display:none;">
         <div class="kpi"><div class="k">Audit Status</div><div class="v good" id="ck-status">--</div></div>
         <div class="kpi"><div class="k">Blocks</div><div class="v cyan" id="ck-blocks">--</div></div>
@@ -510,6 +532,50 @@
         <input type="file" id="chain-file" accept=".tchain" style="display:none;" />
       </div>
       <pre class="out" id="chain-out">Click "Mine Signed .tchain" to mine a live SHA-256 + Ed25519 + Merkle model blockchain in WASM, or sync from a running `bitnet-tryte chain serve` peer.</pre>
+    </div>
+  </section>
+
+  <!-- TAB 5: Side-by-Side Local Model Arena -->
+  <section id="pane-arena" class="pane">
+    <div class="card">
+      <h2>Side-by-Side Local Model Arena (Zero Servers · Ed25519 Verified Receipts)</h2>
+      <p class="desc">
+        Compare any two browser models head-to-head on the exact same prompt inside your browser tab (Streaming WebGPU <code>Q4_32 + Q8 KV</code> or WASM <code>simd128</code>), measuring exact load time, decode tok/s, VRAM/RAM, and cryptographic <code>.tchain</code> receipts!
+      </p>
+      <div class="row">
+        <label style="font-size:12px;color:var(--muted);flex:1;min-width:220px;">Model A:
+          <select id="arena-model-a" style="width:100%;margin-top:4px;"></select>
+        </label>
+        <label style="font-size:12px;color:var(--muted);flex:1;min-width:220px;">Model B:
+          <select id="arena-model-b" style="width:100%;margin-top:4px;"></select>
+        </label>
+        <label style="font-size:12px;color:var(--muted);">Max Tokens:
+          <input id="arena-max" type="number" min="16" max="256" value="64" style="width:70px;margin-top:4px;display:block;" />
+        </label>
+      </div>
+      <div class="row">
+        <input id="arena-prompt" type="text" value="What is the capital of France, and why is it famous? Answer in two concise sentences." style="flex:1;min-width:240px;" />
+        <button class="btn primary" id="btn-arena-run" disabled>Run Arena Battle</button>
+      </div>
+      <div id="arena-status" style="font-family:var(--mono);font-size:12px;color:var(--cyan);margin:6px 0 10px;">Select two models and click "Run Arena Battle".</div>
+      <div class="grid">
+        <div class="card" style="background:var(--bg);">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+            <b id="arena-title-a" style="color:var(--cyan);font-family:var(--mono);">Model A</b>
+            <span id="arena-stats-a" style="font-family:var(--mono);font-size:11px;color:var(--emerald);">--</span>
+          </div>
+          <div id="arena-out-a" style="min-height:130px;font-size:13px;line-height:1.5;color:var(--text);white-space:pre-wrap;">Waiting for battle...</div>
+          <div id="arena-rcpt-a" style="margin-top:8px;font-family:var(--mono);font-size:10.5px;color:var(--emerald);"></div>
+        </div>
+        <div class="card" style="background:var(--bg);">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+            <b id="arena-title-b" style="color:#c4b5fd;font-family:var(--mono);">Model B</b>
+            <span id="arena-stats-b" style="font-family:var(--mono);font-size:11px;color:var(--emerald);">--</span>
+          </div>
+          <div id="arena-out-b" style="min-height:130px;font-size:13px;line-height:1.5;color:var(--text);white-space:pre-wrap;">Waiting for battle...</div>
+          <div id="arena-rcpt-b" style="margin-top:8px;font-family:var(--mono);font-size:10.5px;color:var(--emerald);"></div>
+        </div>
+      </div>
     </div>
   </section>
 </div>
@@ -535,7 +601,29 @@
   const ragDocTextMap = new Map();
   let ragEmbedDim = 0;
   let activeVisionLoaded = false;
-  let pendingVision = null; // { name, width, height, rgbBytes, dataUrl }
+  let pendingVisionList = []; // Array<{ name, width, height, rgbBytes, dataUrl }>
+  let arenaHook = null; // { onLoaded, onToken, onDone, onError }
+  const SYS_PROMPTS = {
+    default: 'You are a helpful, concise AI assistant.',
+    coder: 'You are a senior systems engineer (Rust, Python, TypeScript). Provide concise, idiomatic, bug-free code with brief explanations.',
+    json: 'You are a strict data serializer. Respond ONLY with valid compact JSON (no markdown fences, no prose).',
+    research: 'You are a precise technical researcher. Answer clearly, cite facts accurately, and state uncertainties explicitly.',
+    vision: 'You are an accurate visual analyst. Describe concrete objects, colors, layout, and text clearly and concisely.',
+  };
+  const CHAT_STORAGE_KEY = 'bitnet-tryte-chat-v1';
+  function saveChatHistoryLocal() {
+    try {
+      localStorage.setItem(CHAT_STORAGE_KEY, JSON.stringify({ model: activeModelIdStr, turns: chatHistory.slice(-30) }));
+    } catch (_) {}
+  }
+  function loadSavedChatTurns(modelId) {
+    try {
+      const raw = localStorage.getItem(CHAT_STORAGE_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return (parsed && parsed.model === modelId && Array.isArray(parsed.turns)) ? parsed.turns : [];
+    } catch (_) { return []; }
+  }
   let embedReqSeq = 1;
   const embedPending = new Map();
   let agentReqSeq = 1;
@@ -1106,6 +1194,18 @@
 
   function showGgufSummary(s, modelInfo) {
     $('gguf-kpis').style.display = 'grid';
+    if (!s && modelInfo) {
+      $('gk-arch').textContent = modelInfo.arch || '--';
+      $('gk-layers').textContent = String(modelInfo.layers || '--');
+      $('gk-vocab').textContent = (modelInfo.vocab_size || 0).toLocaleString();
+      $('gk-size').textContent = `${((modelInfo.tmac_kb || 0) / 1024).toFixed(1)} MB`;
+      $('gguf-info').textContent = [
+        `Streamed GGUF -> WebGPU (< 64 MB peak WASM RAM!)`,
+        `name=${modelInfo.name || ''} | arch=${modelInfo.arch} | layers=${modelInfo.layers} | d=${modelInfo.d_model} | heads=${modelInfo.n_heads}/${modelInfo.n_kv_heads} | vocab=${(modelInfo.vocab_size || 0).toLocaleString()}`,
+      ].join('\n');
+      return;
+    }
+    if (!s) return;
     $('gk-arch').textContent = s.arch;
     $('gk-layers').textContent = modelInfo ? String(modelInfo.layers) : String(s.tensor_count);
     $('gk-vocab').textContent = s.vocab_size.toLocaleString();
@@ -1131,8 +1231,13 @@
         $('btn-load-hf').disabled = false;
         $('btn-voice-mic').disabled = false;
         $('btn-voice-wav').disabled = false;
+        if ($('btn-arena-run')) $('btn-arena-run').disabled = false;
+        if ($('btn-chain-inspect-mesh')) $('btn-chain-inspect-mesh').disabled = false;
+        if ($('coi-status')) {
+          $('coi-status').textContent = m.coi ? `Isolated (${m.cores || 1}T SAB ✓)` : `Standard (${m.cores || 1}C)`;
+        }
         if (m.webgpu && m.webgpu.available) {
-          $('gpu-status').textContent = `Full-Model WGSL Ready (${m.webgpu.adapterName || 'GPU'})`;
+          $('gpu-status').textContent = `Streaming WGSL Ready (${m.webgpu.adapterName || 'GPU'})`;
         }
       } else if (m.type === 'whisper_ready') {
         $('prog-wrap').style.display = 'none';
@@ -1199,8 +1304,9 @@
         activeModelIsDemo = (m.id === 'demo-tq1');
         activeModelIdStr = m.id || m.label || 'browser-model';
         activeVisionLoaded = !!(m.vision && m.vision.ok);
-        pendingVision = null;
+        pendingVisionList = [];
         $('vis-preview').style.display = 'none';
+        if ($('vis-thumbs')) $('vis-thumbs').innerHTML = '';
         $('btn-vis-add').disabled = !activeVisionLoaded;
         $('btn-vis-cam').disabled = !activeVisionLoaded;
         $('btn-vis-sample').style.display = activeVisionLoaded ? 'inline-block' : 'none';
@@ -1213,17 +1319,19 @@
         showGgufSummary(m.model.summary, m.model);
         const isGpu = m.backend === 'webgpu';
         const qTag = m.quantLabel || 'Q4_32';
+        const kvTag = m.kvLabel || (isGpu ? 'Q8' : 'Q8');
+        const stTag = m.streamLoaded ? ' · Streamed' : '';
         const visTag = activeVisionLoaded
           ? (m.vision && m.vision.gpuAccelerated ? ' + WebGPU SigLIP' : ' + SigLIP Vision')
           : '';
-        const backendBadge = isGpu ? `WebGPU ${qTag}${visTag}` : `WASM simd128${visTag}`;
+        const backendBadge = isGpu ? `WebGPU ${qTag} · ${kvTag} KV${stTag}${visTag}` : `WASM simd128${visTag}`;
         $('active-model-pill').textContent = `· ${m.label} [${backendBadge}]`;
         $('chat-input').disabled = false;
         $('btn-chat-send').disabled = false;
         $('chat-box').innerHTML = '';
         const srcTag = m.fromCache ? 'from cache' : 'downloaded + cached';
         const memSummary = isGpu
-          ? `${(m.vramBytes / 1048576).toFixed(1)} MB GPU VRAM (${qTag}), F32 KV`
+          ? `${(m.vramBytes / 1048576).toFixed(1)} MB GPU VRAM (${qTag}, ${kvTag} KV, ${m.maxSeq || 4096} ctx)`
           : `${((m.model.tmac_kb + m.model.emb_kb) / 1024).toFixed(1)} MB WASM RAM, Q8 KV`;
         const fbNote = m.fallbackReason ? ` (WebGPU fallback: ${m.fallbackReason})` : '';
         const vGpuNote = (m.vision && m.vision.gpuAccelerated)
@@ -1231,6 +1339,20 @@
           : '';
         const vNote = activeVisionLoaded ? ` · mmproj loaded (${m.vision.image_size}×${m.vision.image_size} -> 64 visual tokens${vGpuNote})` : '';
         appendMsg('sys', `Ready [${backendBadge}]: ${m.label} (${srcTag}, loaded in ${(m.loadMs / 1000).toFixed(2)} s, ${memSummary})${vNote}${fbNote}.`);
+        if (!arenaHook && !activeModelIsDemo) {
+          const prevTurns = loadSavedChatTurns(activeModelIdStr);
+          if (prevTurns.length) {
+            chatHistory = prevTurns;
+            appendMsg('sys', `Restored ${prevTurns.length} saved turn(s) from local browser history (click Reset KV to start fresh).`);
+            for (const [pu, pa] of prevTurns) {
+              appendMsg('user', pu);
+              appendMsg('assistant', pa);
+            }
+          }
+        }
+        if (arenaHook && arenaHook.onLoaded) {
+          arenaHook.onLoaded(m);
+        }
       } else if (m.type === 'chain_embedded') {
         activeChainBytes = new Uint8Array(m.chainBytes);
         mainChainSynced = false;
@@ -1247,6 +1369,10 @@
         const bTag = m.backend === 'webgpu' ? 'WebGPU' : 'WASM';
         $('chat-telemetry').textContent = `[${bTag}] Prefill ${m.new_prefill} tok (reused ${m.kv_reused} KV) in ${m.prefillMs.toFixed(0)} ms... streaming tokens`;
       } else if (m.type === 'token') {
+        if (arenaHook && arenaHook.onToken) {
+          arenaHook.onToken(m);
+          return;
+        }
         activeAssistantText += m.token;
         if (activeAssistantBodyEl) {
           activeAssistantBodyEl.innerHTML = renderMarkdown(activeAssistantText);
@@ -1256,12 +1382,17 @@
         const kvLabel = m.backend === 'webgpu' ? 'GPU KV' : 'Q8 KV';
         $('chat-telemetry').textContent = `[${bTag}] Streaming: ${m.generated} tok | ${m.decodeTps.toFixed(1)} tok/s | ${kvLabel} ${(m.kvBytes / 1024).toFixed(1)} KB`;
       } else if (m.type === 'done') {
+        if (arenaHook && arenaHook.onDone) {
+          arenaHook.onDone(m);
+          return;
+        }
         $('btn-chat-send').disabled = false;
         $('btn-chat-stop').style.display = 'none';
         $('btn-load-preset').disabled = false;
         const finalReply = activeAssistantText.trim();
         if (finalReply && !activeModelIsDemo) {
           chatHistory.push([lastUserPrompt, finalReply]);
+          saveChatHistoryLocal();
         }
         if (finalReply && (($('tts-mode-toggle') && $('tts-mode-toggle').checked) || ($('voice-loop-toggle') && $('voice-loop-toggle').checked)) && 'speechSynthesis' in window) {
           try {
@@ -1331,6 +1462,7 @@
       } else if (m.type === 'cache_cleared') {
         updateCacheLabel(m.cachedKeys);
       } else if (m.type === 'error') {
+        if (arenaHook && arenaHook.onError) { arenaHook.onError(m.error); }
         for (const [, p] of embedPending.entries()) p.reject(new Error(m.error));
         embedPending.clear();
         for (const [, p] of agentPending.entries()) p.reject(new Error(m.error));
@@ -1496,7 +1628,30 @@
     if (docs.length) await indexRagDocuments(docs);
   });
 
-  // Multimodal Vision Image Attachment (canvas RGBA -> RGB512 for SmolVLM mmproj!)
+  // Multimodal Multi-Image Vision Attachment (up to 4 images -> RGB512 for SmolVLM / Gemma-3 mmproj!)
+  function renderPendingVisionBar() {
+    const bar = $('vis-preview');
+    const strip = $('vis-thumbs');
+    if (!pendingVisionList.length) {
+      bar.style.display = 'none';
+      if (strip) strip.innerHTML = '';
+      return;
+    }
+    bar.style.display = 'flex';
+    if (strip) {
+      strip.innerHTML = pendingVisionList.map((v, idx) =>
+        `<img src="${v.dataUrl}" title="${v.name} (click to remove)" data-vidx="${idx}" style="width:44px;height:44px;object-fit:cover;border-radius:6px;border:1px solid var(--cyan);cursor:pointer;" />`
+      ).join('');
+      strip.querySelectorAll('img').forEach((im) => {
+        im.addEventListener('click', () => {
+          pendingVisionList.splice(Number(im.dataset.vidx), 1);
+          renderPendingVisionBar();
+        });
+      });
+    }
+    const names = pendingVisionList.map((v) => v.name).join(', ');
+    $('vis-label').textContent = `📷 ${pendingVisionList.length} image(s) attached (${names}) — click + Img/Cam to add up to 4!`;
+  }
   function attachCanvasAsVisionImage(canvas, name) {
     const ctx = canvas.getContext('2d');
     const rgba = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
@@ -1507,10 +1662,9 @@
       rgb[j + 2] = rgba[i + 2];
     }
     const dataUrl = canvas.toDataURL('image/png');
-    pendingVision = { name, width: canvas.width, height: canvas.height, rgbBytes: rgb, dataUrl };
-    $('vis-thumb').src = dataUrl;
-    $('vis-label').textContent = `📷 ${name} (${canvas.width}×${canvas.height}) attached — ask SmolVLM anything about it!`;
-    $('vis-preview').style.display = 'flex';
+    if (pendingVisionList.length >= 4) pendingVisionList.shift();
+    pendingVisionList.push({ name, width: canvas.width, height: canvas.height, rgbBytes: rgb, dataUrl });
+    renderPendingVisionBar();
   }
   $('btn-vis-add').addEventListener('click', () => $('vis-file-input').click());
   $('vis-file-input').addEventListener('change', (e) => {
@@ -1542,8 +1696,8 @@
     if (!$('chat-input').value) $('chat-input').value = 'Describe the objects and colors in this image in one sentence.';
   });
   $('btn-vis-clear').addEventListener('click', () => {
-    pendingVision = null;
-    $('vis-preview').style.display = 'none';
+    pendingVisionList = [];
+    renderPendingVisionBar();
   });
 
   // Live Webcam Snapshot for SmolVLM Vision (100% local getUserMedia -> 512x512 canvas)
@@ -1677,40 +1831,50 @@
     $('chat-input').value = '';
 
     // 1. In-Browser Autonomous Agent Mode
-    if ($('agent-mode-toggle') && $('agent-mode-toggle').checked && !pendingVision) {
+    if ($('agent-mode-toggle') && $('agent-mode-toggle').checked && !pendingVisionList.length) {
       await runBrowserAgent(prompt);
       return;
     }
 
-    // 2. Multimodal Vision Chat (SmolVLM-256M + SigLIP mmproj)
-    if (pendingVision && activeVisionLoaded) {
-      const vis = pendingVision;
-      pendingVision = null;
-      $('vis-preview').style.display = 'none';
-      lastUserPrompt = `[Image: ${vis.name}] ${prompt}`;
+    // 2. Multimodal Multi-Image Vision Chat (SmolVLM-256M/500M + SigLIP mmproj)
+    if (pendingVisionList.length && activeVisionLoaded) {
+      const visList = pendingVisionList.slice();
+      pendingVisionList = [];
+      renderPendingVisionBar();
+      const names = visList.map((v) => v.name).join(', ');
+      lastUserPrompt = `[Image(${visList.length}): ${names}] ${prompt}`;
       const uDiv = appendMsg('user', prompt);
-      const thumb = document.createElement('img');
-      thumb.src = vis.dataUrl;
-      thumb.style.cssText = 'display:block;max-width:160px;border-radius:8px;margin-top:6px;border:1px solid var(--border);';
-      uDiv.appendChild(thumb);
+      const row = document.createElement('div');
+      row.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;';
+      for (const v of visList) {
+        const thumb = document.createElement('img');
+        thumb.src = v.dataUrl;
+        thumb.style.cssText = 'display:block;max-width:130px;border-radius:8px;border:1px solid var(--border);';
+        row.appendChild(thumb);
+      }
+      uDiv.appendChild(row);
       $('btn-chat-send').disabled = true;
       $('btn-load-preset').disabled = true;
       $('btn-chat-stop').style.display = 'inline-block';
-      $('chat-telemetry').textContent = 'Encoding image via SigLIP mmproj (512×512 -> 64 visual tokens)...';
+      $('chat-telemetry').textContent = `Encoding ${visList.length} image(s) via SigLIP mmproj...`;
       activeAssistantText = '';
       activeAssistantEl = appendMsg('assistant', '...');
       activeAssistantBodyEl = activeAssistantEl._bodyEl;
-      const copyBuf = vis.rgbBytes.slice().buffer;
+      const imagesPayload = [];
+      const transfers = [];
+      for (const v of visList) {
+        const buf = v.rgbBytes.slice().buffer;
+        imagesPayload.push({ rgbBytes: buf, width: v.width, height: v.height });
+        transfers.push(buf);
+      }
       worker.postMessage({
         type: 'vision_chat',
-        rgbBytes: copyBuf,
-        width: vis.width,
-        height: vis.height,
+        images: imagesPayload,
         user: prompt,
         maxTokens: parseInt($('chat-max').value, 10) || 96,
         temp: parseFloat($('chat-temp').value) || 0.0,
         seed: 42,
-      }, [copyBuf]);
+      }, transfers);
       return;
     }
 
@@ -1721,7 +1885,8 @@
     $('btn-chat-stop').style.display = 'inline-block';
 
     let finalUserPrompt = prompt;
-    let sysPrompt = 'You are a helpful, concise AI assistant.';
+    const presetKey = ($('sys-preset') && $('sys-preset').value) || 'default';
+    let sysPrompt = SYS_PROMPTS[presetKey] || SYS_PROMPTS.default;
     lastRagCitations = [];
     if (ragChunks.length && !activeModelIsDemo) {
       try {
@@ -2274,13 +2439,14 @@
     const id = $('preset-select').value;
     const m = (verifiedBenchData.browser_models || []).find((x) => x.id === id);
     if (!m) {
-      el.textContent = '✓ All 24/24 browser presets & 17/17 GGUF dtypes verified in WASM.';
+      el.textContent = '✓ All 29/29 browser presets & 17/17 GGUF dtypes verified in WASM + Streaming WebGPU.';
       return;
     }
-    const q4 = m.gpu_q4_stage_ok ? 'Q4_32 GPU ✓' : 'WASM';
+    const q4 = m.stream_peak_wasm_mb ? `Stream Q4_32 (${m.stream_peak_wasm_mb} MB WASM) ✓` : (m.gpu_q4_stage_ok ? 'Q4_32 GPU ✓' : 'WASM');
+    const wasmMetric = m.wasm_decode_tps != null ? `WASM <b>${m.wasm_decode_tps} tok/s</b>` : `Stream <b>${m.stream_peak_wasm_mb} MB</b> peak`;
     const vis = m.vision_ok ? ' · SigLIP Vision ✓' : '';
     const outSnip = (m.verified_output || '').slice(0, 56);
-    el.innerHTML = `<span style="color:var(--emerald);font-weight:700;">&#x2713; VERIFIED</span> <b>${m.arch}</b> (${m.layers}L, ${m.size_mib} MiB) &middot; WASM <b>${m.wasm_decode_tps} tok/s</b> &middot; Native <b>${m.native_decode_tps} tok/s</b> &middot; ${q4}${vis}<br><span style="color:var(--muted);">Output: "${outSnip.replace(/</g, '&lt;')}"</span>`;
+    el.innerHTML = `<span style="color:var(--emerald);font-weight:700;">&#x2713; VERIFIED</span> <b>${m.arch}</b> (${m.layers}L, ${m.size_mib} MiB) &middot; ${wasmMetric} &middot; Native <b>${m.native_decode_tps} tok/s</b> &middot; ${q4}${vis}<br><span style="color:var(--muted);">Output: "${outSnip.replace(/</g, '&lt;')}"</span>`;
   }
 
   function renderVerifiedBenchTable() {
@@ -2292,13 +2458,15 @@
     );
     tbody.innerHTML = rows.map((m) => {
       const snip = (m.verified_output || '').slice(0, 46).replace(/</g, '&lt;');
+      const wasmCell = m.wasm_decode_tps != null ? `${m.wasm_decode_tps} tok/s` : `Stream (${m.stream_peak_wasm_mb} MB)`;
+      const gpuCell = m.stream_peak_wasm_mb ? '&#x2713; Stream Q4_32' : (m.gpu_q4_stage_ok ? '&#x2713; Q4_32' : '--');
       return `<tr style="border-bottom:1px solid rgba(36,48,73,0.6);">
         <td style="padding:7px 10px;"><b style="color:var(--text);">${m.id}</b><div style="font-size:10px;color:var(--muted);">${m.layers}L · d=${m.d_model}</div></td>
         <td style="padding:7px 8px;color:var(--cyan);">${m.arch}</td>
         <td style="padding:7px 8px;">${m.size_mib} MiB</td>
-        <td style="padding:7px 8px;color:var(--emerald);font-weight:700;">${m.wasm_decode_tps} tok/s</td>
+        <td style="padding:7px 8px;color:var(--emerald);font-weight:700;">${wasmCell}</td>
         <td style="padding:7px 8px;color:var(--cyan);font-weight:700;">${m.native_decode_tps} tok/s</td>
-        <td style="padding:7px 8px;color:var(--emerald);">${m.gpu_q4_stage_ok ? '&#x2713; Q4_32' : '--'}</td>
+        <td style="padding:7px 8px;color:var(--emerald);">${gpuCell}</td>
         <td style="padding:7px 8px;color:var(--muted);max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${(m.verified_output || '').replace(/"/g, '&quot;')}">${snip}</td>
         <td style="padding:7px 8px;"><button class="btn vb-load-btn" data-preset="${m.id}" style="padding:3px 7px;font-size:10.5px;border-color:var(--emerald);color:var(--emerald);">&#x2713; Load</button></td>
       </tr>`;
@@ -2339,6 +2507,165 @@
 
   $('preset-select').addEventListener('change', renderPresetBenchChip);
   if ($('vb-filter')) $('vb-filter').addEventListener('input', renderVerifiedBenchTable);
+
+  // Export chat history (Markdown / JSON) + clear persisted history on Reset KV
+  function triggerTextDownload(filename, content, mime) {
+    const blob = new Blob([content], { type: mime });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = filename;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }
+  if ($('btn-export-md')) {
+    $('btn-export-md').addEventListener('click', () => {
+      const md = [`# bitnet-tryte Chat Transcript (${activeModelIdStr || 'local'})`, ''];
+      for (const [u, a] of chatHistory) {
+        md.push(`## User\n${u}\n\n## Assistant\n${a}\n`);
+      }
+      triggerTextDownload(`bitnet-tryte-chat-${Date.now()}.md`, md.join('\n'), 'text/markdown');
+    });
+  }
+  if ($('btn-export-json')) {
+    $('btn-export-json').addEventListener('click', () => {
+      const obj = {
+        exported_at: new Date().toISOString(),
+        version: '0.21.0',
+        model: activeModelIdStr || 'local',
+        turns: chatHistory.map(([user, assistant]) => ({ user, assistant })),
+      };
+      triggerTextDownload(`bitnet-tryte-chat-${Date.now()}.json`, JSON.stringify(obj, null, 2), 'application/json');
+    });
+  }
+  if ($('btn-chat-reset')) {
+    $('btn-chat-reset').addEventListener('click', () => {
+      try { localStorage.removeItem(CHAT_STORAGE_KEY); } catch (_) {}
+    });
+  }
+
+  // Tab 4 Live P2P Mesh & Delta Inspector
+  if ($('btn-chain-inspect-mesh')) {
+    $('btn-chain-inspect-mesh').addEventListener('click', async () => {
+      const peer = ($('chain-peer').value || '').trim().replace(/\/+$/, '');
+      if (!peer) return;
+      const panel = $('mesh-panel');
+      panel.style.display = 'block';
+      panel.textContent = `Querying P2P Mesh node ${peer} (/chain/info, /chain/peers, /chain/delta/0)...`;
+      try {
+        const [infoR, peersR, deltaR] = await Promise.all([
+          fetch(`${peer}/chain/info`, { mode: 'cors' }).then((r) => r.json()),
+          fetch(`${peer}/chain/peers`, { mode: 'cors' }).then((r) => r.json()).catch(() => ({ peers: [] })),
+          fetch(`${peer}/chain/delta/0`, { mode: 'cors' }).then((r) => r.json()).catch(() => null),
+        ]);
+        const modelsHtml = (infoR.models || []).map((m) =>
+          `<div style="margin-top:4px;">&#x2713; <b>${escapeHtml(m.model_id)}</b> (${m.arch}, ${(m.bytes / 1048576).toFixed(2)} MB, ${m.shards} shards, Ed25519=${m.signed}) · root=<code>${escapeHtml((m.merkle_root || '').slice(0, 16))}..</code></div>`
+        ).join('') || '<div style="color:var(--muted);">No embedded models on node.</div>';
+        const peersList = (peersR.peers || []).length ? peersR.peers.join(', ') : 'none announced yet';
+        panel.innerHTML = `<div style="color:var(--emerald);font-weight:700;">Mesh Node Online: ${escapeHtml(peer)} (v${escapeHtml(infoR.version || '?')}, ${infoR.blocks} blocks, valid=${infoR.valid}, tip=${escapeHtml((infoR.tip_hash || '').slice(0, 16))}..)</div>`
+          + `<div style="margin-top:4px;color:var(--cyan);">Known Gossip Peers (${(peersR.peers || []).length}): ${escapeHtml(peersList)}</div>`
+          + (deltaR ? `<div style="margin-top:2px;color:var(--muted);">Delta 0&rarr;${deltaR.to}: ${deltaR.blocks_available} blocks · ${(deltaR.delta_models || []).length} models · ${deltaR.delta_receipts} receipts</div>` : '')
+          + modelsHtml;
+      } catch (err) {
+        panel.innerHTML = `<span style="color:var(--rose);">Mesh query failed (${escapeHtml(peer)}): ${escapeHtml(err.message)}</span><br><span style="color:var(--muted);">Launch a local node: <code>bitnet-tryte chain serve demo.tchain --port 8090</code></span>`;
+      }
+    });
+  }
+
+  // Tab 5 Side-by-Side Local Model Arena
+  function populateArenaSelectors() {
+    const src = $('preset-select');
+    const selA = $('arena-model-a');
+    const selB = $('arena-model-b');
+    if (!src || !selA || !selB) return;
+    selA.innerHTML = src.innerHTML;
+    selB.innerHTML = src.innerHTML;
+    selA.value = 'smollm2-135m';
+    selB.value = 'gemma-3-270m';
+  }
+  populateArenaSelectors();
+
+  function runSingleArenaModel(presetId, prompt, maxTokens, outEl, statsEl, rcptEl, titleEl) {
+    return new Promise((resolve, reject) => {
+      let text = '';
+      let loadMs = 0;
+      let backend = 'wasm';
+      titleEl.textContent = presetId;
+      outEl.textContent = `Loading ${presetId}...`;
+      statsEl.textContent = 'loading...';
+      rcptEl.textContent = '';
+      arenaHook = {
+        onLoaded: (m) => {
+          loadMs = m.loadMs || 0;
+          backend = m.backend === 'webgpu' ? `WebGPU ${m.quantLabel || 'Q4_32'}` : 'WASM simd128';
+          outEl.textContent = '';
+          statsEl.textContent = `[${backend}] loaded in ${(loadMs / 1000).toFixed(1)}s · generating...`;
+          worker.postMessage({
+            type: 'chat',
+            system: 'You are a helpful, concise AI assistant.',
+            history: [],
+            user: prompt,
+            rawPrompt: false,
+            maxTokens,
+            temp: 0.0,
+            seed: 42,
+          });
+        },
+        onToken: (m) => {
+          text += m.token;
+          outEl.textContent = text;
+          statsEl.textContent = `[${backend}] ${m.generated} tok · ${m.decodeTps.toFixed(1)} tok/s`;
+        },
+        onDone: (m) => {
+          const finalText = text.trim();
+          outEl.textContent = finalText || '(empty reply)';
+          statsEl.textContent = `[${backend}] ${m.decodeTps.toFixed(1)} tok/s · ${m.generated} tok · load ${(loadMs / 1000).toFixed(1)}s`;
+          if (wasm && finalText) {
+            const rep = signReplyIntoChain(presetId, prompt, finalText, 16, m.generated || 1);
+            const rcpt = rep && rep.receipts && rep.receipts.length ? rep.receipts[rep.receipts.length - 1] : null;
+            if (rcpt && rep.valid) {
+              rcptEl.textContent = `⛓ Receipt #${rcpt.height} · out=${rcpt.output_sha256.slice(0, 12)}.. ✓Ed25519`;
+            }
+          }
+          arenaHook = null;
+          resolve({ presetId, text: finalText, decodeTps: m.decodeTps || 0, loadMs, backend });
+        },
+        onError: (err) => {
+          arenaHook = null;
+          reject(new Error(err));
+        },
+      };
+      worker.postMessage({ type: 'load_preset', id: presetId, engine: $('engine-select').value });
+    });
+  }
+
+  if ($('btn-arena-run')) {
+    $('btn-arena-run').addEventListener('click', async () => {
+      const idA = $('arena-model-a').value;
+      const idB = $('arena-model-b').value;
+      const prompt = ($('arena-prompt').value || '').trim();
+      const maxTokens = Math.min(256, Math.max(16, parseInt($('arena-max').value, 10) || 64));
+      if (!prompt || !worker) return;
+      $('btn-arena-run').disabled = true;
+      $('arena-status').textContent = `Round 1/2: Running ${idA}...`;
+      try {
+        const resA = await runSingleArenaModel(idA, prompt, maxTokens, $('arena-out-a'), $('arena-stats-a'), $('arena-rcpt-a'), $('arena-title-a'));
+        $('arena-status').textContent = `Round 2/2: Running ${idB}...`;
+        const resB = await runSingleArenaModel(idB, prompt, maxTokens, $('arena-out-b'), $('arena-stats-b'), $('arena-rcpt-b'), $('arena-title-b'));
+        const faster = resA.decodeTps >= resB.decodeTps ? `${idA} (${resA.decodeTps.toFixed(1)} vs ${resB.decodeTps.toFixed(1)} tok/s)` : `${idB} (${resB.decodeTps.toFixed(1)} vs ${resA.decodeTps.toFixed(1)} tok/s)`;
+        $('arena-status').textContent = `✓ Arena Complete! Faster decode: ${faster} · Both replies Ed25519-signed into .tchain.`;
+      } catch (err) {
+        $('arena-status').textContent = `Arena error: ${err.message}`;
+      } finally {
+        arenaHook = null;
+        $('btn-arena-run').disabled = false;
+      }
+    });
+  }
+
+  // Register COOP/COEP Service Worker on HTTPS (GitHub Pages) so SharedArrayBuffer activates cleanly
+  if ('serviceWorker' in navigator && location.protocol === 'https:') {
+    navigator.serviceWorker.register('./coi-serviceworker.js').catch(() => {});
+  }
 
   initWasm();
   initWorker();
