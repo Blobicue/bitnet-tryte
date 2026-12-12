@@ -35,7 +35,7 @@ impl MeshNodeState {
     }
 }
 
-fn build_chain_info_json(chain: &ModelChain) -> String {
+pub fn build_chain_info_json(chain: &ModelChain) -> String {
     let rep = chain.verify();
     let models = chain.list_models();
     let receipts = chain.list_receipts();
@@ -335,11 +335,11 @@ fn parse_http_url(url: &str) -> io::Result<(String, u16, String)> {
     Ok((host, port, path.to_string()))
 }
 
-fn http_get_bytes(url: &str) -> io::Result<Vec<u8>> {
+fn http_get_bytes_with_timeout(url: &str, timeout_secs: u64) -> io::Result<Vec<u8>> {
     if url.starts_with("https://") {
         let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
         let out = std::process::Command::new(curl_bin)
-            .args(["-sSL", "--fail", url])
+            .args(["-sSL", "--fail", "--max-time", &timeout_secs.to_string(), url])
             .output()?;
         if !out.status.success() {
             return Err(io::Error::new(io::ErrorKind::Other, format!("HTTPS GET failed: {url}")));
@@ -348,7 +348,8 @@ fn http_get_bytes(url: &str) -> io::Result<Vec<u8>> {
     }
     let (host, port, path) = parse_http_url(url)?;
     let mut stream = TcpStream::connect((host.as_str(), port))?;
-    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    stream.set_read_timeout(Some(Duration::from_secs(timeout_secs)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(timeout_secs)))?;
     let req = format!(
         "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nUser-Agent: bitnet-tryte\r\n\r\n"
     );
@@ -372,6 +373,70 @@ fn http_get_bytes(url: &str) -> io::Result<Vec<u8>> {
     Ok(raw[hdr_end + 4..].to_vec())
 }
 
+fn http_get_bytes(url: &str) -> io::Result<Vec<u8>> {
+    http_get_bytes_with_timeout(url, 30)
+}
+
+#[derive(Debug, Clone)]
+pub struct PeerStatus {
+    pub url: String,
+    pub online: bool,
+    pub blocks: usize,
+    pub tip_hash: String,
+    pub valid: bool,
+    pub signed_models: usize,
+    pub signed_receipts: usize,
+    pub latency_ms: f64,
+    pub error: Option<String>,
+}
+
+/// Probe a remote `.tchain` mesh peer (`GET /chain/info`) with a short timeout.
+pub fn probe_peer_status(peer_url: &str) -> PeerStatus {
+    let base = peer_url.trim().trim_end_matches('/').to_string();
+    let t0 = std::time::Instant::now();
+    match http_get_bytes_with_timeout(&format!("{base}/chain/info"), 4) {
+        Ok(bytes) => {
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let text = String::from_utf8_lossy(&bytes);
+            match parse_json(&text) {
+                Ok(v) => PeerStatus {
+                    url: base,
+                    online: true,
+                    blocks: v.get("blocks").and_then(|x| x.as_f64()).unwrap_or(0.0) as usize,
+                    tip_hash: v.get("tip_hash").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    valid: v.get("valid").and_then(|x| x.as_bool()).unwrap_or(false),
+                    signed_models: v.get("signed_models").and_then(|x| x.as_f64()).unwrap_or(0.0) as usize,
+                    signed_receipts: v.get("signed_receipts").and_then(|x| x.as_f64()).unwrap_or(0.0) as usize,
+                    latency_ms: ms,
+                    error: None,
+                },
+                Err(e) => PeerStatus {
+                    url: base,
+                    online: false,
+                    blocks: 0,
+                    tip_hash: String::new(),
+                    valid: false,
+                    signed_models: 0,
+                    signed_receipts: 0,
+                    latency_ms: ms,
+                    error: Some(format!("invalid JSON: {e}")),
+                },
+            }
+        }
+        Err(e) => PeerStatus {
+            url: base,
+            online: false,
+            blocks: 0,
+            tip_hash: String::new(),
+            valid: false,
+            signed_models: 0,
+            signed_receipts: 0,
+            latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            error: Some(e.to_string()),
+        },
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SyncReport {
     pub local_before: usize,
@@ -383,10 +448,12 @@ pub struct SyncReport {
 }
 
 /// Incrementally sync a local `.tchain` file from a peer HTTP/HTTPS `.tchain` node,
-/// verifying every downloaded block's PoW, SHA-256 chain links, Merkle roots, and Ed25519 signatures.
-pub fn sync_chain_from_peer<F: FnMut(usize, usize)>(
+/// verifying every downloaded block's PoW, SHA-256 chain links, Merkle roots, Ed25519 signatures,
+/// and optional Publisher Trust-Anchor allowlist (`trusted_pubkeys`) BEFORE saving to disk!
+pub fn sync_chain_from_peer_trusted<F: FnMut(usize, usize)>(
     local_path: &Path,
     peer_url: &str,
+    trusted_pubkeys: Option<&[[u8; 32]]>,
     mut on_block: F,
 ) -> io::Result<SyncReport> {
     let base = peer_url.trim_end_matches('/');
@@ -437,6 +504,11 @@ pub fn sync_chain_from_peer<F: FnMut(usize, usize)>(
             format!("synced chain failed cryptographic audit: {}", rep.errors.join("; ")),
         ));
     }
+    if let Some(tkeys) = trusted_pubkeys {
+        chain
+            .verify_trusted_publishers(tkeys)
+            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
+    }
     if missing > 0 || !local_path.is_file() {
         chain.save_file(local_path)?;
     }
@@ -449,6 +521,16 @@ pub fn sync_chain_from_peer<F: FnMut(usize, usize)>(
         signed_models: rep.signed_models,
         signed_receipts: rep.signed_receipts,
     })
+}
+
+/// Incrementally sync a local `.tchain` file from a peer HTTP/HTTPS `.tchain` node,
+/// verifying every downloaded block's PoW, SHA-256 chain links, Merkle roots, and Ed25519 signatures.
+pub fn sync_chain_from_peer<F: FnMut(usize, usize)>(
+    local_path: &Path,
+    peer_url: &str,
+    on_block: F,
+) -> io::Result<SyncReport> {
+    sync_chain_from_peer_trusted(local_path, peer_url, None, on_block)
 }
 
 #[cfg(test)]
@@ -549,5 +631,56 @@ mod tests {
         assert!(delta_str.contains("\"mesh-demo\""));
         assert!(delta_str.contains("\"valid\":true"));
         let _ = h.join();
+    }
+
+    #[test]
+    fn trusted_mesh_sync_enforces_publisher_allowlist_and_probes_peer() {
+        let kp_good = Ed25519Keypair::from_seed([0x77u8; 32]);
+        let kp_other = Ed25519Keypair::from_seed([0x88u8; 32]);
+        let demo = build_demo_bitnet_gguf_bytes();
+        let mut src = ModelChain::new(4, "trusted-mesh-test");
+        let m = src
+            .embed_model_bytes_signed("trusted-demo", &demo, 64 * 1024, Some(&kp_good), |_, _| {})
+            .unwrap();
+        src.record_inference_receipt_signed(
+            "trusted-demo",
+            &m.merkle_root,
+            "q",
+            "a",
+            1,
+            0.0,
+            2,
+            2,
+            Some(&kp_good),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer_url = format!("http://127.0.0.1:{port}");
+        let shared = Arc::new(src.clone());
+        let expected = 1 + (src.blocks.len() + 1) * 2;
+        let srv_h = std::thread::spawn(move || {
+            for stream in listener.incoming().take(expected).flatten() {
+                handle_chain_connection(stream, Arc::clone(&shared));
+            }
+        });
+
+        let st = probe_peer_status(&peer_url);
+        assert!(st.online && st.valid && st.blocks == src.blocks.len());
+        assert_eq!(st.signed_models, 1);
+        assert_eq!(st.signed_receipts, 1);
+
+        let tmp_bad = std::env::temp_dir().join(format!("bitnet_tryte_trust_bad_{port}.tchain"));
+        let _ = std::fs::remove_file(&tmp_bad);
+        let err = sync_chain_from_peer_trusted(&tmp_bad, &peer_url, Some(&[kp_other.public_key]), |_, _| {});
+        assert!(err.is_err(), "untrusted publisher key must be rejected");
+        assert!(!tmp_bad.exists(), "rejected chain must not be written to disk");
+
+        let tmp_ok = std::env::temp_dir().join(format!("bitnet_tryte_trust_ok_{port}.tchain"));
+        let _ = std::fs::remove_file(&tmp_ok);
+        let rep = sync_chain_from_peer_trusted(&tmp_ok, &peer_url, Some(&[kp_good.public_key]), |_, _| {}).unwrap();
+        assert_eq!(rep.fetched_blocks, src.blocks.len());
+        assert!(tmp_ok.exists());
+        let _ = std::fs::remove_file(&tmp_ok);
+        let _ = srv_h.join();
     }
 }

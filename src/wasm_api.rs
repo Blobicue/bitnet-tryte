@@ -2589,6 +2589,47 @@ pub extern "C" fn wasm_tts_wav_len() -> usize {
     TTS_WAV_BUF.with(|b| b.borrow().len())
 }
 
+/// Sign a browser hardware benchmark summary into a real RFC 8032 Ed25519 + SHA-256 `.tchain`
+/// receipt ledger (stored in `CHAIN_BUF` for download/Tab 4 audit) and verify the signature live!
+#[no_mangle]
+pub unsafe extern "C" fn wasm_sign_benchmark_tchain(ptr: *const u8, len: usize) -> usize {
+    let summary = if !ptr.is_null() && len > 0 {
+        std::str::from_utf8(std::slice::from_raw_parts(ptr, len)).unwrap_or("hw-bench")
+    } else {
+        "hw-bench"
+    };
+    let seed = crate::chain::sha256(format!("bitnet-tryte-hw-bench:{}", summary).as_bytes());
+    let kp = Ed25519Keypair::from_seed(seed);
+    let sig = kp.sign(summary.as_bytes());
+    let verified = crate::ed25519::verify_signature(&kp.public_key, summary.as_bytes(), &sig);
+    let mut chain = ModelChain::new(4, "bitnet-tryte 10s browser hardware benchmark");
+    let merkle = format!("external:hwbench:{}", crate::chain::hex_encode(&crate::chain::sha256(summary.as_bytes())));
+    let rcpt = chain.record_inference_receipt_signed(
+        "hw-bench-10s",
+        &merkle,
+        "10s-webgpu-wasm-ed25519-benchmark",
+        summary,
+        42,
+        0.0,
+        1,
+        1,
+        Some(&kp),
+    );
+    let rep = chain.verify();
+    let raw = chain.to_bytes();
+    let n_bytes = raw.len();
+    CHAIN_BUF.with(|b| *b.borrow_mut() = raw);
+    set_result(format!(
+        "{{\"valid\":{},\"ed25519_verified\":{verified},\"block_height\":{},\"block_hash\":{},\"output_sha256\":{},\"pubkey\":{},\"signature\":{},\"chain_bytes\":{n_bytes}}}",
+        rep.valid,
+        rcpt.block_height,
+        json_escape(&rcpt.block_hash),
+        json_escape(&rcpt.output_sha256),
+        json_escape(&kp.public_hex()),
+        json_escape(&crate::chain::hex_encode(&sig)),
+    ))
+}
+
 #[cfg(test)]
 mod shard_tests {
     use super::*;

@@ -79,8 +79,9 @@ fn print_help() {
     println!("  {}  {}", term::bold_cyan("spec <tgt> --draft <d> "), "Exact greedy speculative decoding (batched GEMM K-token verify)");
     println!("  {}  {}", term::bold_cyan("mcp [--dir .] [--vault]"), "Zero-dep JSON-RPC 2.0 stdio MCP server for IDE/agent tool calls");
     println!("  {}  {}", term::bold_cyan("rag <path|--vault> <q> "), "Local hybrid RAG over files/folders/PDFs + signed .tchain RAG Vaults");
+    println!("  {}  {}", term::bold_cyan("vault <dir|f.tchain>   "), "1-command Offline Verifiable Knowledge Vault (signed RAG + audit.html + Web UI)");
     println!("  {}  {}", term::bold_cyan("agent \"<task>\"         "), "Zero-dep local coding agent (list/read/search/calc/verify_tchain tools)");
-    println!("  {}  {}", term::bold_cyan("serve [model] [--mmproj]"), "Multi-Model OpenAI (image_url!) & Ollama Router + signed .tchain");
+    println!("  {}  {}", term::bold_cyan("serve [model] [--peers]"), "Multi-Model OpenAI/Ollama Router + Multi-Node .tchain Mesh & Vault UI");
     println!();
     term::print_divider("Model Blockchain (.tchain)");
     println!("  {}  {}", term::bold_violet("chain init <f.tchain>  "), "Create a SHA-256/Merkle .tchain ledger [--difficulty 8] [--with-demo]");
@@ -719,6 +720,8 @@ fn cmd_serve(args: &[String]) {
     let mut chain_path: Option<std::path::PathBuf> = None;
     let mut key_path: Option<std::path::PathBuf> = None;
     let mut trusted_keys_arg: Option<String> = None;
+    let mut peers: Vec<String> = Vec::new();
+    let mut vault_arg: Option<String> = None;
     let mut mmproj_arg: Option<String> = None;
     let mut whisper_path: Option<std::path::PathBuf> = None;
     let mut default_system = "You are a helpful, concise AI assistant.".to_string();
@@ -730,6 +733,13 @@ fn cmd_serve(args: &[String]) {
             "--chain" if i + 1 < args.len() => { chain_path = Some(std::path::PathBuf::from(&args[i + 1])); i += 2; }
             "--key" if i + 1 < args.len() => { key_path = Some(std::path::PathBuf::from(&args[i + 1])); i += 2; }
             "--trusted-keys" if i + 1 < args.len() => { trusted_keys_arg = Some(args[i + 1].clone()); i += 2; }
+            "--peers" if i + 1 < args.len() => {
+                for p in args[i + 1].split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    peers.push(p.to_string());
+                }
+                i += 2;
+            }
+            "--vault" if i + 1 < args.len() => { vault_arg = Some(args[i + 1].clone()); i += 2; }
             "--mmproj" if i + 1 < args.len() => { mmproj_arg = Some(args[i + 1].clone()); i += 2; }
             "--whisper" if i + 1 < args.len() => { whisper_path = Some(std::path::PathBuf::from(&args[i + 1])); i += 2; }
             "--q8-head" => { q8_head_override = Some(true); i += 1; }
@@ -786,6 +796,43 @@ fn cmd_serve(args: &[String]) {
             std::process::exit(1);
         })
     });
+    let mut vault_index: Option<RagIndex> = None;
+    let mut vault_label: Option<String> = None;
+    if let Some(ref vpath_s) = vault_arg {
+        let vp = Path::new(vpath_s);
+        if vpath_s.ends_with(".tchain") && vp.is_file() {
+            let ch = ModelChain::load_file(vp).unwrap_or_else(|e| {
+                eprintln!("Failed to load --vault {vpath_s}: {e}");
+                std::process::exit(1);
+            });
+            if let Some(ref tkeys) = trusted_pubkeys {
+                if let Err(e) = ch.verify_trusted_publishers(tkeys) {
+                    eprintln!("TRUST-ANCHOR REJECTION on --vault {vpath_s}: {e}");
+                    std::process::exit(1);
+                }
+            }
+            let (vinfo, vchunks) = ch.extract_rag_vault(None).unwrap_or_else(|e| {
+                eprintln!("Failed to extract RAG vault from {vpath_s}: {e}");
+                std::process::exit(1);
+            });
+            vault_label = Some(format!(
+                "{} (blk #{}, {} chunks)",
+                vinfo.vault_id, vinfo.block_height, vinfo.chunk_count
+            ));
+            vault_index = Some(RagIndex::from_vault_chunks(vchunks));
+            if chain_path.is_none() {
+                chain_path = Some(vp.to_path_buf());
+            }
+        } else {
+            let pool = TmacPool::new(threads);
+            let idx = RagIndex::build(vp, &model, &pool, 120, |_, _| {}).unwrap_or_else(|e| {
+                eprintln!("Failed to index --vault {vpath_s}: {e}");
+                std::process::exit(1);
+            });
+            vault_label = Some(format!("{vpath_s} ({} files, {} chunks)", idx.file_count, idx.chunks.len()));
+            vault_index = Some(idx);
+        }
+    }
     run_server(
         model,
         ServerConfig {
@@ -798,6 +845,9 @@ fn cmd_serve(args: &[String]) {
             chain_path,
             signing_key,
             trusted_pubkeys,
+            peers,
+            vault_index,
+            vault_label,
             mmproj_path,
             whisper_path,
             default_system,
@@ -3662,6 +3712,324 @@ fn cmd_voice(args: &[String]) {
     }
 }
 
+fn cmd_vault(args: &[String]) {
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+        eprintln!(
+            "Usage:\n  bitnet-tryte vault <folder|file|vault.tchain> [options]\n\
+             Options:\n\
+               --model <alias|gguf>       LLM + embedding model (default: first cached or smollm2-135m)\n\
+               --chain <vault.tchain>     Target .tchain ledger (default: knowledge_vault.tchain)\n\
+               --key <node.tkey>          Ed25519 signing key (auto-created if missing)\n\
+               --trusted-keys <f|hex,...> Enforce publisher Ed25519 trust-anchor allowlist\n\
+               --ask \"<question>\"         One-shot grounded Q&A with citations + signed receipt\n\
+               --report <audit.html>      Write standalone offline cryptographic HTML audit report\n\
+               --serve                    Launch interactive Vault & Mesh Web Workbench after indexing\n\
+               --host 127.0.0.1 --port 8080 --peers <url1,url2> --gpu --gpu-q8 --top-k 4 --max-tokens 160"
+        );
+        std::process::exit(2);
+    }
+
+    let mut target_arg: Option<String> = None;
+    let mut model_spec = default_local_model_spec();
+    let mut chain_arg: Option<String> = None;
+    let mut key_arg: Option<String> = None;
+    let mut trusted_keys_arg: Option<String> = None;
+    let mut ask_question: Option<String> = None;
+    let mut report_out: Option<String> = None;
+    let mut launch_serve = false;
+    let mut host = "127.0.0.1".to_string();
+    let mut port: u16 = 8080;
+    let mut peers: Vec<String> = Vec::new();
+    let mut use_gpu = false;
+    let mut gpu_q8 = false;
+    let mut top_k = 4usize;
+    let mut max_chunks = 100usize;
+    let mut max_tokens = 160usize;
+    let mut threads = default_threads();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model" | "-m" if i + 1 < args.len() => { model_spec = args[i + 1].clone(); i += 2; }
+            "--chain" if i + 1 < args.len() => { chain_arg = Some(args[i + 1].clone()); i += 2; }
+            "--key" if i + 1 < args.len() => { key_arg = Some(args[i + 1].clone()); i += 2; }
+            "--trusted-keys" if i + 1 < args.len() => { trusted_keys_arg = Some(args[i + 1].clone()); i += 2; }
+            "--ask" | "-q" if i + 1 < args.len() => { ask_question = Some(args[i + 1].clone()); i += 2; }
+            "--report" | "-o" if i + 1 < args.len() => { report_out = Some(args[i + 1].clone()); i += 2; }
+            "--serve" => { launch_serve = true; i += 1; }
+            "--host" if i + 1 < args.len() => { host = args[i + 1].clone(); i += 2; }
+            "--port" if i + 1 < args.len() => { port = args[i + 1].parse().unwrap_or(8080); i += 2; }
+            "--peers" if i + 1 < args.len() => {
+                for p in args[i + 1].split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    peers.push(p.to_string());
+                }
+                i += 2;
+            }
+            "--gpu" | "--vulkan" => { use_gpu = true; i += 1; }
+            "--gpu-q8" => { use_gpu = true; gpu_q8 = true; i += 1; }
+            "--top-k" | "-k" if i + 1 < args.len() => { top_k = args[i + 1].parse().unwrap_or(4); i += 2; }
+            "--max-chunks" if i + 1 < args.len() => { max_chunks = args[i + 1].parse().unwrap_or(100); i += 2; }
+            "--max-tokens" if i + 1 < args.len() => { max_tokens = args[i + 1].parse().unwrap_or(160); i += 2; }
+            "--threads" if i + 1 < args.len() => { threads = args[i + 1].parse().unwrap_or(threads); i += 2; }
+            other if !other.starts_with("--") && target_arg.is_none() => {
+                target_arg = Some(other.to_string());
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let target_str = target_arg.unwrap_or_else(|| {
+        eprintln!("Usage: bitnet-tryte vault <folder|file|vault.tchain> [--ask \"...\"] [--report audit.html]");
+        std::process::exit(2);
+    });
+    let target_path = Path::new(&target_str);
+    let trusted_pubkeys = trusted_keys_arg.as_deref().map(|spec| {
+        parse_trusted_keys_spec(spec).unwrap_or_else(|e| {
+            eprintln!("Invalid --trusted-keys: {e}");
+            std::process::exit(1);
+        })
+    });
+
+    // Load or auto-generate Ed25519 signing key if --key was provided
+    let signing_key = key_arg.as_deref().map(|k| {
+        let kp_path = Path::new(k);
+        if kp_path.is_file() {
+            Ed25519Keypair::load_tkey(kp_path).unwrap_or_else(|e| {
+                eprintln!("Failed to load Ed25519 key {k}: {e}");
+                std::process::exit(1);
+            }).0
+        } else {
+            let kp = Ed25519Keypair::generate();
+            kp.save_tkey(kp_path, "bitnet-tryte-vault").unwrap_or_else(|e| {
+                eprintln!("Failed to save new Ed25519 key {k}: {e}");
+                std::process::exit(1);
+            });
+            println!("  {} Generated new Ed25519 vault signing key -> {} (pub={}..)", term::emerald("✓"), k, &kp.public_hex()[..16]);
+            kp
+        }
+    });
+
+    let t_load = Instant::now();
+    let (resolved, preset) = resolve_model_arg(&model_spec, true).unwrap_or_else(|e| {
+        eprintln!("Error resolving model '{model_spec}': {e}");
+        std::process::exit(1);
+    });
+    let q8_head = preset.map(|p| p.recommend_q8_head).unwrap_or(true);
+    let model = GgufBitnetModel::load_with_options(&resolved, LoadOptions { q8_head }).unwrap_or_else(|e| {
+        eprintln!("Error loading GGUF: {e}");
+        std::process::exit(1);
+    });
+    let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+    let pool = TmacPool::new(threads);
+
+    let is_existing_tchain = target_str.ends_with(".tchain") && target_path.is_file();
+    let chain_file_path = std::path::PathBuf::from(
+        chain_arg.unwrap_or_else(|| {
+            if is_existing_tchain {
+                target_str.clone()
+            } else {
+                "knowledge_vault.tchain".to_string()
+            }
+        }),
+    );
+
+    let (index, vault_label, mut chain) = if is_existing_tchain {
+        let ch = ModelChain::load_file(&chain_file_path).unwrap_or_else(|e| {
+            eprintln!("Failed to load .tchain vault {}: {e}", chain_file_path.display());
+            std::process::exit(1);
+        });
+        let rep = ch.verify();
+        if !rep.valid {
+            eprintln!("Vault cryptographic verification FAILED: {}", rep.errors.join("; "));
+            std::process::exit(1);
+        }
+        if let Some(ref tkeys) = trusted_pubkeys {
+            if let Err(e) = ch.verify_trusted_publishers(tkeys) {
+                eprintln!("TRUST-ANCHOR REJECTION on vault {}: {e}", chain_file_path.display());
+                std::process::exit(1);
+            }
+        }
+        let (vinfo, vchunks) = ch.extract_rag_vault(None).unwrap_or_else(|e| {
+            eprintln!("Vault extract failed: {e}");
+            std::process::exit(1);
+        });
+        let idx = RagIndex::from_vault_chunks(vchunks);
+        let lbl = format!("{} (blk #{}, {} chunks, Ed25519={})", vinfo.vault_id, vinfo.block_height, vinfo.chunk_count, vinfo.signature.is_some());
+        (idx, lbl, ch)
+    } else {
+        let t_idx = Instant::now();
+        let idx = RagIndex::build(target_path, &model, &pool, max_chunks, |done, total| {
+            eprint!("\r  Indexing Knowledge Vault chunks: {done}/{total}   ");
+            let _ = io::stderr().flush();
+        })
+        .unwrap_or_else(|e| {
+            eprintln!("\nVault indexing failed: {e}");
+            std::process::exit(1);
+        });
+        eprintln!(
+            "\r  Indexed {} file(s), {} chunk(s) ({}-dim) in {:.2} s.          ",
+            idx.file_count,
+            idx.chunks.len(),
+            model.cfg.d_model,
+            t_idx.elapsed().as_secs_f64()
+        );
+        let mut ch = if chain_file_path.is_file() {
+            ModelChain::load_file(&chain_file_path).unwrap_or_else(|_| ModelChain::new(4, "bitnet-tryte verifiable knowledge vault"))
+        } else {
+            ModelChain::new(4, "bitnet-tryte verifiable knowledge vault")
+        };
+        let vchunks = idx.to_vault_chunks();
+        let vinfo = ch.embed_rag_vault_signed(&target_str, &model_spec, model.cfg.d_model, &vchunks, signing_key.as_ref());
+        ch.save_file(&chain_file_path).unwrap_or_else(|e| {
+            eprintln!("Failed to save vault .tchain {}: {e}", chain_file_path.display());
+            std::process::exit(1);
+        });
+        let lbl = format!("{} (blk #{}, {} chunks, Ed25519={})", target_str, vinfo.block_height, vinfo.chunk_count, vinfo.signature.is_some());
+        (idx, lbl, ch)
+    };
+
+    term::print_card(
+        &format!("{} {}", term::bold_cyan("bitnet-tryte Knowledge Vault"), term::dim("· Offline Verifiable RAG + .tchain")),
+        &[
+            format!("{} {} ({:.0} ms)", term::dim("Model :"), term::emerald(&model_spec), load_ms),
+            format!("{} {}", term::dim("Vault :"), term::cyan(&vault_label)),
+            format!("{} {} ({} blocks, tip={}..)", term::dim("Chain :"), chain_file_path.display(), chain.blocks.len(), &hex_encode(&chain.tip_hash())[..16]),
+            format!("{} {}", term::dim("Signer:"), signing_key.as_ref().map(|k| term::emerald(&format!("Ed25519 {}..", &k.public_hex()[..16]))).unwrap_or_else(|| term::dim("unsigned (pass --key node.tkey)"))),
+        ],
+    );
+
+    if let Some(ref question) = ask_question {
+        let hits = index.search(question, &model, &pool, top_k);
+        println!();
+        term::print_divider("Retrieved Citations (Verified .tchain Knowledge Vault)");
+        let mut ctx_parts = Vec::new();
+        for (rank, h) in hits.iter().enumerate() {
+            let cite = format!("{}:L{}-L{}", h.chunk.source, h.chunk.start_line, h.chunk.end_line);
+            let preview: String = h.chunk.text.replace('\n', " ").chars().take(100).collect();
+            println!(
+                "  {} {}  {}  {}",
+                term::bold_cyan(&format!("[{}]", rank + 1)),
+                term::emerald(&cite),
+                term::dim(&format!("score={:.3} (cos={:.3} lex={:.3})", h.score, h.cosine, h.lexical)),
+                term::dim(&preview)
+            );
+            ctx_parts.push(format!("[{cite}]\n{}", h.chunk.text));
+        }
+        let system = "You are a precise, grounded offline Knowledge Vault assistant. Answer concisely using ONLY the provided excerpts and cite sources as [file:Lstart-Lend].";
+        let user_msg = format!("Verified excerpts:\n{}\n\nQuestion: {}", ctx_parts.join("\n\n"), question);
+        let prompt_str = model.tokenizer.format_chat_prompt(system, &[], &user_msg);
+        println!();
+        term::print_divider("Grounded Answer");
+        let (answer, p_toks, g_toks, tps) = if use_gpu {
+            match VulkanTransformer::from_model(&model, !gpu_q8, 2048) {
+                Ok(mut vk) => {
+                    let prompt_ids = model.tokenizer.encode(&prompt_str, true);
+                    let mut logits = vec![0.0f32; model.cfg.vocab_size];
+                    let _ = vk.prefill_incremental(&model, &prompt_ids, &mut logits);
+                    let sampler = SamplerConfig { temperature: 0.0, top_k: 40, top_p: 0.9, repeat_penalty: 1.08, seed: 42 };
+                    let mut rng = 42u64;
+                    let mut recent = prompt_ids.clone();
+                    let mut pos = prompt_ids.len();
+                    let mut next_tok = sample_token(&logits, &recent, &sampler, &mut rng);
+                    let mut out = String::new();
+                    let mut g = 0usize;
+                    let t_d = Instant::now();
+                    for step in 0..max_tokens {
+                        if model.tokenizer.is_stop_token(next_tok) { break; }
+                        let piece = model.tokenizer.decode_token(next_tok);
+                        print!("{piece}");
+                        let _ = io::stdout().flush();
+                        out.push_str(&piece);
+                        recent.push(next_tok);
+                        g += 1;
+                        if step + 1 >= max_tokens { break; }
+                        if vk.forward_token(&model, next_tok, pos, true, &mut logits).is_err() { break; }
+                        pos += 1;
+                        let ws = recent.len().saturating_sub(64);
+                        next_tok = sample_token(&logits, &recent[ws..], &sampler, &mut rng);
+                    }
+                    println!();
+                    (out, prompt_ids.len(), g, g as f64 / t_d.elapsed().as_secs_f64().max(1e-6))
+                }
+                Err(_) => generate_reply_tokens(&model, &pool, &prompt_str, max_tokens, 0.0, false, true),
+            }
+        } else {
+            generate_reply_tokens(&model, &pool, &prompt_str, max_tokens, 0.0, false, true)
+        };
+        let merkle = format!("external:vault:{}", hex_encode(&bitnet_tryte::chain::sha256(vault_label.as_bytes())));
+        let rcpt = chain.record_inference_receipt_signed(
+            &format!("vault:{model_spec}"),
+            &merkle,
+            &format!("vault_question={question} | citations={}", hits.len()),
+            answer.trim(),
+            42,
+            0.0,
+            p_toks,
+            g_toks,
+            signing_key.as_ref(),
+        );
+        chain.save_file(&chain_file_path).unwrap_or_else(|e| {
+            eprintln!("Failed to save receipt to {}: {e}", chain_file_path.display());
+            std::process::exit(1);
+        });
+        println!(
+            "{}",
+            term::dim(&format!(
+                "\n[Vault Q&A · {p_toks} prompt tok · {g_toks} gen tok · {tps:.1} tok/s · ⛓ blk #{} {}.. Ed25519={}]",
+                rcpt.block_height,
+                &rcpt.block_hash[..12],
+                rcpt.signature.is_some()
+            ))
+        );
+    }
+
+    if let Some(ref rpath) = report_out {
+        let html = chain.generate_audit_report_html(
+            &chain_file_path.display().to_string(),
+            trusted_pubkeys.as_deref(),
+        );
+        std::fs::write(rpath, &html).unwrap_or_else(|e| {
+            eprintln!("Failed to write audit report {rpath}: {e}");
+            std::process::exit(1);
+        });
+        println!(
+            "  {} Standalone offline cryptographic audit report -> {} ({:.1} KiB, 0 CDN)",
+            term::emerald("✓"),
+            term::cyan(rpath),
+            html.len() as f64 / 1024.0
+        );
+    }
+
+    if launch_serve || (ask_question.is_none() && report_out.is_none()) {
+        let initial_alias = preset.map(|p| p.alias.to_string()).unwrap_or(model_spec);
+        run_server(
+            model,
+            ServerConfig {
+                host,
+                port,
+                threads,
+                kv_mode: KvQuantMode::F32,
+                q8_head,
+                initial_alias,
+                chain_path: Some(chain_file_path),
+                signing_key,
+                trusted_pubkeys,
+                peers,
+                vault_index: Some(index),
+                vault_label: Some(vault_label),
+                mmproj_path: None,
+                whisper_path: None,
+                default_system: "You are a precise, grounded offline Knowledge Vault assistant.".to_string(),
+                load_ms,
+                use_gpu,
+                gpu_q8,
+            },
+        )
+        .expect("Vault HTTP server failed");
+    }
+}
+
 fn main() {
     term::init();
     let args: Vec<String> = env::args().skip(1).collect();
@@ -3679,6 +4047,7 @@ fn main() {
         "spec" | "speculative" => cmd_spec(&args[1..]),
         "mcp" => cmd_mcp(&args[1..]),
         "rag" => cmd_rag(&args[1..]),
+        "vault" => cmd_vault(&args[1..]),
         "agent" => cmd_agent(&args[1..]),
         "search" => {
             if args.len() < 2 {

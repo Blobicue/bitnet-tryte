@@ -188,7 +188,7 @@
       </div>
       <div class="actions">
         <select id="model-switcher" style="background:var(--panel-2);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:6px 9px;font-size:12px;font-family:var(--mono);max-width:220px;" title="Hot-swap active model (Ollama-style multi-model router)"></select>
-        <button class="btn" id="btn-chain" type="button" title="Inspect attached .tchain cryptographic ledger & receipts">&#x26D3; Ledger</button>
+        <button class="btn" id="btn-chain" type="button" title="Inspect attached .tchain cryptographic ledger, P2P mesh peers & Knowledge Vault">&#x26D3; Mesh &amp; Vault</button>
         <button class="btn" id="btn-json" type="button" title="Toggle RFC-8259 structured JSON object mode (response_format)">{ } JSON: OFF</button>
         <button class="btn" id="btn-settings" type="button">Settings</button>
         <button class="btn" id="btn-export" type="button">Export .md</button>
@@ -206,12 +206,36 @@
     </div>
   </header>
 
-  <section class="settings" id="chain-drawer" style="flex-direction:column;align-items:stretch;font-family:var(--mono);font-size:12px;">
+  <section class="settings" id="chain-drawer" style="flex-direction:column;align-items:stretch;font-family:var(--mono);font-size:12px;gap:10px;">
     <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-      <strong style="color:var(--accent-2);" id="chain-summary">No .tchain ledger attached (launch with --chain models.tchain --key node.tkey)</strong>
-      <button class="btn" id="btn-chain-refresh" type="button">Verify Now</button>
+      <strong style="color:var(--accent-2);" id="chain-summary">No .tchain ledger attached (launch with --chain models.tchain --key node.tkey --peers http://...)</strong>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+        <button class="btn" id="btn-chain-refresh" type="button">&#x2713; Verify Now</button>
+        <button class="btn" id="btn-mesh-sync" type="button">&#x21BB; Sync Peers</button>
+        <a class="btn" id="btn-audit-report" href="/v1/chain/report" target="_blank" style="text-decoration:none;display:inline-flex;align-items:center;">&#x1F4C4; Audit Report</a>
+      </div>
     </div>
-    <div id="chain-body" style="color:var(--muted);white-space:pre-wrap;max-height:160px;overflow-y:auto;"></div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:10px;">
+      <div style="background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:9px;">
+        <div style="color:var(--accent);font-weight:700;margin-bottom:5px;">&#x1F310; Multi-Node .tchain Mesh &amp; Trust Anchors</div>
+        <div id="mesh-meta" style="color:var(--muted);margin-bottom:6px;white-space:pre-wrap;">Loading mesh topology...</div>
+        <div style="display:flex;gap:6px;">
+          <input id="in-peer-url" type="text" placeholder="http://127.0.0.1:18081" style="flex:1;background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:5px 8px;font-family:var(--mono);font-size:11.5px;" />
+          <button class="btn" id="btn-peer-add-sync" type="button">Add &amp; Sync</button>
+        </div>
+        <div id="mesh-sync-msg" style="color:var(--accent-2);margin-top:5px;"></div>
+      </div>
+      <div style="background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:9px;">
+        <div style="color:var(--amber);font-weight:700;margin-bottom:5px;">&#x1F5C4; Verified Knowledge Vault RAG</div>
+        <div id="vault-meta" style="color:var(--muted);margin-bottom:6px;">No vault loaded (launch with `bitnet-tryte vault &lt;folder&gt;` or `serve --vault`)</div>
+        <div style="display:flex;gap:6px;">
+          <input id="in-vault-q" type="text" placeholder="Ask a grounded question against the signed vault..." style="flex:1;background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:5px 8px;font-family:var(--sans);font-size:12px;" />
+          <button class="btn primary" id="btn-vault-ask" type="button">Query Vault</button>
+        </div>
+        <div id="vault-ans" style="color:var(--text);margin-top:6px;white-space:pre-wrap;max-height:110px;overflow-y:auto;"></div>
+      </div>
+    </div>
+    <div id="chain-body" style="color:var(--muted);white-space:pre-wrap;max-height:130px;overflow-y:auto;"></div>
   </section>
 
   <section class="settings" id="settings-drawer">
@@ -643,11 +667,94 @@
       $('chain-body').textContent = lines.join('\n');
     } catch (_) {}
   }
+  async function refreshMeshStatus() {
+    try {
+      const r = await fetch('/v1/mesh/status');
+      const m = await r.json();
+      const lines = [];
+      lines.push(`Node: ${m.self_url || '?'} · PubKey: ${m.node_pubkey ? m.node_pubkey.slice(0,14) + '..' : 'unsigned'} · Trust-Anchors: ${(m.trusted_keys || []).length}`);
+      const peers = m.peers || [];
+      if (!peers.length) {
+        lines.push('Peers: none configured (add a peer URL below or pass --peers)');
+      } else {
+        for (const p of peers) {
+          lines.push(p.online
+            ? `  ● ${p.url} · #${p.blocks} blk · ${p.valid ? 'VALID' : 'ERR'} · ${p.signed_receipts} rcpt · ${p.latency_ms.toFixed(0)}ms`
+            : `  ○ ${p.url} · OFFLINE (${p.error || 'unreachable'})`);
+        }
+      }
+      $('mesh-meta').textContent = lines.join('\n');
+      if (m.vault && m.vault.attached) {
+        $('vault-meta').textContent = `✓ Attached: ${m.vault.label || 'Local RAG'} · ${m.vault.chunks} chunks (${m.vault.files} files)`;
+        $('vault-meta').style.color = 'var(--accent-2)';
+      } else {
+        $('vault-meta').textContent = 'No vault loaded (launch with `bitnet-tryte vault <folder>` or `serve --vault`)';
+        $('vault-meta').style.color = 'var(--muted)';
+      }
+    } catch (_) {}
+  }
+
+  async function triggerMeshSync(peerUrl) {
+    $('mesh-sync-msg').textContent = 'Syncing & verifying Ed25519/Merkle blocks...';
+    try {
+      const body = peerUrl ? JSON.stringify({ peer: peerUrl }) : '{}';
+      const r = await fetch('/v1/mesh/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body
+      });
+      const d = await r.json();
+      if (d.error) {
+        $('mesh-sync-msg').textContent = 'Sync error: ' + d.error.message;
+      } else {
+        $('mesh-sync-msg').textContent = `✓ Synced ${d.total_fetched} new block(s) across ${(d.results || []).length} peer(s)`;
+        await refreshChainLedger(true);
+        await refreshMeshStatus();
+      }
+    } catch (e) {
+      $('mesh-sync-msg').textContent = 'Sync failed: ' + e.message;
+    }
+  }
+
   $('btn-chain').addEventListener('click', () => {
     chainDrawer.classList.toggle('open');
-    if (chainDrawer.classList.contains('open')) refreshChainLedger(false);
+    if (chainDrawer.classList.contains('open')) {
+      refreshChainLedger(false);
+      refreshMeshStatus();
+    }
   });
-  $('btn-chain-refresh').addEventListener('click', () => refreshChainLedger(true));
+  $('btn-chain-refresh').addEventListener('click', () => {
+    refreshChainLedger(true);
+    refreshMeshStatus();
+  });
+  $('btn-mesh-sync').addEventListener('click', () => triggerMeshSync(''));
+  $('btn-peer-add-sync').addEventListener('click', () => {
+    const u = ($('in-peer-url').value || '').trim();
+    if (u) triggerMeshSync(u);
+  });
+  $('btn-vault-ask').addEventListener('click', async () => {
+    const q = ($('in-vault-q').value || '').trim();
+    if (!q) return;
+    $('vault-ans').textContent = 'Retrieving verified citations & generating grounded answer...';
+    try {
+      const r = await fetch('/v1/vault/query', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ question: q, top_k: 4, max_tokens: 160, temperature: 0.0 })
+      });
+      const d = await r.json();
+      if (d.error) {
+        $('vault-ans').textContent = 'Vault error: ' + d.error.message;
+        return;
+      }
+      const cites = (d.citations || []).map((c, i) => `[${i+1}] ${c.citation} (${c.score.toFixed(2)})`).join(' · ');
+      const rc = d.tchain_receipt ? ` · ⛓ #${d.tchain_receipt.block_height} ${d.tchain_receipt.block_hash.slice(0,10)}..` : '';
+      $('vault-ans').textContent = `${d.answer}\n\nCitations: ${cites}${rc}`;
+      refreshChainLedger(false);
+    } catch (e) {
+      $('vault-ans').textContent = 'Vault query failed: ' + e.message;
+    }
+  });
 
   // Local Hands-Free Voice Assistant (Mic -> 16 kHz PCM WAV -> POST /v1/audio/transcriptions -> Chat -> TTS)
   let micActive = false;

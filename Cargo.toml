@@ -1,8 +1,8 @@
 [package]
 name = "bitnet-tryte"
-version = "0.25.0"
+version = "0.26.0"
 edition = "2021"
-description = "Zero-dependency pure-Rust 1.58-bit BitNet & GGUF LLM runtime: Full-Model Vulkan SPIR-V 1.0 GPU, Streaming 3B WebGPU + Fused Multi-Core WASM, Native Mic + Formant TTS, Whisper, Vision, MCP & .tchain (0 crates)"
+description = "Zero-dependency pure-Rust 1.58-bit BitNet & GGUF LLM runtime: Native Vulkan SPIR-V 1.0 GPU + Sparse MoE, Multi-Node .tchain Mesh & Knowledge Vaults, 10s WebGPU Benchmark, Vision, Voice & MCP (0 crates)"
 license = "MIT"
 repository = "https://github.com/Blobicue/bitnet-tryte"
 readme = "README.md"

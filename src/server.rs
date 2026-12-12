@@ -12,6 +12,11 @@
 //! - `POST /v1/audio/transcriptions` — OpenAI Whisper-compatible STT (multipart/form-data or raw WAV + signed `.tchain` receipt)
 //! - `GET  /v1/chain/status`      — Live `.tchain` ledger status, embedded models & recent signed receipts
 //! - `GET  /v1/chain/verify`      — Full cryptographic SHA-256 + Merkle + Ed25519 verification audit
+//! - `GET  /v1/chain/report`      — Standalone offline-verifiable HTML cryptographic audit report
+//! - `GET  /v1/mesh/status`       — Multi-node `.tchain` mesh topology, live peer health, trust anchors & vault stats
+//! - `POST /v1/mesh/sync`         — Pull & cryptographically verify blocks/models/vaults/receipts from peers
+//! - `POST /v1/vault/query`       — Grounded top-k Knowledge Vault RAG retrieval + Ed25519-signed answer
+//! - `GET  /chain/info|block|raw` — Native P2P `.tchain` mesh sync protocol served directly by `serve --chain`
 //! - `GET  /api/tags`             — Ollama-compatible model list
 //! - `POST /api/chat`             — Ollama-compatible chat (NDJSON streaming + non-streaming)
 //! - `POST /api/generate`         — Ollama-compatible completion
@@ -19,6 +24,10 @@
 //! - `POST /v1/reset`             — Clear KV cache cleanly
 
 use crate::chain::{hex_encode, sha256, InferenceReceiptInfo, ModelChain};
+use crate::chain_net::{
+    announce_and_discover_peers, build_chain_info_json, probe_peer_status,
+    sync_chain_from_peer_trusted,
+};
 use crate::ed25519::Ed25519Keypair;
 use crate::gguf::GgufFile;
 use crate::gguf_model::{
@@ -27,6 +36,7 @@ use crate::gguf_model::{
 };
 use crate::hub::{download_cached_asset, find_local_preset, resolve_model_arg, PRESETS};
 use crate::json::{json_escape, parse_json, JsonObjectState, JsonValue};
+use crate::rag::RagIndex;
 use crate::tmac::{TmacMatrix, TmacPool};
 use crate::tts::synthesize_wav;
 use crate::vision::{
@@ -55,6 +65,9 @@ pub struct ServerConfig {
     pub chain_path: Option<PathBuf>,
     pub signing_key: Option<Ed25519Keypair>,
     pub trusted_pubkeys: Option<Vec<[u8; 32]>>,
+    pub peers: Vec<String>,
+    pub vault_index: Option<RagIndex>,
+    pub vault_label: Option<String>,
     pub default_system: String,
     pub load_ms: f64,
     pub use_gpu: bool,
@@ -84,6 +97,10 @@ struct SharedServer {
     chain_path: Option<PathBuf>,
     signing_key: Option<Ed25519Keypair>,
     trusted_pubkeys: Option<Vec<[u8; 32]>>,
+    self_url: String,
+    peers: Mutex<Vec<String>>,
+    vault_index: Mutex<Option<RagIndex>>,
+    vault_label: Mutex<Option<String>>,
     chain_lock: Mutex<()>,
     default_system: String,
     threads: usize,
@@ -899,6 +916,335 @@ fn handle_chain_status_json(srv: &SharedServer, full_verify: bool) -> String {
         models_json.join(","),
         recent_json.join(","),
     )
+}
+
+fn try_reload_vault_from_chain(srv: &SharedServer) {
+    let Some(cp) = &srv.chain_path else { return; };
+    let Ok(chain) = ModelChain::load_file(cp) else { return; };
+    if let Ok((vinfo, chunks)) = chain.extract_rag_vault(None) {
+        let idx = RagIndex::from_vault_chunks(chunks);
+        *srv.vault_index.lock().unwrap() = Some(idx);
+        *srv.vault_label.lock().unwrap() = Some(format!(
+            "{} (blk #{}, {} chunks)",
+            vinfo.vault_id, vinfo.block_height, vinfo.chunk_count
+        ));
+    }
+}
+
+fn handle_mesh_status_json(srv: &SharedServer) -> String {
+    let peer_urls: Vec<String> = srv.peers.lock().unwrap().clone();
+    let peer_json: Vec<String> = peer_urls
+        .iter()
+        .map(|u| {
+            let ps = probe_peer_status(u);
+            let err_s = ps
+                .error
+                .as_deref()
+                .map(json_escape)
+                .unwrap_or_else(|| "null".to_string());
+            format!(
+                "{{\"url\":{},\"online\":{},\"blocks\":{},\"tip_hash\":{},\"valid\":{},\"signed_models\":{},\"signed_receipts\":{},\"latency_ms\":{:.1},\"error\":{err_s}}}",
+                json_escape(&ps.url),
+                ps.online,
+                ps.blocks,
+                json_escape(&ps.tip_hash),
+                ps.valid,
+                ps.signed_models,
+                ps.signed_receipts,
+                ps.latency_ms,
+            )
+        })
+        .collect();
+    let node_pub = srv
+        .signing_key
+        .as_ref()
+        .map(|k| json_escape(&k.public_hex()))
+        .unwrap_or_else(|| "null".to_string());
+    let trust_keys: Vec<String> = srv
+        .trusted_pubkeys
+        .as_ref()
+        .map(|ks| ks.iter().map(|k| json_escape(&hex_encode(k))).collect())
+        .unwrap_or_default();
+    let (vault_attached, vault_chunks, vault_files) = {
+        let g = srv.vault_index.lock().unwrap();
+        match g.as_ref() {
+            Some(v) => (true, v.chunks.len(), v.file_count),
+            None => (false, 0, 0),
+        }
+    };
+    let vault_lbl = srv
+        .vault_label
+        .lock()
+        .unwrap()
+        .as_deref()
+        .map(json_escape)
+        .unwrap_or_else(|| "null".to_string());
+    let (chain_attached, blocks, tip, valid, signed_models, signed_receipts, vault_blocks) =
+        if let Some(cp) = &srv.chain_path {
+            let _guard = srv.chain_lock.lock().unwrap();
+            if let Ok(ch) = ModelChain::load_file(cp) {
+                let rep = ch.verify();
+                let vb = ch.list_rag_vaults().len();
+                (true, rep.block_count, rep.tip_hash, rep.valid, rep.signed_models, rep.signed_receipts, vb)
+            } else {
+                (true, 0, String::new(), true, 0, 0, 0)
+            }
+        } else {
+            (false, 0, String::new(), false, 0, 0, 0)
+        };
+    format!(
+        "{{\"version\":{},\"self_url\":{},\"node_pubkey\":{node_pub},\"chain_attached\":{chain_attached},\"blocks\":{blocks},\"tip_hash\":{},\"valid\":{valid},\"signed_models\":{signed_models},\"signed_receipts\":{signed_receipts},\"vault_blocks\":{vault_blocks},\"trusted_keys\":[{}],\"vault\":{{\"attached\":{vault_attached},\"chunks\":{vault_chunks},\"files\":{vault_files},\"label\":{vault_lbl}}},\"peers\":[{}]}}",
+        json_escape(env!("CARGO_PKG_VERSION")),
+        json_escape(&srv.self_url),
+        json_escape(&tip),
+        trust_keys.join(","),
+        peer_json.join(","),
+    )
+}
+
+fn handle_mesh_sync(srv: &SharedServer, body: &str) -> (String, String) {
+    let Some(cp) = &srv.chain_path else {
+        return (
+            "400 Bad Request".to_string(),
+            r#"{"error":{"message":"no --chain ledger attached on this node"}}"#.to_string(),
+        );
+    };
+    let mut targets: Vec<String> = Vec::new();
+    if !body.trim().is_empty() {
+        if let Ok(v) = parse_json(body) {
+            if let Some(p) = v.get("peer").and_then(|x| x.as_str()) {
+                let clean = p.trim().trim_end_matches('/').to_string();
+                if clean.starts_with("http://") || clean.starts_with("https://") {
+                    targets.push(clean.clone());
+                    let mut pg = srv.peers.lock().unwrap();
+                    if clean != srv.self_url && !pg.contains(&clean) && pg.len() < 64 {
+                        pg.push(clean);
+                    }
+                }
+            }
+        }
+    }
+    if targets.is_empty() {
+        targets = srv.peers.lock().unwrap().clone();
+    }
+    if targets.is_empty() {
+        return (
+            "400 Bad Request".to_string(),
+            r#"{"error":{"message":"no peers configured (pass --peers http://host:port or POST {\"peer\":\"http://...\"})"}}"#.to_string(),
+        );
+    }
+
+    let mut results = Vec::new();
+    let mut total_fetched = 0usize;
+    let mut any_ok = false;
+    {
+        let _guard = srv.chain_lock.lock().unwrap();
+        for peer in &targets {
+            match sync_chain_from_peer_trusted(cp, peer, srv.trusted_pubkeys.as_deref(), |_, _| {}) {
+                Ok(rep) => {
+                    any_ok = true;
+                    total_fetched += rep.fetched_blocks;
+                    results.push(format!(
+                        "{{\"peer\":{},\"ok\":true,\"local_before\":{},\"peer_blocks\":{},\"fetched_blocks\":{},\"tip_hash\":{},\"signed_models\":{},\"signed_receipts\":{}}}",
+                        json_escape(peer),
+                        rep.local_before,
+                        rep.peer_blocks,
+                        rep.fetched_blocks,
+                        json_escape(&rep.tip_hash),
+                        rep.signed_models,
+                        rep.signed_receipts,
+                    ));
+                }
+                Err(e) => {
+                    results.push(format!(
+                        "{{\"peer\":{},\"ok\":false,\"error\":{}}}",
+                        json_escape(peer),
+                        json_escape(&e.to_string()),
+                    ));
+                }
+            }
+        }
+    }
+    if total_fetched > 0 {
+        try_reload_vault_from_chain(srv);
+    }
+    let status = if any_ok { "200 OK" } else { "502 Bad Gateway" };
+    let out = format!(
+        "{{\"ok\":{any_ok},\"total_fetched\":{total_fetched},\"results\":[{}]}}",
+        results.join(",")
+    );
+    (status.to_string(), out)
+}
+
+fn handle_vault_query(srv: &SharedServer, stream: &mut TcpStream, body: &str) -> io::Result<()> {
+    let parsed = match parse_json(body) {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = format!("{{\"error\":{{\"message\":{}}}}}", json_escape(&e));
+            return send_json(stream, "400 Bad Request", &msg);
+        }
+    };
+    let question = match parsed.get("question").and_then(|v| v.as_str()) {
+        Some(q) if !q.trim().is_empty() => q.trim().to_string(),
+        _ => {
+            return send_json(
+                stream,
+                "400 Bad Request",
+                r#"{"error":{"message":"missing non-empty 'question' string"}}"#,
+            );
+        }
+    };
+    let top_k = parsed
+        .get("top_k")
+        .and_then(|v| v.as_f64())
+        .map(|x| (x as usize).clamp(1, 12))
+        .unwrap_or(4);
+    let max_tokens = parsed
+        .get("max_tokens")
+        .and_then(|v| v.as_f64())
+        .map(|x| (x as usize).clamp(16, 1024))
+        .unwrap_or(160);
+    let temp = parsed
+        .get("temperature")
+        .and_then(|v| v.as_f64())
+        .map(|x| (x as f32).clamp(0.0, 1.5))
+        .unwrap_or(0.0);
+
+    if srv.vault_index.lock().unwrap().is_none() {
+        try_reload_vault_from_chain(srv);
+    }
+    let index_opt = srv.vault_index.lock().unwrap().clone();
+    let Some(index) = index_opt else {
+        return send_json(
+            stream,
+            "400 Bad Request",
+            r#"{"error":{"message":"no Knowledge Vault attached (start with `bitnet-tryte vault <folder>` or `serve --vault <path|vault.tchain>`)"}}"#,
+        );
+    };
+
+    let mut st = srv.engine.lock().unwrap();
+    let engine = &mut *st;
+    let t_ret = Instant::now();
+    let hits = index.search(&question, &engine.model, &engine.pool, top_k);
+    let ret_ms = t_ret.elapsed().as_secs_f64() * 1000.0;
+
+    let mut ctx_parts = Vec::new();
+    let mut cites_json = Vec::new();
+    for h in &hits {
+        let cite = format!("{}:L{}-L{}", h.chunk.source, h.chunk.start_line, h.chunk.end_line);
+        let preview: String = h.chunk.text.replace('\n', " ").chars().take(160).collect();
+        ctx_parts.push(format!("[{cite}]\n{}", h.chunk.text));
+        cites_json.push(format!(
+            "{{\"citation\":{},\"source\":{},\"start_line\":{},\"end_line\":{},\"score\":{:.4},\"cosine\":{:.4},\"lexical\":{:.4},\"preview\":{}}}",
+            json_escape(&cite),
+            json_escape(&h.chunk.source),
+            h.chunk.start_line,
+            h.chunk.end_line,
+            h.score,
+            h.cosine,
+            h.lexical,
+            json_escape(&preview),
+        ));
+    }
+
+    let system = "You are a precise, grounded offline Knowledge Vault assistant. Answer concisely using ONLY the provided excerpts and cite sources as [file:Lstart-Lend].";
+    let user_msg = format!("Verified excerpts:\n{}\n\nQuestion: {}", ctx_parts.join("\n\n"), question);
+    let prompt_str = engine.model.tokenizer.format_chat_prompt(system, &[], &user_msg);
+    let prompt_ids = engine.model.tokenizer.encode(&prompt_str, true);
+
+    let t_pre = Instant::now();
+    if let Some(vk) = engine.vk.as_mut() {
+        let _ = vk.prefill_incremental(&engine.model, &prompt_ids, &mut engine.scratch.logits);
+    } else {
+        engine.model.prefill_incremental(
+            &prompt_ids,
+            &mut engine.cache,
+            &mut engine.scratch,
+            &engine.pool,
+        );
+    }
+    let pre_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+
+    let sampler = SamplerConfig {
+        temperature: temp,
+        top_k: 40,
+        top_p: 0.9,
+        repeat_penalty: 1.08,
+        seed: 42,
+    };
+    let mut rng = 42u64;
+    let mut recent = prompt_ids.clone();
+    let mut pos = prompt_ids.len();
+    let mut next_tok = sample_token(&engine.scratch.logits, &recent, &sampler, &mut rng);
+    let mut answer = String::new();
+    let mut gen_tokens = 0usize;
+    let t_dec = Instant::now();
+    for step in 0..max_tokens {
+        if engine.model.tokenizer.is_stop_token(next_tok) {
+            break;
+        }
+        answer.push_str(&engine.model.tokenizer.decode_token(next_tok));
+        recent.push(next_tok);
+        gen_tokens += 1;
+        if step + 1 >= max_tokens {
+            break;
+        }
+        if let Some(vk) = engine.vk.as_mut() {
+            if vk
+                .forward_token(&engine.model, next_tok, pos, true, &mut engine.scratch.logits)
+                .is_err()
+            {
+                break;
+            }
+        } else {
+            engine.model.forward_token_pooled(
+                next_tok,
+                pos,
+                &mut engine.cache,
+                &mut engine.scratch,
+                &engine.pool,
+                true,
+            );
+        }
+        pos += 1;
+        let ws = recent.len().saturating_sub(64);
+        next_tok = sample_token(&engine.scratch.logits, &recent[ws..], &sampler, &mut rng);
+    }
+    let dec_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+    let dec_tps = gen_tokens as f64 / (dec_ms / 1000.0).max(1e-6);
+    let active_alias = engine.active_alias.clone();
+    drop(st);
+
+    let receipt = record_api_receipt(
+        srv,
+        &format!("vault:{active_alias}"),
+        &format!("vault_question={question} | citations={}", hits.len()),
+        answer.trim(),
+        42,
+        temp,
+        prompt_ids.len(),
+        gen_tokens,
+    );
+    let extra_headers = receipt.as_ref().map(receipt_http_headers).unwrap_or_default();
+    let rc_field = receipt
+        .as_ref()
+        .map(|r| format!(",\"tchain_receipt\":{}", receipt_to_json(r)))
+        .unwrap_or_default();
+
+    let out = format!(
+        "{{\"question\":{},\"answer\":{},\"model\":{},\"citations\":[{}],\"timings\":{{\"retrieve_ms\":{:.1},\"prefill_ms\":{:.1},\"decode_ms\":{:.1},\"prompt_tokens\":{},\"decode_tokens\":{},\"decode_tps\":{:.1}}}{rc_field}}}",
+        json_escape(&question),
+        json_escape(answer.trim()),
+        json_escape(&active_alias),
+        cites_json.join(","),
+        ret_ms,
+        pre_ms,
+        dec_ms,
+        prompt_ids.len(),
+        gen_tokens,
+        dec_tps,
+    );
+    send_json_with_headers(stream, "200 OK", &extra_headers, &out)
 }
 
 fn handle_ollama_tags_json(srv: &SharedServer) -> String {
@@ -1758,6 +2104,119 @@ fn handle_client(mut stream: TcpStream, srv: Arc<SharedServer>) {
             let body = handle_chain_status_json(&srv, true);
             let _ = send_json(&mut stream, "200 OK", &body);
         }
+        ("GET", "/v1/chain/report") => {
+            let Some(cp) = &srv.chain_path else {
+                let _ = send_json(&mut stream, "400 Bad Request", r#"{"error":{"message":"no --chain ledger attached"}}"#);
+                return;
+            };
+            let _guard = srv.chain_lock.lock().unwrap();
+            match ModelChain::load_file(cp) {
+                Ok(chain) => {
+                    let html = chain.generate_audit_report_html(
+                        &cp.display().to_string(),
+                        srv.trusted_pubkeys.as_deref(),
+                    );
+                    let _ = send_response(&mut stream, "200 OK", "text/html; charset=utf-8", html.as_bytes());
+                }
+                Err(e) => {
+                    let msg = format!("{{\"error\":{{\"message\":{}}}}}", json_escape(&e.to_string()));
+                    let _ = send_json(&mut stream, "404 Not Found", &msg);
+                }
+            }
+        }
+        ("GET", "/v1/mesh/status") => {
+            let body = handle_mesh_status_json(&srv);
+            let _ = send_json(&mut stream, "200 OK", &body);
+        }
+        ("POST", "/v1/mesh/sync") => {
+            let (status, body) = handle_mesh_sync(&srv, &req.body);
+            let _ = send_json(&mut stream, &status, &body);
+        }
+        ("POST", "/v1/vault/query") => {
+            let _ = handle_vault_query(&srv, &mut stream, &req.body);
+        }
+        ("GET", "/chain/info") => {
+            let Some(cp) = &srv.chain_path else {
+                let _ = send_json(&mut stream, "404 Not Found", r#"{"error":"no .tchain attached"}"#);
+                return;
+            };
+            let _guard = srv.chain_lock.lock().unwrap();
+            match ModelChain::load_file(cp) {
+                Ok(ch) => {
+                    let body = build_chain_info_json(&ch);
+                    let _ = send_json(&mut stream, "200 OK", &body);
+                }
+                Err(e) => {
+                    let msg = format!("{{\"error\":{}}}", json_escape(&e.to_string()));
+                    let _ = send_json(&mut stream, "404 Not Found", &msg);
+                }
+            }
+        }
+        ("GET", "/chain/raw") => {
+            let Some(cp) = &srv.chain_path else {
+                let _ = send_json(&mut stream, "404 Not Found", r#"{"error":"no .tchain attached"}"#);
+                return;
+            };
+            let _guard = srv.chain_lock.lock().unwrap();
+            match std::fs::read(cp) {
+                Ok(raw) => { let _ = send_response(&mut stream, "200 OK", "application/octet-stream", &raw); }
+                Err(e) => {
+                    let msg = format!("{{\"error\":{}}}", json_escape(&e.to_string()));
+                    let _ = send_json(&mut stream, "404 Not Found", &msg);
+                }
+            }
+        }
+        ("GET", "/chain/peers") => {
+            let list: Vec<String> = srv.peers.lock().unwrap().iter().map(|p| json_escape(p)).collect();
+            let out = format!(
+                "{{\"self_url\":{},\"peer_count\":{},\"peers\":[{}]}}",
+                json_escape(&srv.self_url),
+                list.len(),
+                list.join(","),
+            );
+            let _ = send_json(&mut stream, "200 OK", &out);
+        }
+        ("POST", "/chain/peers/announce") => {
+            let peer_cand = parse_json(&req.body)
+                .ok()
+                .and_then(|v| v.get("peer").and_then(|p| p.as_str()).map(|s| s.to_string()))
+                .unwrap_or_default();
+            let clean = peer_cand.trim().trim_end_matches('/').to_string();
+            let mut added = false;
+            if (clean.starts_with("http://") || clean.starts_with("https://"))
+                && clean != srv.self_url
+            {
+                let mut pg = srv.peers.lock().unwrap();
+                if !pg.contains(&clean) && pg.len() < 64 {
+                    pg.push(clean);
+                    added = true;
+                }
+            }
+            let list: Vec<String> = srv.peers.lock().unwrap().iter().map(|p| json_escape(p)).collect();
+            let out = format!(
+                "{{\"ok\":true,\"added\":{added},\"self_url\":{},\"peers\":[{}]}}",
+                json_escape(&srv.self_url),
+                list.join(","),
+            );
+            let _ = send_json(&mut stream, "200 OK", &out);
+        }
+        ("GET", p) if p.starts_with("/chain/block/") => {
+            let Some(cp) = &srv.chain_path else {
+                let _ = send_json(&mut stream, "404 Not Found", r#"{"error":"no .tchain attached"}"#);
+                return;
+            };
+            if let Some(Ok(h)) = p.strip_prefix("/chain/block/").map(|s| s.parse::<usize>()) {
+                let _guard = srv.chain_lock.lock().unwrap();
+                if let Ok(ch) = ModelChain::load_file(cp) {
+                    if let Some(blk) = ch.blocks.get(h) {
+                        let wire = blk.to_wire_bytes();
+                        let _ = send_response(&mut stream, "200 OK", "application/octet-stream", &wire);
+                        return;
+                    }
+                }
+            }
+            let _ = send_json(&mut stream, "404 Not Found", r#"{"error":"block not found"}"#);
+        }
         ("GET", "/api/version") => {
             let body = format!("{{\"version\":{}}}", json_escape(env!("CARGO_PKG_VERSION")));
             let _ = send_json(&mut stream, "200 OK", &body);
@@ -2059,14 +2518,26 @@ pub fn run_server(model: GgufBitnetModel, cfg: ServerConfig) -> io::Result<()> {
     println!("  Ollama   : http://{addr}/api/tags  (/api/chat + /api/generate + /api/embeddings)");
     println!("  Models   : http://{addr}/v1/models  ({cached_presets}/{} cached HF presets + dynamic pull)", PRESETS.len());
     if let Some(cp) = &cfg.chain_path {
-        if let Some(tkeys) = &cfg.trusted_pubkeys {
-            let ch = ModelChain::load_file(cp)?;
-            ch.verify_trusted_publishers(tkeys)
-                .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
+        if cp.is_file() {
+            if let Some(tkeys) = &cfg.trusted_pubkeys {
+                let ch = ModelChain::load_file(cp)?;
+                ch.verify_trusted_publishers(tkeys)
+                    .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
+            }
         }
         let sig_tag = if cfg.signing_key.is_some() { " + Ed25519 signed X-Tchain-Receipt headers" } else { " + SHA-256 receipts" };
         let trust_tag = cfg.trusted_pubkeys.as_ref().map(|k| format!(" + {} trusted publisher key(s) enforced", k.len())).unwrap_or_default();
-        println!("  .tchain  : {} (/v1/chain/status & /v1/chain/verify{sig_tag}{trust_tag})", cp.display());
+        println!("  .tchain  : {} (/v1/chain/status, /v1/chain/verify, /v1/chain/report, /v1/mesh/status{sig_tag}{trust_tag})", cp.display());
+    }
+    if !cfg.peers.is_empty() {
+        println!("  Mesh     : {} peer(s) ({}) · POST /v1/mesh/sync", cfg.peers.len(), cfg.peers.join(", "));
+    }
+    if let Some(ref vi) = cfg.vault_index {
+        println!(
+            "  Vault    : {} chunk(s) across {} file(s) · POST /v1/vault/query",
+            vi.chunks.len(),
+            vi.file_count
+        );
     }
     println!("  Active   : {active_alias} ({}, {} layers, d={}, vocab={})", model.cfg.arch, model.cfg.n_layers, model.cfg.d_model, model.cfg.vocab_size);
     println!("  Backend  : {} ({} threads) | Head: {} | KV: {}", TmacMatrix::simd_backend_name(), cfg.threads, model.head_mode_name(), cfg.kv_mode.as_str());
@@ -2116,6 +2587,17 @@ pub fn run_server(model: GgufBitnetModel, cfg: ServerConfig) -> io::Result<()> {
     let scratch = ForwardScratch::new(&model.cfg);
     let cache = GgufKvCache::new_with_mode(model.cfg.n_layers, cfg.kv_mode);
     let pool = TmacPool::new(cfg.threads);
+    let self_url = format!("http://{addr}");
+    let clean_peers: Vec<String> = cfg
+        .peers
+        .iter()
+        .map(|p| p.trim().trim_end_matches('/').to_string())
+        .filter(|p| (p.starts_with("http://") || p.starts_with("https://")) && p != &self_url)
+        .collect();
+    // Best-effort 1-hop peer gossip announce on startup
+    for p in &clean_peers {
+        let _ = announce_and_discover_peers(p, &self_url);
+    }
     let shared = Arc::new(SharedServer {
         kv_mode: cfg.kv_mode,
         q8_head: cfg.q8_head,
@@ -2125,6 +2607,10 @@ pub fn run_server(model: GgufBitnetModel, cfg: ServerConfig) -> io::Result<()> {
         chain_path: cfg.chain_path,
         signing_key: cfg.signing_key,
         trusted_pubkeys: cfg.trusted_pubkeys,
+        self_url,
+        peers: Mutex::new(clean_peers),
+        vault_index: Mutex::new(cfg.vault_index),
+        vault_label: Mutex::new(cfg.vault_label),
         chain_lock: Mutex::new(()),
         default_system: cfg.default_system,
         threads: cfg.threads,
@@ -2144,6 +2630,9 @@ pub fn run_server(model: GgufBitnetModel, cfg: ServerConfig) -> io::Result<()> {
             pool,
         }),
     });
+    if shared.vault_index.lock().unwrap().is_none() {
+        try_reload_vault_from_chain(&shared);
+    }
 
     for incoming in listener.incoming() {
         match incoming {
