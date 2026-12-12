@@ -616,6 +616,7 @@ fn cmd_serve(args: &[String]) {
     let mut kv_mode = KvQuantMode::F32;
     let mut threads = default_threads();
     let mut chain_path: Option<std::path::PathBuf> = None;
+    let mut key_path: Option<std::path::PathBuf> = None;
     let mut default_system = "You are a helpful, concise AI assistant.".to_string();
     let mut i = 0;
     while i < args.len() {
@@ -623,6 +624,7 @@ fn cmd_serve(args: &[String]) {
             "--host" if i + 1 < args.len() => { host = args[i + 1].clone(); i += 2; }
             "--port" if i + 1 < args.len() => { port = args[i + 1].parse().expect("invalid port"); i += 2; }
             "--chain" if i + 1 < args.len() => { chain_path = Some(std::path::PathBuf::from(&args[i + 1])); i += 2; }
+            "--key" if i + 1 < args.len() => { key_path = Some(std::path::PathBuf::from(&args[i + 1])); i += 2; }
             "--q8-head" => { q8_head_override = Some(true); i += 1; }
             "--f16-head" => { q8_head_override = Some(false); i += 1; }
             "--q8-kv" => { kv_mode = KvQuantMode::Q8; i += 1; }
@@ -635,6 +637,12 @@ fn cmd_serve(args: &[String]) {
             _ => i += 1,
         }
     }
+    let signing_key = key_path.as_deref().map(|kp| {
+        Ed25519Keypair::load_tkey(kp).unwrap_or_else(|e| {
+            eprintln!("Failed to load Ed25519 key {}: {e}", kp.display());
+            std::process::exit(1);
+        }).0
+    });
     let chosen = model_arg.unwrap_or_else(|| {
         PRESETS
             .iter()
@@ -663,6 +671,7 @@ fn cmd_serve(args: &[String]) {
             q8_head,
             initial_alias,
             chain_path,
+            signing_key,
             default_system,
             load_ms,
         },
@@ -969,8 +978,9 @@ fn print_chain_help() {
     println!("  bitnet-tryte chain keygen <out.tkey> [--label name]");
     println!("  bitnet-tryte chain init <file.tchain> [--difficulty 8] [--with-demo] [--key publisher.tkey]");
     println!("  bitnet-tryte chain embed <file.tchain> <preset|model.gguf|demo> [--name ID] [--chunk-mb 4] [--key publisher.tkey]");
+    println!("  bitnet-tryte chain pack <out.tchain> <m1,m2,...> [--chunk-mb 16] [--difficulty 8] [--key publisher.tkey]");
     println!("  bitnet-tryte chain serve <file.tchain> [--host 127.0.0.1] [--port 8090]");
-    println!("  bitnet-tryte chain sync <local.tchain> <http://peer:8090>");
+    println!("  bitnet-tryte chain sync <local.tchain> <http://peer:8090> [--peers http://p2:8090,http://p3:8090]");
     println!("  bitnet-tryte chain list <file.tchain>");
     println!("  bitnet-tryte chain inspect <file.tchain>");
     println!("  bitnet-tryte chain verify <file.tchain>");
@@ -1052,38 +1062,148 @@ fn cmd_chain(args: &[String]) {
                 std::process::exit(1);
             }
         }
+        "pack" => {
+            if args.len() < 3 {
+                print_chain_help();
+                std::process::exit(2);
+            }
+            let out_path = Path::new(&args[1]);
+            let model_specs: Vec<String> = args[2]
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let mut chunk_mb = 16usize;
+            let mut diff = DEFAULT_DIFFICULTY;
+            let mut key_path: Option<String> = None;
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--chunk-mb" if i + 1 < args.len() => { chunk_mb = args[i + 1].parse().unwrap_or(16).max(1); i += 2; }
+                    "--difficulty" if i + 1 < args.len() => { diff = args[i + 1].parse().unwrap_or(DEFAULT_DIFFICULTY); i += 2; }
+                    "--key" if i + 1 < args.len() => { key_path = Some(args[i + 1].clone()); i += 2; }
+                    _ => i += 1,
+                }
+            }
+            let signer = key_path.as_deref().map(|kp| {
+                Ed25519Keypair::load_tkey(Path::new(kp)).unwrap_or_else(|e| {
+                    eprintln!("Failed to load key {kp}: {e}");
+                    std::process::exit(1);
+                }).0
+            });
+            let mut chain = if out_path.is_file() {
+                ModelChain::load_file(out_path).unwrap_or_else(|e| {
+                    eprintln!("Failed to load {}: {e}", out_path.display());
+                    std::process::exit(1);
+                })
+            } else {
+                ModelChain::new(diff, "bitnet-tryte multi-model cartridge")
+            };
+            let t0 = Instant::now();
+            let chunk_bytes = chunk_mb * 1024 * 1024;
+            let mut summary_lines = Vec::new();
+            for spec in &model_specs {
+                let (mid, raw_bytes) = if spec == "demo" {
+                    ("bitnet-demo-tq1".to_string(), build_demo_bitnet_gguf_bytes())
+                } else {
+                    let (path, preset) = resolve_model_arg(spec, true).unwrap_or_else(|e| {
+                        eprintln!("Failed to resolve '{spec}': {e}");
+                        std::process::exit(1);
+                    });
+                    let id = preset
+                        .map(|p| p.alias.to_string())
+                        .unwrap_or_else(|| path.file_stem().and_then(|s| s.to_str()).unwrap_or("model").to_string());
+                    let bytes = std::fs::read(&path).unwrap_or_else(|e| {
+                        eprintln!("Failed to read {}: {e}", path.display());
+                        std::process::exit(1);
+                    });
+                    (id, bytes)
+                };
+                let info = chain
+                    .embed_model_bytes_signed(&mid, &raw_bytes, chunk_bytes, signer.as_ref(), |done, total| {
+                        term::print_inline_progress(&format!("Packing {mid}"), done, total);
+                    })
+                    .unwrap_or_else(|e| {
+                        eprintln!("Pack embed failed for {mid}: {e}");
+                        std::process::exit(1);
+                    });
+                summary_lines.push(format!(
+                    "  {} {:<22} {:>6.2} MB · {} shards · merkle={}..{}",
+                    term::bold_emerald("✓"),
+                    term::bold_cyan(&info.model_id),
+                    info.total_bytes as f64 / 1_048_576.0,
+                    info.shard_count,
+                    &info.merkle_root[..14],
+                    if info.signature.is_some() { " [Ed25519]" } else { "" },
+                ));
+            }
+            chain.save_file(out_path).unwrap_or_else(|e| {
+                eprintln!("Failed to save {}: {e}", out_path.display());
+                std::process::exit(1);
+            });
+            let rep = chain.verify();
+            summary_lines.push(String::new());
+            summary_lines.push(format!(
+                "{} {} ({} blocks, {} models, {} Ed25519 signed, valid={}, {:.2} s)",
+                term::dim("Cartridge:"),
+                term::cyan(&out_path.display().to_string()),
+                rep.block_count,
+                rep.model_count,
+                rep.signed_models,
+                rep.valid,
+                t0.elapsed().as_secs_f64(),
+            ));
+            term::print_card(&term::bold_violet("Multi-Model .tchain Cartridge Packed"), &summary_lines);
+        }
         "sync" => {
             if args.len() < 3 {
                 print_chain_help();
                 std::process::exit(2);
             }
             let local_path = Path::new(&args[1]);
-            let peer_url = &args[2];
-            let t0 = Instant::now();
-            let rep = sync_chain_from_peer(local_path, peer_url, |done, total| {
-                term::print_inline_progress("Syncing blocks", done, total);
-            })
-            .unwrap_or_else(|e| {
-                eprintln!("Sync failed: {e}");
-                std::process::exit(1);
-            });
-            term::print_card(
-                &term::bold_emerald(".tchain Peer Sync Complete"),
-                &[
-                    format!("{} {} -> {}", term::dim("Peer   :"), term::cyan(peer_url), local_path.display()),
-                    format!(
-                        "{} {} fetched ({} -> {} total blocks) in {:.2} s · Ed25519 signed: {} models, {} receipts",
-                        term::dim("Blocks :"),
-                        term::bold_emerald(&rep.fetched_blocks.to_string()),
-                        rep.local_before,
-                        rep.peer_blocks,
-                        t0.elapsed().as_secs_f64(),
-                        rep.signed_models,
-                        rep.signed_receipts,
-                    ),
-                    format!("{} {}", term::dim("Tip    :"), term::cyan(&rep.tip_hash)),
-                ],
-            );
+            let mut peers: Vec<String> = args[2]
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let mut i = 3;
+            while i < args.len() {
+                if args[i] == "--peers" && i + 1 < args.len() {
+                    for p in args[i + 1].split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                        peers.push(p.to_string());
+                    }
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            for peer_url in &peers {
+                let t0 = Instant::now();
+                let rep = sync_chain_from_peer(local_path, peer_url, |done, total| {
+                    term::print_inline_progress("Syncing blocks", done, total);
+                })
+                .unwrap_or_else(|e| {
+                    eprintln!("Sync from {peer_url} failed: {e}");
+                    std::process::exit(1);
+                });
+                term::print_card(
+                    &term::bold_emerald(".tchain Peer Sync Complete"),
+                    &[
+                        format!("{} {} -> {}", term::dim("Peer   :"), term::cyan(peer_url), local_path.display()),
+                        format!(
+                            "{} {} fetched ({} -> {} total blocks) in {:.2} s · Ed25519 signed: {} models, {} receipts",
+                            term::dim("Blocks :"),
+                            term::bold_emerald(&rep.fetched_blocks.to_string()),
+                            rep.local_before,
+                            rep.peer_blocks,
+                            t0.elapsed().as_secs_f64(),
+                            rep.signed_models,
+                            rep.signed_receipts,
+                        ),
+                        format!("{} {}", term::dim("Tip    :"), term::cyan(&rep.tip_hash)),
+                    ],
+                );
+            }
         }
         "init" => {
             if args.len() < 2 {

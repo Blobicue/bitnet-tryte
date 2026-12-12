@@ -59,6 +59,11 @@ const PRESETS = {
     sizeMB: 491.4,
     url: 'https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf',
   },
+  'granite-moe-400m': {
+    name: 'IBM Granite-3.1-1B-A400M (Q2_K, 400M Active Sparse MoE)',
+    sizeMB: 489.0,
+    url: 'https://huggingface.co/bartowski/granite-3.1-1b-a400m-instruct-GGUF/resolve/main/granite-3.1-1b-a400m-instruct-Q2_K.gguf',
+  },
   'llama-32-1b-q2k': {
     name: 'Meta Llama-3.2-1B-Instruct (Q2_K, 1.24B)',
     sizeMB: 554.0,

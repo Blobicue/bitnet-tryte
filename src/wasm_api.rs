@@ -827,9 +827,18 @@ pub extern "C" fn wasm_gpu_stage_layer_matrix(layer_idx: usize, mat_id: u32) -> 
             1 => &layer.wk,
             2 => &layer.wv,
             3 => &layer.wo,
-            4 => &layer.w_gate,
-            5 => &layer.w_up,
-            6 => &layer.w_down,
+            4 => match layer.dense_ffn() {
+                Some(df) => &df.w_gate,
+                None => return set_result(r#"{"error":"Sparse MoE layer uses WASM simd128 backend"}"#.into()),
+            },
+            5 => match layer.dense_ffn() {
+                Some(df) => &df.w_up,
+                None => return set_result(r#"{"error":"Sparse MoE layer uses WASM simd128 backend"}"#.into()),
+            },
+            6 => match layer.dense_ffn() {
+                Some(df) => &df.w_down,
+                None => return set_result(r#"{"error":"Sparse MoE layer uses WASM simd128 backend"}"#.into()),
+            },
             _ => return set_result(r#"{"error":"invalid mat_id"}"#.into()),
         };
         let (nr, cp, qs_len, sc_len) = GPU_U32_BUF.with(|ub| {
@@ -930,9 +939,18 @@ pub extern "C" fn wasm_gpu_stage_layer_matrix_q4(layer_idx: usize, mat_id: u32) 
             1 => &layer.wk,
             2 => &layer.wv,
             3 => &layer.wo,
-            4 => &layer.w_gate,
-            5 => &layer.w_up,
-            6 => &layer.w_down,
+            4 => match layer.dense_ffn() {
+                Some(df) => &df.w_gate,
+                None => return set_result(r#"{"error":"Sparse MoE layer uses WASM simd128 backend"}"#.into()),
+            },
+            5 => match layer.dense_ffn() {
+                Some(df) => &df.w_up,
+                None => return set_result(r#"{"error":"Sparse MoE layer uses WASM simd128 backend"}"#.into()),
+            },
+            6 => match layer.dense_ffn() {
+                Some(df) => &df.w_down,
+                None => return set_result(r#"{"error":"Sparse MoE layer uses WASM simd128 backend"}"#.into()),
+            },
             _ => return set_result(r#"{"error":"invalid mat_id"}"#.into()),
         };
         let mut tmp_qs = Vec::new();

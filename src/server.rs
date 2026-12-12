@@ -2,14 +2,23 @@
 //! powered strictly by `std::net::TcpListener` (`0` external crates!).
 //!
 //! Endpoints:
-//! - `GET  /`                     — Embedded offline dark-mode Web Chat UI (`src/web_ui.html`)
+//! - `GET  /`                     — Embedded offline dark-mode Web Chat UI + `.tchain` Ledger (`src/web_ui.html`)
 //! - `GET  /health`               — Instant non-blocking server/model health & KV length
 //! - `GET  /v1/models`            — OpenAI model list + `bitnet_tryte` hardware telemetry
-//! - `POST /v1/chat/completions`  — OpenAI Chat Completions (`stream: true|false`, incremental KV reuse)
+//! - `POST /v1/models/switch`     — Hot-swap active model (preset, `.gguf`, `hf:...`, or `chain:<id>`)
+//! - `POST /v1/chat/completions`  — OpenAI Chat Completions (`stream`, `response_format`, `tools`/`tool_calls`, signed `.tchain` receipts)
 //! - `POST /v1/completions`       — OpenAI Legacy Completions (`stream: true|false`)
+//! - `POST /v1/embeddings`        — OpenAI L2-normalized dense text embeddings
+//! - `GET  /v1/chain/status`      — Live `.tchain` ledger status, embedded models & recent signed receipts
+//! - `GET  /v1/chain/verify`      — Full cryptographic SHA-256 + Merkle + Ed25519 verification audit
+//! - `GET  /api/tags`             — Ollama-compatible model list
+//! - `POST /api/chat`             — Ollama-compatible chat (NDJSON streaming + non-streaming)
+//! - `POST /api/generate`         — Ollama-compatible completion
+//! - `POST /api/embeddings`       — Ollama-compatible dense embeddings (`/api/embed` alias)
 //! - `POST /v1/reset`             — Clear KV cache cleanly
 
-use crate::chain::ModelChain;
+use crate::chain::{hex_encode, sha256, InferenceReceiptInfo, ModelChain};
+use crate::ed25519::Ed25519Keypair;
 use crate::gguf::GgufFile;
 use crate::gguf_model::{
     sample_token, ForwardScratch, GgufBitnetModel, GgufKvCache, KvQuantMode, LoadOptions,
@@ -35,6 +44,7 @@ pub struct ServerConfig {
     pub q8_head: bool,
     pub initial_alias: String,
     pub chain_path: Option<PathBuf>,
+    pub signing_key: Option<Ed25519Keypair>,
     pub default_system: String,
     pub load_ms: f64,
 }
@@ -53,6 +63,8 @@ struct SharedServer {
     kv_mode: KvQuantMode,
     q8_head: bool,
     chain_path: Option<PathBuf>,
+    signing_key: Option<Ed25519Keypair>,
+    chain_lock: Mutex<()>,
     default_system: String,
     threads: usize,
     kv_len: AtomicUsize,
@@ -134,19 +146,29 @@ fn read_http_request(stream: &mut TcpStream) -> io::Result<Option<HttpRequest>> 
     Ok(Some(HttpRequest { method, path, body }))
 }
 
-fn send_response(
+fn send_response_with_headers(
     stream: &mut TcpStream,
     status: &str,
     content_type: &str,
+    extra_headers: &[(&str, String)],
     body: &[u8],
 ) -> io::Result<()> {
+    let mut extra = String::new();
+    for (k, v) in extra_headers {
+        extra.push_str(k);
+        extra.push_str(": ");
+        extra.push_str(v);
+        extra.push_str("\r\n");
+    }
     let hdr = format!(
         "HTTP/1.1 {status}\r\n\
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
          Access-Control-Allow-Origin: *\r\n\
          Access-Control-Allow-Headers: Content-Type, Authorization\r\n\
+         Access-Control-Expose-Headers: X-Tchain-Receipt-Hash, X-Tchain-Block-Height, X-Tchain-Output-Sha256, X-Tchain-Ed25519-Pubkey, X-Tchain-Ed25519-Signature\r\n\
          Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+         {extra}\
          Connection: close\r\n\r\n",
         body.len()
     );
@@ -155,8 +177,38 @@ fn send_response(
     stream.flush()
 }
 
+fn send_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+) -> io::Result<()> {
+    send_response_with_headers(stream, status, content_type, &[], body)
+}
+
 fn send_json(stream: &mut TcpStream, status: &str, json: &str) -> io::Result<()> {
     send_response(stream, status, "application/json; charset=utf-8", json.as_bytes())
+}
+
+fn send_json_with_headers(
+    stream: &mut TcpStream,
+    status: &str,
+    extra_headers: &[(&str, String)],
+    json: &str,
+) -> io::Result<()> {
+    send_response_with_headers(stream, status, "application/json; charset=utf-8", extra_headers, json.as_bytes())
+}
+
+fn send_ndjson_headers(stream: &mut TcpStream) -> io::Result<()> {
+    let hdr = "HTTP/1.1 200 OK\r\n\
+               Content-Type: application/x-ndjson; charset=utf-8\r\n\
+               Cache-Control: no-cache\r\n\
+               Access-Control-Allow-Origin: *\r\n\
+               Access-Control-Allow-Headers: Content-Type, Authorization\r\n\
+               Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+               Connection: close\r\n\r\n";
+    stream.write_all(hdr.as_bytes())?;
+    stream.flush()
 }
 
 fn send_sse_headers(stream: &mut TcpStream) -> io::Result<()> {
@@ -195,12 +247,139 @@ fn extract_content_text(val: &JsonValue) -> String {
     String::new()
 }
 
+/// Serialize a `JsonValue` back into compact canonical JSON (used for OpenAI `tools` schemas & `arguments`).
+fn json_value_to_string(v: &JsonValue) -> String {
+    match v {
+        JsonValue::Null => "null".to_string(),
+        JsonValue::Bool(b) => if *b { "true".to_string() } else { "false".to_string() },
+        JsonValue::Num(n) => {
+            if n.fract() == 0.0 && n.abs() < 9e15 {
+                format!("{}", *n as i64)
+            } else {
+                format!("{n}")
+            }
+        }
+        JsonValue::Str(s) => json_escape(s),
+        JsonValue::Array(arr) => {
+            let inner: Vec<String> = arr.iter().map(json_value_to_string).collect();
+            format!("[{}]", inner.join(","))
+        }
+        JsonValue::Object(map) => {
+            let inner: Vec<String> = map
+                .iter()
+                .map(|(k, val)| format!("{}:{}", json_escape(k), json_value_to_string(val)))
+                .collect();
+            format!("{{{}}}", inner.join(","))
+        }
+    }
+}
+
+/// Format an OpenAI `tools` array into compact prompt instructions + return declared function names.
+pub fn format_tools_instruction(tools: &[JsonValue]) -> (String, Vec<String>) {
+    let mut names = Vec::new();
+    let mut defs = Vec::new();
+    for t in tools {
+        let f = t.get("function").unwrap_or(t);
+        let Some(name) = f.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        names.push(name.to_string());
+        let desc = f.get("description").and_then(|v| v.as_str()).unwrap_or("");
+        let params = f.get("parameters").map(json_value_to_string).unwrap_or_else(|| "{}".to_string());
+        defs.push(format!("- {name}({params}): {desc}"));
+    }
+    if names.is_empty() {
+        return (String::new(), names);
+    }
+    let inst = format!(
+        "\n\nAvailable tools:\n{}\nTo call a tool, respond ONLY with valid JSON: {{\"name\":\"<tool_name>\",\"arguments\":{{...}}}}",
+        defs.join("\n")
+    );
+    (inst, names)
+}
+
+/// Extract OpenAI-compatible `(call_id, fn_name, arguments_json)` tool calls from model output.
+pub fn extract_tool_calls(
+    text: &str,
+    allowed_names: &[String],
+    req_id: u64,
+) -> Option<Vec<(String, String, String)>> {
+    if allowed_names.is_empty() {
+        return None;
+    }
+    let mut calls = Vec::new();
+    let mut search = text;
+    let mut idx = 0usize;
+    while let Some(start) = search.find("<tool_call>") {
+        let after = &search[start + "<tool_call>".len()..];
+        let body = if let Some(end) = after.find("</tool_call>") {
+            search = &after[end + "</tool_call>".len()..];
+            after[..end].trim()
+        } else {
+            search = "";
+            after.trim()
+        };
+        if let Ok(obj) = parse_json(body) {
+            if let Some(name) = obj.get("name").and_then(|v| v.as_str()) {
+                if allowed_names.iter().any(|n| n == name) {
+                    let args = obj
+                        .get("arguments")
+                        .map(|a| {
+                            if let Some(s) = a.as_str() {
+                                s.to_string()
+                            } else {
+                                json_value_to_string(a)
+                            }
+                        })
+                        .unwrap_or_else(|| "{}".to_string());
+                    idx += 1;
+                    calls.push((format!("call_tryte_{req_id}_{idx}"), name.to_string(), args));
+                }
+            }
+        }
+    }
+    if calls.is_empty() {
+        // Fallback: detect raw JSON `{"name":"...","arguments":{...}}` anywhere in output
+        if let (Some(lb), Some(rb)) = (text.find('{'), text.rfind('}')) {
+            if rb > lb {
+                if let Ok(obj) = parse_json(&text[lb..=rb]) {
+                    if let Some(name) = obj.get("name").and_then(|v| v.as_str()) {
+                        if allowed_names.iter().any(|n| n == name) {
+                            let args = obj
+                                .get("arguments")
+                                .map(|a| {
+                                    if let Some(s) = a.as_str() {
+                                        s.to_string()
+                                    } else {
+                                        json_value_to_string(a)
+                                    }
+                                })
+                                .unwrap_or_else(|| "{}".to_string());
+                            calls.push((format!("call_tryte_{req_id}_1"), name.to_string(), args));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if calls.is_empty() { None } else { Some(calls) }
+}
+
 /// Convert OpenAI `messages` array into a formatted chat prompt string matching `BpeTokenizer::format_chat_prompt`.
 pub fn format_openai_messages(
     srv_default_system: &str,
     messages: &[JsonValue],
     model: &GgufBitnetModel,
 ) -> Result<String, String> {
+    format_openai_messages_with_tools(srv_default_system, messages, &[], model).map(|(p, _)| p)
+}
+
+fn format_openai_messages_with_tools(
+    srv_default_system: &str,
+    messages: &[JsonValue],
+    tools: &[JsonValue],
+    model: &GgufBitnetModel,
+) -> Result<(String, Vec<String>), String> {
     let mut system = srv_default_system.to_string();
     let mut turns: Vec<(String, String)> = Vec::new();
     let mut pending_user: Option<String> = None;
@@ -218,6 +397,14 @@ pub fn format_openai_messages(
                 }
                 pending_user = Some(content);
             }
+            "tool" => {
+                let tname = msg.get("name").and_then(|v| v.as_str()).unwrap_or("tool");
+                let formatted = format!("[Tool result ({tname})]: {content}");
+                if let Some(prev_u) = pending_user.take() {
+                    turns.push((prev_u, String::new()));
+                }
+                pending_user = Some(formatted);
+            }
             "assistant" => {
                 if let Some(u) = pending_user.take() {
                     turns.push((u, content));
@@ -227,8 +414,13 @@ pub fn format_openai_messages(
         }
     }
 
-    let user_msg = pending_user.ok_or_else(|| "messages must end with a user message".to_string())?;
-    Ok(model.tokenizer.format_chat_prompt(&system, &turns, &user_msg))
+    let (tool_inst, tool_names) = format_tools_instruction(tools);
+    if !tool_inst.is_empty() {
+        system.push_str(&tool_inst);
+    }
+
+    let user_msg = pending_user.ok_or_else(|| "messages must end with a user or tool message".to_string())?;
+    Ok((model.tokenizer.format_chat_prompt(&system, &turns, &user_msg), tool_names))
 }
 
 fn parse_sampler_and_limits(body: &JsonValue) -> (SamplerConfig, usize, bool, Vec<String>, bool) {
@@ -514,14 +706,291 @@ fn handle_models_json(srv: &SharedServer) -> String {
     format!("{{\"object\":\"list\",\"data\":[{}]}}", entries.join(","))
 }
 
+fn record_api_receipt(
+    srv: &SharedServer,
+    model_alias: &str,
+    prompt: &str,
+    output: &str,
+    seed: u64,
+    temp: f32,
+    prompt_tokens: usize,
+    gen_tokens: usize,
+) -> Option<InferenceReceiptInfo> {
+    let cp = srv.chain_path.as_ref()?;
+    let _guard = srv.chain_lock.lock().unwrap();
+    let mut chain = if cp.is_file() {
+        ModelChain::load_file(cp).ok()?
+    } else {
+        ModelChain::new(8, "bitnet-tryte live API receipt ledger")
+    };
+    let bare_id = model_alias.strip_prefix("chain:").unwrap_or(model_alias);
+    let merkle_root = chain
+        .list_models()
+        .into_iter()
+        .find(|m| m.model_id == bare_id)
+        .map(|m| m.merkle_root)
+        .unwrap_or_else(|| format!("external:{}", hex_encode(&sha256(model_alias.as_bytes()))));
+    let rc = chain.record_inference_receipt_signed(
+        model_alias,
+        &merkle_root,
+        prompt,
+        output,
+        seed,
+        temp,
+        prompt_tokens,
+        gen_tokens,
+        srv.signing_key.as_ref(),
+    );
+    if chain.save_file(cp).is_ok() {
+        Some(rc)
+    } else {
+        None
+    }
+}
+
+fn receipt_to_json(rc: &InferenceReceiptInfo) -> String {
+    let pub_s = rc
+        .signer_pubkey
+        .as_deref()
+        .map(json_escape)
+        .unwrap_or_else(|| "null".to_string());
+    let sig_s = rc
+        .signature
+        .as_deref()
+        .map(json_escape)
+        .unwrap_or_else(|| "null".to_string());
+    format!(
+        "{{\"block_height\":{},\"block_hash\":{},\"model_id\":{},\"model_merkle_root\":{},\"prompt_sha256\":{},\"output_sha256\":{},\"signer_pubkey\":{pub_s},\"signature\":{sig_s}}}",
+        rc.block_height,
+        json_escape(&rc.block_hash),
+        json_escape(&rc.model_id),
+        json_escape(&rc.model_merkle_root),
+        json_escape(&rc.prompt_sha256),
+        json_escape(&rc.output_sha256),
+    )
+}
+
+fn receipt_http_headers(rc: &InferenceReceiptInfo) -> Vec<(&'static str, String)> {
+    let mut h = vec![
+        ("X-Tchain-Receipt-Hash", rc.block_hash.clone()),
+        ("X-Tchain-Block-Height", rc.block_height.to_string()),
+        ("X-Tchain-Output-Sha256", rc.output_sha256.clone()),
+    ];
+    if let Some(pk) = &rc.signer_pubkey {
+        h.push(("X-Tchain-Ed25519-Pubkey", pk.clone()));
+    }
+    if let Some(sig) = &rc.signature {
+        h.push(("X-Tchain-Ed25519-Signature", sig.clone()));
+    }
+    h
+}
+
+fn handle_chain_status_json(srv: &SharedServer, full_verify: bool) -> String {
+    let Some(cp) = &srv.chain_path else {
+        return r#"{"attached":false,"valid":false,"block_count":0,"models":[],"recent_receipts":[]}"#.to_string();
+    };
+    let _guard = srv.chain_lock.lock().unwrap();
+    let chain = match ModelChain::load_file(cp) {
+        Ok(c) => c,
+        Err(e) => {
+            return format!(
+                "{{\"attached\":true,\"valid\":false,\"error\":{}}}",
+                json_escape(&e.to_string())
+            );
+        }
+    };
+    let rep = chain.verify();
+    let models_json: Vec<String> = chain
+        .list_models()
+        .into_iter()
+        .map(|m| {
+            format!(
+                "{{\"model_id\":{},\"arch\":{},\"size_mb\":{:.2},\"shards\":{},\"merkle_root\":{},\"signed\":{}}}",
+                json_escape(&m.model_id),
+                json_escape(&m.arch),
+                m.total_bytes as f64 / 1_048_576.0,
+                m.shard_count,
+                json_escape(&m.merkle_root),
+                m.signature.is_some(),
+            )
+        })
+        .collect();
+    let receipts = chain.list_receipts();
+    let recent_json: Vec<String> = receipts
+        .iter()
+        .rev()
+        .take(12)
+        .map(|r| {
+            format!(
+                "{{\"block_height\":{},\"block_hash\":{},\"model_id\":{},\"output_sha256\":{},\"tokens\":{},\"signed\":{},\"preview\":{}}}",
+                r.block_height,
+                json_escape(&r.block_hash),
+                json_escape(&r.model_id),
+                json_escape(&r.output_sha256),
+                r.prompt_tokens + r.generated_tokens,
+                r.signature.is_some(),
+                json_escape(&r.output_preview),
+            )
+        })
+        .collect();
+    let err_json: Vec<String> = rep.errors.iter().map(|e| json_escape(e)).collect();
+    let signer_pub = srv
+        .signing_key
+        .as_ref()
+        .map(|k| json_escape(&k.public_hex()))
+        .unwrap_or_else(|| "null".to_string());
+    let mode = if full_verify { "full_cryptographic_audit" } else { "status" };
+    format!(
+        "{{\"attached\":true,\"mode\":{},\"file\":{},\"valid\":{},\"block_count\":{},\"tip_hash\":{},\"model_count\":{},\"receipt_count\":{},\"signed_models\":{},\"signed_receipts\":{},\"node_pubkey\":{signer_pub},\"errors\":[{}],\"models\":[{}],\"recent_receipts\":[{}]}}",
+        json_escape(mode),
+        json_escape(&cp.display().to_string()),
+        rep.valid,
+        rep.block_count,
+        json_escape(&rep.tip_hash),
+        rep.model_count,
+        rep.receipt_count,
+        rep.signed_models,
+        rep.signed_receipts,
+        err_json.join(","),
+        models_json.join(","),
+        recent_json.join(","),
+    )
+}
+
+fn handle_ollama_tags_json(srv: &SharedServer) -> String {
+    let st = srv.engine.lock().unwrap();
+    let mut items = Vec::new();
+    let total_bytes = (st.model.tmac_weight_bytes() + st.model.embedding_bytes()) as u64;
+    items.push(format!(
+        "{{\"name\":{},\"model\":{},\"size\":{total_bytes},\"details\":{{\"family\":{},\"format\":\"gguf\",\"quantization_level\":{}}}}}",
+        json_escape(&st.active_alias),
+        json_escape(&st.active_alias),
+        json_escape(&st.model.cfg.arch),
+        json_escape(st.model.head_mode_name()),
+    ));
+    if let Some(cp) = &srv.chain_path {
+        if let Ok(chain) = ModelChain::load_file(cp) {
+            for m in chain.list_models() {
+                let cid = format!("chain:{}", m.model_id);
+                if cid == st.active_alias {
+                    continue;
+                }
+                items.push(format!(
+                    "{{\"name\":{},\"model\":{},\"size\":{},\"details\":{{\"family\":{},\"format\":\"tchain\",\"quantization_level\":\"merkle\"}}}}",
+                    json_escape(&cid),
+                    json_escape(&cid),
+                    m.total_bytes,
+                    json_escape(&m.arch),
+                ));
+            }
+        }
+    }
+    for p in PRESETS {
+        if p.alias == st.active_alias {
+            continue;
+        }
+        if find_local_preset(p).is_some() {
+            items.push(format!(
+                "{{\"name\":{},\"model\":{},\"size\":{},\"details\":{{\"family\":{},\"format\":\"gguf\",\"quantization_level\":{}}}}}",
+                json_escape(p.alias),
+                json_escape(p.alias),
+                (p.size_mb as u64) * 1_048_576,
+                json_escape(p.category),
+                json_escape(p.quant_summary),
+            ));
+        }
+    }
+    format!("{{\"models\":[{}]}}", items.join(","))
+}
+
+fn handle_embeddings(
+    srv: &SharedServer,
+    stream: &mut TcpStream,
+    parsed: &JsonValue,
+    ollama_style: bool,
+) -> io::Result<()> {
+    let req_model = parsed.get("model").and_then(|v| v.as_str());
+    let mut inputs: Vec<String> = Vec::new();
+    if let Some(inp) = parsed.get("input").or_else(|| parsed.get("prompt")) {
+        if let Some(s) = inp.as_str() {
+            inputs.push(s.to_string());
+        } else if let Some(arr) = inp.as_array() {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    inputs.push(s.to_string());
+                }
+            }
+        }
+    }
+    if inputs.is_empty() {
+        return send_json(stream, "400 Bad Request", r#"{"error":{"message":"missing 'input' (or 'prompt') string/array"}}"#);
+    }
+    let mut st = srv.engine.lock().unwrap();
+    if let Err(e) = switch_model_if_needed(srv, &mut st, req_model) {
+        let msg = format!("{{\"error\":{{\"message\":{}}}}}", json_escape(&e));
+        return send_json(stream, "400 Bad Request", &msg);
+    }
+    let model_name = st.active_alias.clone();
+    let mut vecs: Vec<Vec<f32>> = Vec::with_capacity(inputs.len());
+    let mut total_toks = 0usize;
+    for text in &inputs {
+        let (v, nt) = st.model.embed_text(text, &st.pool);
+        vecs.push(v);
+        total_toks += nt;
+    }
+    let fmt_vec = |v: &[f32]| -> String {
+        let mut s = String::with_capacity(v.len() * 10);
+        s.push('[');
+        for (i, &x) in v.iter().enumerate() {
+            if i > 0 { s.push(','); }
+            s.push_str(&format!("{x:.6}"));
+        }
+        s.push(']');
+        s
+    };
+    if ollama_style {
+        if vecs.len() == 1 {
+            let body = format!(
+                "{{\"model\":{},\"embedding\":{},\"embeddings\":[{}]}}",
+                json_escape(&model_name),
+                fmt_vec(&vecs[0]),
+                fmt_vec(&vecs[0]),
+            );
+            send_json(stream, "200 OK", &body)
+        } else {
+            let all: Vec<String> = vecs.iter().map(|v| fmt_vec(v)).collect();
+            let body = format!(
+                "{{\"model\":{},\"embeddings\":[{}]}}",
+                json_escape(&model_name),
+                all.join(","),
+            );
+            send_json(stream, "200 OK", &body)
+        }
+    } else {
+        let data: Vec<String> = vecs
+            .iter()
+            .enumerate()
+            .map(|(i, v)| format!("{{\"object\":\"embedding\",\"index\":{i},\"embedding\":{}}}", fmt_vec(v)))
+            .collect();
+        let body = format!(
+            "{{\"object\":\"list\",\"data\":[{}],\"model\":{},\"usage\":{{\"prompt_tokens\":{total_toks},\"total_tokens\":{total_toks}}}}}",
+            data.join(","),
+            json_escape(&model_name),
+        );
+        send_json(stream, "200 OK", &body)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_generation(
     srv: &SharedServer,
     stream: &mut TcpStream,
     requested_model: Option<&str>,
     chat_messages: Option<&[JsonValue]>,
+    tools: &[JsonValue],
     raw_prompt: Option<&str>,
     is_chat: bool,
+    ollama_mode: bool,
     sampler: &SamplerConfig,
     max_tokens: usize,
     stream_mode: bool,
@@ -537,8 +1006,8 @@ fn run_generation(
         let msg = format!("{{\"error\":{{\"message\":{}}}}}", json_escape(&e));
         return send_json(stream, "400 Bad Request", &msg);
     }
-    let prompt_owned = if let Some(msgs) = chat_messages {
-        match format_openai_messages(&srv.default_system, msgs, &st.model) {
+    let (prompt_owned, tool_names) = if let Some(msgs) = chat_messages {
+        match format_openai_messages_with_tools(&srv.default_system, msgs, tools, &st.model) {
             Ok(p) => p,
             Err(e) => {
                 let msg = format!("{{\"error\":{{\"message\":{}}}}}", json_escape(&e));
@@ -546,7 +1015,7 @@ fn run_generation(
             }
         }
     } else {
-        raw_prompt.unwrap_or("").to_string()
+        (raw_prompt.unwrap_or("").to_string(), Vec::new())
     };
     let prompt_ids = st.model.tokenizer.encode(&prompt_owned, true);
     if prompt_ids.is_empty() {
@@ -567,16 +1036,20 @@ fn run_generation(
     srv.kv_len.store(engine.cache.seq_len(), Ordering::Relaxed);
 
     if stream_mode {
-        send_sse_headers(stream)?;
-        if is_chat {
-            let role_chunk = format!(
-                "{{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\"}},\"finish_reason\":null}}]}}",
-                json_escape(&id_str),
-                created,
-                json_escape(&resp_model_id),
-            );
-            if send_sse_data(stream, &role_chunk).is_err() {
-                return Ok(());
+        if ollama_mode {
+            send_ndjson_headers(stream)?;
+        } else {
+            send_sse_headers(stream)?;
+            if is_chat {
+                let role_chunk = format!(
+                    "{{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\"}},\"finish_reason\":null}}]}}",
+                    json_escape(&id_str),
+                    created,
+                    json_escape(&resp_model_id),
+                );
+                if send_sse_data(stream, &role_chunk).is_err() {
+                    return Ok(());
+                }
             }
         }
     }
@@ -619,26 +1092,48 @@ fn run_generation(
         }
 
         if stream_mode {
-            let chunk = if is_chat {
-                format!(
-                    "{{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}",
-                    json_escape(&id_str),
-                    created,
-                    json_escape(&resp_model_id),
-                    json_escape(&piece),
-                )
+            if ollama_mode {
+                let line = if is_chat {
+                    format!(
+                        "{{\"model\":{},\"created_at\":{},\"message\":{{\"role\":\"assistant\",\"content\":{}}},\"done\":false}}\n",
+                        json_escape(&resp_model_id),
+                        created,
+                        json_escape(&piece),
+                    )
+                } else {
+                    format!(
+                        "{{\"model\":{},\"created_at\":{},\"response\":{},\"done\":false}}\n",
+                        json_escape(&resp_model_id),
+                        created,
+                        json_escape(&piece),
+                    )
+                };
+                if stream.write_all(line.as_bytes()).is_err() || stream.flush().is_err() {
+                    srv.kv_len.store(engine.cache.seq_len(), Ordering::Relaxed);
+                    return Ok(());
+                }
             } else {
-                format!(
-                    "{{\"id\":{},\"object\":\"text_completion\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"text\":{},\"finish_reason\":null}}]}}",
-                    json_escape(&id_str),
-                    created,
-                    json_escape(&resp_model_id),
-                    json_escape(&piece),
-                )
-            };
-            if send_sse_data(stream, &chunk).is_err() {
-                srv.kv_len.store(engine.cache.seq_len(), Ordering::Relaxed);
-                return Ok(());
+                let chunk = if is_chat {
+                    format!(
+                        "{{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}",
+                        json_escape(&id_str),
+                        created,
+                        json_escape(&resp_model_id),
+                        json_escape(&piece),
+                    )
+                } else {
+                    format!(
+                        "{{\"id\":{},\"object\":\"text_completion\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"text\":{},\"finish_reason\":null}}]}}",
+                        json_escape(&id_str),
+                        created,
+                        json_escape(&resp_model_id),
+                        json_escape(&piece),
+                    )
+                };
+                if send_sse_data(stream, &chunk).is_err() {
+                    srv.kv_len.store(engine.cache.seq_len(), Ordering::Relaxed);
+                    return Ok(());
+                }
             }
         }
 
@@ -696,10 +1191,62 @@ fn run_generation(
         prompt_ids.len() + gen_tokens,
     );
 
+    let receipt = record_api_receipt(
+        srv,
+        &resp_model_id,
+        &prompt_owned,
+        full_text.trim_start_matches('\n'),
+        sampler.seed,
+        sampler.temperature,
+        prompt_ids.len(),
+        gen_tokens,
+    );
+    let receipt_field = receipt
+        .as_ref()
+        .map(|r| format!(",\"tchain_receipt\":{}", receipt_to_json(r)))
+        .unwrap_or_default();
+    let extra_headers = receipt
+        .as_ref()
+        .map(receipt_http_headers)
+        .unwrap_or_default();
+
+    let detected_tools = if is_chat && !tool_names.is_empty() {
+        extract_tool_calls(&full_text, &tool_names, req_id)
+    } else {
+        None
+    };
+    if detected_tools.is_some() {
+        finish_reason = "tool_calls";
+    }
+
     if stream_mode {
+        if ollama_mode {
+            let done_line = if is_chat {
+                format!(
+                    "{{\"model\":{},\"created_at\":{},\"message\":{{\"role\":\"assistant\",\"content\":\"\"}},\"done\":true,\"done_reason\":{},\"prompt_eval_count\":{},\"eval_count\":{}{receipt_field}}}\n",
+                    json_escape(&resp_model_id),
+                    created,
+                    json_escape(finish_reason),
+                    prompt_ids.len(),
+                    gen_tokens,
+                )
+            } else {
+                format!(
+                    "{{\"model\":{},\"created_at\":{},\"response\":\"\",\"done\":true,\"done_reason\":{},\"prompt_eval_count\":{},\"eval_count\":{}{receipt_field}}}\n",
+                    json_escape(&resp_model_id),
+                    created,
+                    json_escape(finish_reason),
+                    prompt_ids.len(),
+                    gen_tokens,
+                )
+            };
+            let _ = stream.write_all(done_line.as_bytes());
+            let _ = stream.flush();
+            return Ok(());
+        }
         let final_chunk = if is_chat {
             format!(
-                "{{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":{}}}],\"usage\":{},\"timings\":{}}}",
+                "{{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":{}}}],\"usage\":{},\"timings\":{}{receipt_field}}}",
                 json_escape(&id_str),
                 created,
                 json_escape(&resp_model_id),
@@ -709,7 +1256,7 @@ fn run_generation(
             )
         } else {
             format!(
-                "{{\"id\":{},\"object\":\"text_completion\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"text\":\"\",\"finish_reason\":{}}}],\"usage\":{},\"timings\":{}}}",
+                "{{\"id\":{},\"object\":\"text_completion\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"text\":\"\",\"finish_reason\":{}}}],\"usage\":{},\"timings\":{}{receipt_field}}}",
                 json_escape(&id_str),
                 created,
                 json_escape(&resp_model_id),
@@ -721,21 +1268,65 @@ fn run_generation(
         let _ = send_sse_data(stream, &final_chunk);
         let _ = send_sse_data(stream, "[DONE]");
         Ok(())
+    } else if ollama_mode {
+        let body = if is_chat {
+            format!(
+                "{{\"model\":{},\"created_at\":{},\"message\":{{\"role\":\"assistant\",\"content\":{}}},\"done\":true,\"done_reason\":{},\"prompt_eval_count\":{},\"eval_count\":{}{receipt_field}}}",
+                json_escape(&resp_model_id),
+                created,
+                json_escape(full_text.trim_start_matches('\n')),
+                json_escape(finish_reason),
+                prompt_ids.len(),
+                gen_tokens,
+            )
+        } else {
+            format!(
+                "{{\"model\":{},\"created_at\":{},\"response\":{},\"done\":true,\"done_reason\":{},\"prompt_eval_count\":{},\"eval_count\":{}{receipt_field}}}",
+                json_escape(&resp_model_id),
+                created,
+                json_escape(full_text.trim_start_matches('\n')),
+                json_escape(finish_reason),
+                prompt_ids.len(),
+                gen_tokens,
+            )
+        };
+        send_json_with_headers(stream, "200 OK", &extra_headers, &body)
     } else {
         let resp = if is_chat {
+            let msg_json = if let Some(calls) = detected_tools {
+                let tc_arr: Vec<String> = calls
+                    .into_iter()
+                    .map(|(cid, fname, fargs)| {
+                        format!(
+                            "{{\"id\":{},\"type\":\"function\",\"function\":{{\"name\":{},\"arguments\":{}}}}}",
+                            json_escape(&cid),
+                            json_escape(&fname),
+                            json_escape(&fargs),
+                        )
+                    })
+                    .collect();
+                format!(
+                    "{{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{}]}}",
+                    tc_arr.join(",")
+                )
+            } else {
+                format!(
+                    "{{\"role\":\"assistant\",\"content\":{}}}",
+                    json_escape(full_text.trim_start_matches('\n')),
+                )
+            };
             format!(
-                "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}}},\"finish_reason\":{}}}],\"usage\":{},\"timings\":{}}}",
+                "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"message\":{msg_json},\"finish_reason\":{}}}],\"usage\":{},\"timings\":{}{receipt_field}}}",
                 json_escape(&id_str),
                 created,
                 json_escape(&resp_model_id),
-                json_escape(full_text.trim_start_matches('\n')),
                 json_escape(finish_reason),
                 usage_json,
                 timings_json,
             )
         } else {
             format!(
-                "{{\"id\":{},\"object\":\"text_completion\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"text\":{},\"finish_reason\":{}}}],\"usage\":{},\"timings\":{}}}",
+                "{{\"id\":{},\"object\":\"text_completion\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"text\":{},\"finish_reason\":{}}}],\"usage\":{},\"timings\":{}{receipt_field}}}",
                 json_escape(&id_str),
                 created,
                 json_escape(&resp_model_id),
@@ -745,7 +1336,7 @@ fn run_generation(
                 timings_json,
             )
         };
-        send_json(stream, "200 OK", &resp)
+        send_json_with_headers(stream, "200 OK", &extra_headers, &resp)
     }
 }
 
@@ -782,6 +1373,40 @@ fn handle_client(mut stream: TcpStream, srv: Arc<SharedServer>) {
         ("GET", "/v1/models") => {
             let body = handle_models_json(&srv);
             let _ = send_json(&mut stream, "200 OK", &body);
+        }
+        ("GET", "/v1/chain/status") => {
+            let body = handle_chain_status_json(&srv, false);
+            let _ = send_json(&mut stream, "200 OK", &body);
+        }
+        ("GET", "/v1/chain/verify") => {
+            let body = handle_chain_status_json(&srv, true);
+            let _ = send_json(&mut stream, "200 OK", &body);
+        }
+        ("GET", "/api/version") => {
+            let body = format!("{{\"version\":{}}}", json_escape(env!("CARGO_PKG_VERSION")));
+            let _ = send_json(&mut stream, "200 OK", &body);
+        }
+        ("GET", "/api/tags") => {
+            let body = handle_ollama_tags_json(&srv);
+            let _ = send_json(&mut stream, "200 OK", &body);
+        }
+        ("POST", "/v1/embeddings") => {
+            match parse_json(&req.body) {
+                Ok(v) => { let _ = handle_embeddings(&srv, &mut stream, &v, false); }
+                Err(e) => {
+                    let msg = format!("{{\"error\":{{\"message\":{}}}}}", json_escape(&e));
+                    let _ = send_json(&mut stream, "400 Bad Request", &msg);
+                }
+            }
+        }
+        ("POST", "/api/embeddings") | ("POST", "/api/embed") => {
+            match parse_json(&req.body) {
+                Ok(v) => { let _ = handle_embeddings(&srv, &mut stream, &v, true); }
+                Err(e) => {
+                    let msg = format!("{{\"error\":{{\"message\":{}}}}}", json_escape(&e));
+                    let _ = send_json(&mut stream, "400 Bad Request", &msg);
+                }
+            }
         }
         ("POST", "/v1/models/switch") | ("POST", "/api/switch") => {
             let parsed = match parse_json(&req.body) {
@@ -831,14 +1456,107 @@ fn handle_client(mut stream: TcpStream, srv: Arc<SharedServer>) {
                     return;
                 }
             };
+            let tools_slice = parsed.get("tools").and_then(|v| v.as_array()).unwrap_or(&[]);
             let req_model = parsed.get("model").and_then(|v| v.as_str());
-            let (sampler, max_tokens, stream_mode, stops, json_mode) = parse_sampler_and_limits(&parsed);
+            let (sampler, max_tokens, stream_mode, stops, mut json_mode) = parse_sampler_and_limits(&parsed);
+            let tool_choice_required = !tools_slice.is_empty()
+                && parsed
+                    .get("tool_choice")
+                    .map(|tc| tc.as_str() == Some("required") || tc.get("function").is_some())
+                    .unwrap_or(false);
+            if tool_choice_required {
+                json_mode = true;
+            }
             let _ = run_generation(
                 &srv,
                 &mut stream,
                 req_model,
                 Some(msgs),
+                tools_slice,
                 None,
+                true,
+                false,
+                &sampler,
+                max_tokens,
+                stream_mode,
+                &stops,
+                json_mode,
+            );
+        }
+        ("POST", "/api/chat") => {
+            let parsed = match parse_json(&req.body) {
+                Ok(v) => v,
+                Err(e) => {
+                    let msg = format!("{{\"error\":{{\"message\":{}}}}}", json_escape(&e));
+                    let _ = send_json(&mut stream, "400 Bad Request", &msg);
+                    return;
+                }
+            };
+            let msgs = match parsed.get("messages").and_then(|v| v.as_array()) {
+                Some(m) => m,
+                None => {
+                    let _ = send_json(&mut stream, "400 Bad Request", r#"{"error":{"message":"missing 'messages' array"}}"#);
+                    return;
+                }
+            };
+            let tools_slice = parsed.get("tools").and_then(|v| v.as_array()).unwrap_or(&[]);
+            let req_model = parsed.get("model").and_then(|v| v.as_str());
+            let opt_src = parsed.get("options").unwrap_or(&parsed);
+            let (mut sampler, mut max_tokens, _, stops, json_mode) = parse_sampler_and_limits(opt_src);
+            if let Some(np) = opt_src.get("num_predict").and_then(|v| v.as_f64()) {
+                if np > 0.0 { max_tokens = np.clamp(1.0, 4096.0) as usize; }
+            }
+            if let Some(t) = parsed.get("temperature").and_then(|v| v.as_f64()) {
+                sampler.temperature = (t as f32).max(0.0);
+            }
+            let stream_mode = parsed.get("stream").and_then(|v| v.as_bool()).unwrap_or(true);
+            let _ = run_generation(
+                &srv,
+                &mut stream,
+                req_model,
+                Some(msgs),
+                tools_slice,
+                None,
+                true,
+                true,
+                &sampler,
+                max_tokens,
+                stream_mode,
+                &stops,
+                json_mode,
+            );
+        }
+        ("POST", "/api/generate") => {
+            let parsed = match parse_json(&req.body) {
+                Ok(v) => v,
+                Err(e) => {
+                    let msg = format!("{{\"error\":{{\"message\":{}}}}}", json_escape(&e));
+                    let _ = send_json(&mut stream, "400 Bad Request", &msg);
+                    return;
+                }
+            };
+            let prompt = match parsed.get("prompt").and_then(|v| v.as_str()) {
+                Some(p) => p,
+                None => {
+                    let _ = send_json(&mut stream, "400 Bad Request", r#"{"error":{"message":"missing 'prompt' string"}}"#);
+                    return;
+                }
+            };
+            let req_model = parsed.get("model").and_then(|v| v.as_str());
+            let opt_src = parsed.get("options").unwrap_or(&parsed);
+            let (sampler, mut max_tokens, _, stops, json_mode) = parse_sampler_and_limits(opt_src);
+            if let Some(np) = opt_src.get("num_predict").and_then(|v| v.as_f64()) {
+                if np > 0.0 { max_tokens = np.clamp(1.0, 4096.0) as usize; }
+            }
+            let stream_mode = parsed.get("stream").and_then(|v| v.as_bool()).unwrap_or(true);
+            let _ = run_generation(
+                &srv,
+                &mut stream,
+                req_model,
+                None,
+                &[],
+                Some(prompt),
+                false,
                 true,
                 &sampler,
                 max_tokens,
@@ -870,7 +1588,9 @@ fn handle_client(mut stream: TcpStream, srv: Arc<SharedServer>) {
                 &mut stream,
                 req_model,
                 None,
+                &[],
                 Some(prompt),
+                false,
                 false,
                 &sampler,
                 max_tokens,
@@ -905,10 +1625,12 @@ pub fn run_server(model: GgufBitnetModel, cfg: ServerConfig) -> io::Result<()> {
 
     println!("=== bitnet-tryte v{} Multi-Model OpenAI Router ===", env!("CARGO_PKG_VERSION"));
     println!("  Web UI   : http://{addr}/");
-    println!("  OpenAI   : http://{addr}/v1/chat/completions  (dynamic `model` hot-swapping + SSE)");
+    println!("  OpenAI   : http://{addr}/v1/chat/completions  (/v1/embeddings + tools + dynamic hot-swap)");
+    println!("  Ollama   : http://{addr}/api/tags  (/api/chat + /api/generate + /api/embeddings)");
     println!("  Models   : http://{addr}/v1/models  ({cached_presets}/{} cached HF presets + dynamic pull)", PRESETS.len());
     if let Some(cp) = &cfg.chain_path {
-        println!("  .tchain  : {} (address via `model: \"chain:<id>\"`)", cp.display());
+        let sig_tag = if cfg.signing_key.is_some() { " + Ed25519 signed X-Tchain-Receipt headers" } else { " + SHA-256 receipts" };
+        println!("  .tchain  : {} (/v1/chain/status & /v1/chain/verify{sig_tag})", cp.display());
     }
     println!("  Active   : {active_alias} ({}, {} layers, d={}, vocab={})", model.cfg.arch, model.cfg.n_layers, model.cfg.d_model, model.cfg.vocab_size);
     println!("  Backend  : {} ({} threads) | Head: {} | KV: {}", TmacMatrix::simd_backend_name(), cfg.threads, model.head_mode_name(), cfg.kv_mode.as_str());
@@ -922,6 +1644,8 @@ pub fn run_server(model: GgufBitnetModel, cfg: ServerConfig) -> io::Result<()> {
         kv_mode: cfg.kv_mode,
         q8_head: cfg.q8_head,
         chain_path: cfg.chain_path,
+        signing_key: cfg.signing_key,
+        chain_lock: Mutex::new(()),
         default_system: cfg.default_system,
         threads: cfg.threads,
         kv_len: AtomicUsize::new(0),
@@ -947,4 +1671,32 @@ pub fn run_server(model: GgufBitnetModel, cfg: ServerConfig) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn openai_tools_instruction_and_call_extraction() {
+        let tools_json = parse_json(
+            r#"[{"type":"function","function":{"name":"get_weather","description":"Get weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]"#,
+        )
+        .unwrap();
+        let (inst, names) = format_tools_instruction(tools_json.as_array().unwrap());
+        assert_eq!(names, vec!["get_weather"]);
+        assert!(inst.contains("get_weather") && inst.contains("arguments"));
+
+        let out = r#"<tool_call>{"name":"get_weather","arguments":{"city":"Paris"}}</tool_call>"#;
+        let calls = extract_tool_calls(out, &names, 7).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1, "get_weather");
+        assert!(calls[0].2.contains("Paris"));
+
+        // Raw JSON fallback also works!
+        let bare = r#"{"name":"get_weather","arguments":{"city":"Tokyo"}}"#;
+        let calls2 = extract_tool_calls(bare, &names, 8).unwrap();
+        assert_eq!(calls2[0].1, "get_weather");
+        assert!(calls2[0].2.contains("Tokyo"));
+    }
 }

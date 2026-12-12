@@ -146,8 +146,8 @@
       <div class="brand">
         <div class="logo">{-1}</div>
         <div>
-          <h1>bitnet-tryte <span id="ver" style="color:var(--cyan);font-family:var(--mono);font-size:15px;">v0.14.0</span></h1>
-          <div class="subtitle">Zero-Dependency Pure-Rust 1.58-Bit BitNet &amp; 87-Model HuggingFace GGUF Hub &middot; WebGPU <code>Q4_32</code> + Ed25519 P2P <code>.tchain</code> Studio</div>
+          <h1>bitnet-tryte <span id="ver" style="color:var(--cyan);font-family:var(--mono);font-size:15px;">v0.15.0</span></h1>
+          <div class="subtitle">Zero-Dependency Pure-Rust 1.58-Bit BitNet, Sparse MoE &amp; 103-Model HuggingFace GGUF Hub &middot; WebGPU <code>Q4_32</code> + Ed25519 <code>.tchain</code> Studio</div>
         </div>
       </div>
       <div class="links">
@@ -193,6 +193,7 @@
               <option value="tinyllama-q2k">TinyLlama-1.1B-Chat Q2_K (461 MB — 1.1B in Browser)</option>
               <option value="qwen3-06b">Alibaba Qwen3-0.6B Q4_K_M (462 MB — Thinking + QK-Norm)</option>
               <option value="qwen25-coder-05b">Qwen2.5-Coder-0.5B-Instruct Q4_K_M (469 MB — Coding)</option>
+              <option value="granite-moe-400m">IBM Granite-3.1-1B-A400M Q2_K (489 MB — Sparse MoE 400M Active)</option>
               <option value="qwen25-05b">Qwen2.5-0.5B-Instruct Q4_K_M (491 MB — Smart Chat)</option>
               <option value="llama-32-1b-q2k">Meta Llama-3.2-1B-Instruct Q2_K (554 MB — 1.24B Llama-3)</option>
               <option value="dolphin-30-1b-q2k">Dolphin 3.0 Llama-3.2-1B Q2_K (554 MB — Uncensored)</option>
@@ -232,16 +233,17 @@
           <button class="btn" id="btn-load-hf" disabled style="padding:7px 10px;font-size:12px;">Pull HF</button>
         </div>
         <details style="margin:6px 0 10px;font-size:11.5px;color:var(--muted);">
-          <summary style="cursor:pointer;color:var(--cyan);font-family:var(--mono);">All 87 CLI &amp; .tchain HuggingFace Presets across 20+ Labs (click to view)</summary>
+          <summary style="cursor:pointer;color:var(--cyan);font-family:var(--mono);">All 103 CLI &amp; .tchain HuggingFace Presets across 21+ Labs (click to view)</summary>
           <div style="margin-top:6px;padding:8px 10px;background:var(--bg);border:1px solid var(--border);border-radius:8px;font-family:var(--mono);line-height:1.55;">
             <div><b style="color:var(--emerald);">1.58b Ternary (5):</b> <code>bitnet-2b</code>, <code>falcon3-1b-1.58bit</code>, <code>falcon3-3b-1.58bit</code>, <code>falcon3-7b-1.58bit</code>, <code>falcon3-10b-1.58bit</code></div>
+            <div><b style="color:var(--amber);">Sparse MoE (9):</b> <code>granite-3.1-1b-a400m-q2k</code>, <code>granite-3.1-1b-a400m</code>, <code>granite-3.1-3b-a800m</code>, <code>olmoe-1b-7b-q2k</code>, <code>olmoe-1b-7b</code>, <code>qwen3-30b-a3b-q2k</code>, <code>qwen3-30b-a3b</code>, <code>qwen3-30b-a3b-2507</code>, <code>mixtral-8x7b</code></div>
             <div><b style="color:var(--cyan);">Browser/Edge (15):</b> <code>smollm2-135m</code>, <code>gemma-3-270m</code>, <code>smollm2-360m</code>, <code>qwen3-0.6b-q2k</code>, <code>danube3-500m</code>, <code>qwen2.5-0.5b-q2k</code>, <code>bitnet-large-0.7b</code>, <code>tinyllama-q2k</code>, <code>qwen3-0.6b</code>, <code>qwen2.5-coder-0.5b</code>, <code>qwen2.5-0.5b</code>, <code>llama-3.2-1b-q2k</code>, <code>dolphin-3.0-1b-q2k</code>, <code>olmo-2-1b-q2k</code>, <code>gemma-3-1b-q2k</code></div>
             <div><b style="color:var(--text);">Compact Chat (14):</b> <code>tinyllama-1.1b</code>, <code>dolphin-3.0-1b</code>, <code>gemma-3-1b</code>, <code>llama-3.2-1b</code>, <code>olmo-2-1b</code>, <code>eurollm-1.7b</code>, <code>smollm2-1.7b</code>, <code>falcon3-1b</code>, <code>qwen2.5-1.5b</code>, <code>internlm2.5-1.8b</code>, <code>salamandra-2b</code>, <code>exaone-3.5-2.4b</code>, <code>smollm3-3b</code>, <code>dolphin-3.0-3b</code></div>
-            <div><b style="color:var(--amber);">Reasoning/Math (13):</b> <code>qwen2.5-math-1.5b</code>, <code>deepseek-r1-1.5b</code>, <code>deepscaler-1.5b</code>, <code>qwen3-1.7b</code>, <code>exaone-deep-2.4b</code>, <code>phi-4-mini-reasoning</code>, <code>qwen3-4b</code>, <code>deepseek-r1-7b</code>, <code>openthinker-7b</code>, <code>qwen2.5-math-7b</code>, <code>deepseek-r1-8b</code>, <code>deepseek-r1-0528-8b</code>, <code>deepseek-r1-14b</code></div>
-            <div><b style="color:var(--emerald);">Coding (7):</b> <code>deepseek-coder-1.3b</code>, <code>qwen2.5-coder-1.5b</code>, <code>deepcoder-1.5b</code>, <code>qwen2.5-coder-3b</code>, <code>codellama-7b</code>, <code>deepseek-coder-6.7b</code>, <code>qwen2.5-coder-7b</code></div>
+            <div><b style="color:var(--amber);">Reasoning/Math (14):</b> <code>qwen2.5-math-1.5b</code>, <code>deepseek-r1-1.5b</code>, <code>deepscaler-1.5b</code>, <code>qwen3-1.7b</code>, <code>exaone-deep-2.4b</code>, <code>phi-4-mini-reasoning</code>, <code>qwen3-4b</code>, <code>deepseek-r1-7b</code>, <code>openthinker-7b</code>, <code>qwen2.5-math-7b</code>, <code>deepseek-r1-8b</code>, <code>deepseek-r1-0528-8b</code>, <code>deepseek-r1-14b</code>, <code>deepseek-r1-32b</code></div>
+            <div><b style="color:var(--emerald);">Coding (9):</b> <code>deepseek-coder-1.3b</code>, <code>qwen2.5-coder-1.5b</code>, <code>deepcoder-1.5b</code>, <code>qwen2.5-coder-3b</code>, <code>codellama-7b</code>, <code>deepseek-coder-6.7b</code>, <code>qwen2.5-coder-7b</code>, <code>qwen2.5-coder-14b</code>, <code>qwen2.5-coder-32b</code></div>
             <div><b style="color:var(--cyan);">Medical/Domain (2):</b> <code>medgemma-4b</code>, <code>biomistral-7b</code></div>
-            <div><b style="color:var(--text);">Pro &amp; Flagship 2B–14B (31):</b> <code>granite-3.3-2b</code>, <code>gemma-2-2b</code>, <code>falcon3-3b</code>, <code>llama-3.2-3b</code>, <code>hermes-3-3b</code>, <code>qwen2.5-3b</code>, <code>danube3-4b</code>, <code>gemma-3-4b</code>, <code>phi-4-mini</code>, <code>phi-3.5-mini</code>, <code>yi-1.5-6b</code>, <code>mistral-7b</code>, <code>olmo-2-7b</code>, <code>falcon3-7b</code>, <code>qwen2.5-7b</code>, <code>internlm2.5-7b</code>, <code>exaone-3.5-7.8b</code>, <code>ministral-8b</code>, <code>llama-3.1-8b</code>, <code>dolphin-3.0-8b</code>, <code>hermes-3-8b</code>, <code>nemotron-nano-8b</code>, <code>granite-3.3-8b</code>, <code>qwen3-8b</code>, <code>yi-1.5-9b</code>, <code>gemma-2-9b</code>, <code>gemma-3-12b</code>, <code>mistral-nemo-12b</code>, <code>qwen2.5-14b</code>, <code>qwen3-14b</code>, <code>phi-4-14b</code></div>
-            <div style="margin-top:4px;color:var(--muted);">Run any via CLI: <code>bitnet-tryte run &lt;preset&gt;</code> or embed: <code>bitnet-tryte chain embed models.tchain &lt;preset&gt;</code></div>
+            <div><b style="color:var(--text);">Pro &amp; Flagship 2B–32B (35):</b> <code>granite-3.3-2b</code>, <code>gemma-2-2b</code>, <code>falcon3-3b</code>, <code>llama-3.2-3b</code>, <code>hermes-3-3b</code>, <code>qwen2.5-3b</code>, <code>danube3-4b</code>, <code>gemma-3-4b</code>, <code>phi-4-mini</code>, <code>phi-3.5-mini</code>, <code>yi-1.5-6b</code>, <code>mistral-7b</code>, <code>olmo-2-7b</code>, <code>falcon3-7b</code>, <code>qwen2.5-7b</code>, <code>internlm2.5-7b</code>, <code>exaone-3.5-7.8b</code>, <code>ministral-8b</code>, <code>llama-3.1-8b</code>, <code>dolphin-3.0-8b</code>, <code>hermes-3-8b</code>, <code>nemotron-nano-8b</code>, <code>granite-3.3-8b</code>, <code>qwen3-8b</code>, <code>yi-1.5-9b</code>, <code>gemma-2-9b</code>, <code>solar-10.7b</code>, <code>gemma-3-12b</code>, <code>mistral-nemo-12b</code>, <code>qwen2.5-14b</code>, <code>qwen3-14b</code>, <code>phi-4-14b</code>, <code>mistral-small-24b</code>, <code>gemma-3-27b</code>, <code>qwen3-32b</code></div>
+            <div style="margin-top:4px;color:var(--muted);">Pack cartridges: <code>bitnet-tryte chain pack vault.tchain smollm2-135m,granite-3.1-1b-a400m-q2k --key node.tkey</code></div>
           </div>
         </details>
         <div class="prog-wrap" id="prog-wrap">

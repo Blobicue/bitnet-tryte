@@ -1096,7 +1096,8 @@ impl ModelChain {
         let receipts = self.list_receipts();
         let mut signed_receipts = 0usize;
         for rc in &receipts {
-            if !known_roots.contains(&rc.model_merkle_root) {
+            let is_external = rc.model_merkle_root.starts_with("external:");
+            if !is_external && !known_roots.contains(&rc.model_merkle_root) {
                 errors.push(format!(
                     "receipt at block {}: unknown model_merkle_root {}",
                     rc.block_height, rc.model_merkle_root

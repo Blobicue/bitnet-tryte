@@ -105,6 +105,53 @@ pub struct GgufModelConfig {
     pub sliding_window: usize,
     pub residual_scale: f32,
     pub logit_scale: f32,
+    pub n_experts: usize,
+    pub n_experts_used: usize,
+}
+
+pub struct DenseFfn {
+    pub w_gate: LinearLayer,
+    pub w_up: LinearLayer,
+    pub w_down: LinearLayer,
+}
+
+pub struct MoeFfn {
+    /// Flattened router weights `[n_experts * d_model]` (row-major per expert).
+    pub router: Vec<f32>,
+    pub n_experts: usize,
+    pub top_k: usize,
+    pub d_ff_exp: usize,
+    pub norm_weights: bool,
+    pub weights_scale: f32,
+    pub gate_exps: Vec<LinearLayer>,
+    pub up_exps: Vec<LinearLayer>,
+    pub down_exps: Vec<LinearLayer>,
+    pub shared: Option<Box<DenseFfn>>,
+}
+
+pub enum LayerFfn {
+    Dense(DenseFfn),
+    Moe(MoeFfn),
+}
+
+impl LayerFfn {
+    pub fn packed_bytes(&self) -> usize {
+        match self {
+            Self::Dense(f) => f.w_gate.packed_bytes() + f.w_up.packed_bytes() + f.w_down.packed_bytes(),
+            Self::Moe(m) => {
+                let mut b = m.router.len() * 4;
+                for i in 0..m.n_experts {
+                    b += m.gate_exps[i].packed_bytes()
+                        + m.up_exps[i].packed_bytes()
+                        + m.down_exps[i].packed_bytes();
+                }
+                if let Some(sh) = &m.shared {
+                    b += sh.w_gate.packed_bytes() + sh.w_up.packed_bytes() + sh.w_down.packed_bytes();
+                }
+                b
+            }
+        }
+    }
 }
 
 pub struct GgufLayer {
@@ -123,11 +170,18 @@ pub struct GgufLayer {
     pub ffn_norm: Option<Vec<f32>>,
     pub ffn_sub_norm: Option<Vec<f32>>,
     pub post_ffn_norm: Option<Vec<f32>>,
-    pub w_gate: LinearLayer,
-    pub w_up: LinearLayer,
-    pub w_down: LinearLayer,
+    pub ffn: LayerFfn,
     pub is_local_swa: bool,
     pub skip_rope: bool,
+}
+
+impl GgufLayer {
+    pub fn dense_ffn(&self) -> Option<&DenseFfn> {
+        match &self.ffn {
+            LayerFfn::Dense(f) => Some(f),
+            LayerFfn::Moe(_) => None,
+        }
+    }
 }
 
 /// Precomputed RoPE `(cos, sin)` lookup table (eliminates ~48,000 `powf`/`sin_cos` calls per token
@@ -844,6 +898,101 @@ fn rms_norm_weighted(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
     }
 }
 
+/// Evaluate one Sparse Mixture-of-Experts (`MoE`) FFN layer for a single token:
+/// 1. Linear router (`[n_experts, d_model]`) -> Softmax over all `n_experts` logits
+/// 2. Top-`k` expert selection (+ optional weight renormalization & scale)
+/// 3. Weighted sum of the `k` selected experts (+ optional always-active shared expert)
+fn eval_moe_ffn_token(
+    moe: &MoeFfn,
+    ffn_act: FfnActivation,
+    x_in: &[f32],
+    out: &mut [f32],
+    exp_gate: &mut [f32],
+    exp_up: &mut [f32],
+    exp_proj: &mut [f32],
+    pool: &TmacPool,
+) {
+    let d = x_in.len();
+    let ne = moe.n_experts;
+    let mut logits = vec![0.0f32; ne];
+    let mut max_l = f32::NEG_INFINITY;
+    for e in 0..ne {
+        let v = dot_f32_fast(&moe.router[e * d..(e + 1) * d], x_in);
+        logits[e] = v;
+        if v > max_l {
+            max_l = v;
+        }
+    }
+    let mut sum_exp = 0.0f32;
+    for l in logits.iter_mut() {
+        *l = (*l - max_l).exp();
+        sum_exp += *l;
+    }
+    let inv_sum = if sum_exp > 0.0 { 1.0 / sum_exp } else { 1.0 / (ne as f32) };
+    let mut pairs: Vec<(usize, f32)> = logits
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| (i, v * inv_sum))
+        .collect();
+    pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
+    pairs.truncate(moe.top_k);
+    if moe.norm_weights {
+        let top_sum: f32 = pairs.iter().map(|(_, w)| *w).sum();
+        if top_sum > 0.0 {
+            let inv = 1.0 / top_sum;
+            for (_, w) in pairs.iter_mut() {
+                *w *= inv;
+            }
+        }
+    }
+    if moe.weights_scale != 1.0 {
+        for (_, w) in pairs.iter_mut() {
+            *w *= moe.weights_scale;
+        }
+    }
+
+    out.fill(0.0);
+    for (e, w_e) in pairs {
+        pool.linear_gemv_pair(&moe.gate_exps[e], &moe.up_exps[e], x_in, exp_gate, exp_up);
+        for i in 0..moe.d_ff_exp {
+            let act = match ffn_act {
+                FfnActivation::ReLU2 => {
+                    let r = exp_gate[i].max(0.0);
+                    r * r
+                }
+                FfnActivation::GeGLU => gelu_tanh(exp_gate[i]),
+                FfnActivation::SiLU => exp_gate[i] / (1.0 + (-exp_gate[i]).exp()),
+            };
+            exp_gate[i] = act * exp_up[i];
+        }
+        pool.linear_gemv(&moe.down_exps[e], exp_gate, exp_proj);
+        for i in 0..d {
+            out[i] += w_e * exp_proj[i];
+        }
+    }
+    if let Some(sh) = &moe.shared {
+        let sd = sh.w_gate.rows();
+        let mut sg = vec![0.0f32; sd];
+        let mut su = vec![0.0f32; sd];
+        pool.linear_gemv_pair(&sh.w_gate, &sh.w_up, x_in, &mut sg, &mut su);
+        for i in 0..sd {
+            let act = match ffn_act {
+                FfnActivation::ReLU2 => {
+                    let r = sg[i].max(0.0);
+                    r * r
+                }
+                FfnActivation::GeGLU => gelu_tanh(sg[i]),
+                FfnActivation::SiLU => sg[i] / (1.0 + (-sg[i]).exp()),
+            };
+            sg[i] = act * su[i];
+        }
+        pool.linear_gemv(&sh.w_down, &sg, exp_proj);
+        for i in 0..d {
+            out[i] += exp_proj[i];
+        }
+    }
+}
+
 impl GgufBitnetModel {
     /// Load a complete BitNet-b1.58 / Llama GGUF model with default lossless SIMD `F16` embeddings.
     pub fn from_gguf(gguf: &GgufFile) -> io::Result<Self> {
@@ -919,11 +1068,20 @@ impl GgufBitnetModel {
             || arch == "qwen2"
             || arch == "qwen2moe"
             || arch == "qwen3"
+            || arch == "qwen3moe"
             || arch == "phi3"
             || arch == "phi2"
             || arch == "exaone"
             || arch == "olmo2"
+            || arch == "olmoe"
             || is_gemma;
+        let n_experts = get_u32("expert_count").unwrap_or(0);
+        let n_experts_used = get_u32("expert_used_count").unwrap_or(if n_experts > 0 { 2 } else { 0 });
+        let expert_weights_scale = get_f32("expert_weights_scale", 1.0);
+        let expert_weights_norm = match gguf.metadata.get(&format!("{arch}.expert_weights_norm")) {
+            Some(GgufValue::Bool(b)) => *b,
+            _ => arch != "olmoe",
+        };
         let no_rope_layer_step = if arch == "smollm3" {
             get_u32("rope.no_rope_layer_step").unwrap_or(4)
         } else {
@@ -985,18 +1143,67 @@ impl GgufBitnetModel {
                     LinearLayer::from_gguf_tensor_row_slice(gguf, &qkv_name, q_dim + kv_dim, q_dim + 2 * kv_dim, is_bitnet)?,
                 )
             };
-            let (w_gate, w_up) = if gguf.tensor_info(&format!("{pfx}.ffn_gate.weight")).is_some() {
-                (
-                    load_mat(&format!("{pfx}.ffn_gate.weight"))?,
-                    load_mat(&format!("{pfx}.ffn_up.weight"))?,
-                )
+            let ffn = if n_experts > 0 && gguf.tensor_info(&format!("{pfx}.ffn_gate_inp.weight")).is_some() {
+                let router = gguf.read_tensor_f32(&format!("{pfx}.ffn_gate_inp.weight"))?;
+                let (gate_exps, up_exps, down_exps) = if gguf.tensor_info(&format!("{pfx}.ffn_gate_exps.weight")).is_some() {
+                    (
+                        LinearLayer::from_gguf_tensor_3d_experts(gguf, &format!("{pfx}.ffn_gate_exps.weight"), is_bitnet)?,
+                        LinearLayer::from_gguf_tensor_3d_experts(gguf, &format!("{pfx}.ffn_up_exps.weight"), is_bitnet)?,
+                        LinearLayer::from_gguf_tensor_3d_experts(gguf, &format!("{pfx}.ffn_down_exps.weight"), is_bitnet)?,
+                    )
+                } else {
+                    // Older Mixtral-style per-expert 2D tensors (`blk.{l}.ffn_gate.{e}.weight`)
+                    let mut ge = Vec::with_capacity(n_experts);
+                    let mut ue = Vec::with_capacity(n_experts);
+                    let mut de = Vec::with_capacity(n_experts);
+                    for e in 0..n_experts {
+                        ge.push(load_mat(&format!("{pfx}.ffn_gate.{e}.weight"))?);
+                        ue.push(load_mat(&format!("{pfx}.ffn_up.{e}.weight"))?);
+                        de.push(load_mat(&format!("{pfx}.ffn_down.{e}.weight"))?);
+                    }
+                    (ge, ue, de)
+                };
+                let d_ff_exp = gate_exps[0].rows();
+                let shared = if gguf.tensor_info(&format!("{pfx}.ffn_gate_shexp.weight")).is_some() {
+                    Some(Box::new(DenseFfn {
+                        w_gate: load_mat(&format!("{pfx}.ffn_gate_shexp.weight"))?,
+                        w_up: load_mat(&format!("{pfx}.ffn_up_shexp.weight"))?,
+                        w_down: load_mat(&format!("{pfx}.ffn_down_shexp.weight"))?,
+                    }))
+                } else {
+                    None
+                };
+                LayerFfn::Moe(MoeFfn {
+                    router,
+                    n_experts,
+                    top_k: n_experts_used.clamp(1, n_experts),
+                    d_ff_exp,
+                    norm_weights: expert_weights_norm,
+                    weights_scale: if expert_weights_scale > 0.0 { expert_weights_scale } else { 1.0 },
+                    gate_exps,
+                    up_exps,
+                    down_exps,
+                    shared,
+                })
             } else {
-                // Microsoft Phi-3 / Phi-3.5 / Phi-4 fused `ffn_up.weight` ([d_model, 2*d_ff])
-                let up_name = format!("{pfx}.ffn_up.weight");
-                (
-                    LinearLayer::from_gguf_tensor_row_slice(gguf, &up_name, 0, d_ff, is_bitnet)?,
-                    LinearLayer::from_gguf_tensor_row_slice(gguf, &up_name, d_ff, 2 * d_ff, is_bitnet)?,
-                )
+                let (w_gate, w_up) = if gguf.tensor_info(&format!("{pfx}.ffn_gate.weight")).is_some() {
+                    (
+                        load_mat(&format!("{pfx}.ffn_gate.weight"))?,
+                        load_mat(&format!("{pfx}.ffn_up.weight"))?,
+                    )
+                } else {
+                    // Microsoft Phi-3 / Phi-3.5 / Phi-4 fused `ffn_up.weight` ([d_model, 2*d_ff])
+                    let up_name = format!("{pfx}.ffn_up.weight");
+                    (
+                        LinearLayer::from_gguf_tensor_row_slice(gguf, &up_name, 0, d_ff, is_bitnet)?,
+                        LinearLayer::from_gguf_tensor_row_slice(gguf, &up_name, d_ff, 2 * d_ff, is_bitnet)?,
+                    )
+                };
+                LayerFfn::Dense(DenseFfn {
+                    w_gate,
+                    w_up,
+                    w_down: load_mat(&format!("{pfx}.ffn_down.weight"))?,
+                })
             };
             let is_local_swa = if sliding_window > 0 {
                 if arch == "gemma3" {
@@ -1026,9 +1233,7 @@ impl GgufBitnetModel {
                 ffn_norm: gguf.read_tensor_f32(&format!("{pfx}.ffn_norm.weight")).ok(),
                 ffn_sub_norm: gguf.read_tensor_f32(&format!("{pfx}.ffn_sub_norm.weight")).ok(),
                 post_ffn_norm: gguf.read_tensor_f32(&format!("{pfx}.post_ffw_norm.weight")).ok(),
-                w_gate,
-                w_up,
-                w_down: load_mat(&format!("{pfx}.ffn_down.weight"))?,
+                ffn,
                 is_local_swa,
                 skip_rope,
             })
@@ -1111,6 +1316,8 @@ impl GgufBitnetModel {
                 sliding_window,
                 residual_scale,
                 logit_scale,
+                n_experts,
+                n_experts_used,
             },
             model_name,
             tokenizer,
@@ -1151,9 +1358,7 @@ impl GgufBitnetModel {
                 + l.wk.packed_bytes()
                 + l.wv.packed_bytes()
                 + l.wo.packed_bytes()
-                + l.w_gate.packed_bytes()
-                + l.w_up.packed_bytes()
-                + l.w_down.packed_bytes();
+                + l.ffn.packed_bytes();
         }
         if let Some(h) = &self.lm_head {
             bytes += h.packed_bytes();
@@ -1409,30 +1614,51 @@ impl GgufBitnetModel {
             } else {
                 &x
             };
-            pool.linear_gemm_batched_pair(&blk.w_gate, &blk.w_up, ffn_in, &mut gate, &mut up, batch);
-            for i in 0..batch * d_ff {
-                let act = match self.cfg.ffn_act {
-                    FfnActivation::ReLU2 => {
-                        let r = gate[i].max(0.0);
-                        r * r
+            match &blk.ffn {
+                LayerFfn::Dense(df) => {
+                    pool.linear_gemm_batched_pair(&df.w_gate, &df.w_up, ffn_in, &mut gate, &mut up, batch);
+                    for i in 0..batch * d_ff {
+                        let act = match self.cfg.ffn_act {
+                            FfnActivation::ReLU2 => {
+                                let r = gate[i].max(0.0);
+                                r * r
+                            }
+                            FfnActivation::GeGLU => gelu_tanh(gate[i]),
+                            FfnActivation::SiLU => gate[i] / (1.0 + (-gate[i]).exp()),
+                        };
+                        gate[i] = act * up[i];
                     }
-                    FfnActivation::GeGLU => gelu_tanh(gate[i]),
-                    FfnActivation::SiLU => gate[i] / (1.0 + (-gate[i]).exp()),
-                };
-                gate[i] = act * up[i];
-            }
-            if let Some(sub) = &blk.ffn_sub_norm {
-                for b in 0..batch {
-                    rms_norm_weighted(
-                        &gate[b * d_ff..(b + 1) * d_ff],
-                        sub,
-                        self.cfg.rms_eps,
-                        &mut ff_n[b * d_ff..(b + 1) * d_ff],
-                    );
+                    if let Some(sub) = &blk.ffn_sub_norm {
+                        for b in 0..batch {
+                            rms_norm_weighted(
+                                &gate[b * d_ff..(b + 1) * d_ff],
+                                sub,
+                                self.cfg.rms_eps,
+                                &mut ff_n[b * d_ff..(b + 1) * d_ff],
+                            );
+                        }
+                        pool.linear_gemm_batched(&df.w_down, &ff_n, &mut proj, batch);
+                    } else {
+                        pool.linear_gemm_batched(&df.w_down, &gate, &mut proj, batch);
+                    }
                 }
-                pool.linear_gemm_batched(&blk.w_down, &ff_n, &mut proj, batch);
-            } else {
-                pool.linear_gemm_batched(&blk.w_down, &gate, &mut proj, batch);
+                LayerFfn::Moe(moe) => {
+                    let mut exp_gate = vec![0.0f32; moe.d_ff_exp];
+                    let mut exp_up = vec![0.0f32; moe.d_ff_exp];
+                    let mut exp_proj = vec![0.0f32; d];
+                    for b in 0..batch {
+                        eval_moe_ffn_token(
+                            moe,
+                            self.cfg.ffn_act,
+                            &ffn_in[b * d..(b + 1) * d],
+                            &mut proj[b * d..(b + 1) * d],
+                            &mut exp_gate,
+                            &mut exp_up,
+                            &mut exp_proj,
+                            pool,
+                        );
+                    }
+                }
             }
             if let Some(post) = &blk.post_ffn_norm {
                 for b in 0..batch {
@@ -1613,23 +1839,42 @@ impl GgufBitnetModel {
             } else {
                 &sc.x
             };
-            pool.linear_gemv_pair(&blk.w_gate, &blk.w_up, ffn_in, &mut sc.gate, &mut sc.up);
-            for i in 0..self.cfg.d_ff {
-                let act = match self.cfg.ffn_act {
-                    FfnActivation::ReLU2 => {
-                        let r = sc.gate[i].max(0.0);
-                        r * r
+            match &blk.ffn {
+                LayerFfn::Dense(df) => {
+                    pool.linear_gemv_pair(&df.w_gate, &df.w_up, ffn_in, &mut sc.gate, &mut sc.up);
+                    for i in 0..self.cfg.d_ff {
+                        let act = match self.cfg.ffn_act {
+                            FfnActivation::ReLU2 => {
+                                let r = sc.gate[i].max(0.0);
+                                r * r
+                            }
+                            FfnActivation::GeGLU => gelu_tanh(sc.gate[i]),
+                            FfnActivation::SiLU => sc.gate[i] / (1.0 + (-sc.gate[i]).exp()),
+                        };
+                        sc.gate[i] = act * sc.up[i];
                     }
-                    FfnActivation::GeGLU => gelu_tanh(sc.gate[i]),
-                    FfnActivation::SiLU => sc.gate[i] / (1.0 + (-sc.gate[i]).exp()),
-                };
-                sc.gate[i] = act * sc.up[i];
-            }
-            if let Some(sub) = &blk.ffn_sub_norm {
-                rms_norm_weighted(&sc.gate, sub, self.cfg.rms_eps, &mut sc.ff_n);
-                pool.linear_gemv(&blk.w_down, &sc.ff_n, &mut sc.proj);
-            } else {
-                pool.linear_gemv(&blk.w_down, &sc.gate, &mut sc.proj);
+                    if let Some(sub) = &blk.ffn_sub_norm {
+                        rms_norm_weighted(&sc.gate, sub, self.cfg.rms_eps, &mut sc.ff_n);
+                        pool.linear_gemv(&df.w_down, &sc.ff_n, &mut sc.proj);
+                    } else {
+                        pool.linear_gemv(&df.w_down, &sc.gate, &mut sc.proj);
+                    }
+                }
+                LayerFfn::Moe(moe) => {
+                    let mut exp_gate = vec![0.0f32; moe.d_ff_exp];
+                    let mut exp_up = vec![0.0f32; moe.d_ff_exp];
+                    let mut exp_proj = vec![0.0f32; d];
+                    eval_moe_ffn_token(
+                        moe,
+                        self.cfg.ffn_act,
+                        ffn_in,
+                        &mut sc.proj,
+                        &mut exp_gate,
+                        &mut exp_up,
+                        &mut exp_proj,
+                        pool,
+                    );
+                }
             }
             if let Some(post) = &blk.post_ffn_norm {
                 rms_norm_weighted(&sc.proj, post, self.cfg.rms_eps, &mut sc.xn);
@@ -1681,6 +1926,37 @@ impl GgufBitnetModel {
         let mut sc = ForwardScratch::new(&self.cfg);
         self.forward_token_pooled(token_id, pos, cache, &mut sc, &pool, true);
         sc.logits
+    }
+
+    /// Compute an L2-normalized mean-pooled dense embedding vector (`len = d_model`) for `text`,
+    /// returning `(embedding, prompt_token_count)` for OpenAI `/v1/embeddings` & Ollama `/api/embeddings`.
+    pub fn embed_text(&self, text: &str, pool: &TmacPool) -> (Vec<f32>, usize) {
+        let ids = self.tokenizer.encode(text, true);
+        let d = self.cfg.d_model;
+        if ids.is_empty() {
+            return (vec![0.0f32; d], 0);
+        }
+        let mut cache = GgufKvCache::new(self.cfg.n_layers);
+        let mut sc = ForwardScratch::new(&self.cfg);
+        let mut acc = vec![0.0f32; d];
+        for (pos, &tid) in ids.iter().enumerate() {
+            self.forward_token_pooled(tid, pos, &mut cache, &mut sc, pool, false);
+            rms_norm_weighted(&sc.x, &self.output_norm, self.cfg.rms_eps, &mut sc.xn);
+            for i in 0..d {
+                acc[i] += sc.xn[i];
+            }
+        }
+        let inv_n = 1.0 / (ids.len() as f32);
+        let mut norm_sq = 0.0f32;
+        for v in acc.iter_mut() {
+            *v *= inv_n;
+            norm_sq += *v * *v;
+        }
+        let inv_norm = if norm_sq > 1e-12 { 1.0 / norm_sq.sqrt() } else { 0.0 };
+        for v in acc.iter_mut() {
+            *v *= inv_norm;
+        }
+        (acc, ids.len())
     }
 }
 
@@ -2123,8 +2399,9 @@ mod tests {
         assert_eq!(model.layers[0].wq.kind_name(), "Q3_K SDOT");
         assert_eq!(model.layers[0].wq.rows(), d_model);
         assert_eq!(model.layers[0].wk.rows(), kv_dim);
-        assert_eq!(model.layers[0].w_gate.rows(), d_ff);
-        assert_eq!(model.layers[0].w_up.rows(), d_ff);
+        let df = model.layers[0].dense_ffn().unwrap();
+        assert_eq!(df.w_gate.rows(), d_ff);
+        assert_eq!(df.w_up.rows(), d_ff);
 
         let ids = model.tokenizer.encode("Tryte BitNet 1.58", true);
         let pool = TmacPool::new(2);
@@ -2235,5 +2512,87 @@ mod tests {
         assert!(!s_model.layers[1].skip_rope);
         assert!(!s_model.layers[2].skip_rope);
         assert!(s_model.layers[3].skip_rope);
+    }
+
+    #[test]
+    fn gguf_sparse_moe_topk_and_embed_text_end_to_end() {
+        let tok = BpeTokenizer::demo_bpe();
+        let d_model = 64usize;
+        let n_heads = 4usize;
+        let n_kv_heads = 2usize;
+        let kv_dim = 32usize;
+        let d_ff_exp = 64usize;
+        let n_experts = 4usize;
+        let vocab_size = tok.vocab.len();
+        let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+
+        let mut w = GgufWriter::new();
+        w.add_kv("general.architecture", GgufValue::Str("granitemoe".into()));
+        w.add_kv("general.name", GgufValue::Str("granite-moe-test".into()));
+        w.add_kv("granitemoe.block_count", GgufValue::U32(1));
+        w.add_kv("granitemoe.embedding_length", GgufValue::U32(d_model as u32));
+        w.add_kv("granitemoe.attention.head_count", GgufValue::U32(n_heads as u32));
+        w.add_kv("granitemoe.attention.head_count_kv", GgufValue::U32(n_kv_heads as u32));
+        w.add_kv("granitemoe.feed_forward_length", GgufValue::U32(d_ff_exp as u32));
+        w.add_kv("granitemoe.expert_count", GgufValue::U32(n_experts as u32));
+        w.add_kv("granitemoe.expert_used_count", GgufValue::U32(2));
+        w.add_kv("granitemoe.embedding_scale", GgufValue::F32(12.0));
+        w.add_kv("granitemoe.residual_scale", GgufValue::F32(0.22));
+        w.add_kv("granitemoe.logit_scale", GgufValue::F32(6.0));
+        w.add_kv("tokenizer.ggml.model", GgufValue::Str("gpt2".into()));
+        w.add_kv("tokenizer.ggml.tokens", GgufValue::Array(8, tok.vocab.iter().cloned().map(GgufValue::Str).collect()));
+        w.add_kv("tokenizer.ggml.merges", GgufValue::Array(8, tok.merges_as_strings().into_iter().map(GgufValue::Str).collect()));
+
+        let emb = synthetic_fp32_weights(vocab_size, d_model, 0.12, 301);
+        w.add_tensor("token_embd.weight", vec![d_model as u64, vocab_size as u64], GgmlType::F32, f32_bytes(&emb));
+        let ones = vec![1.0f32; d_model];
+        w.add_tensor("output_norm.weight", vec![d_model as u64], GgmlType::F32, f32_bytes(&ones));
+        w.add_tensor("blk.0.attn_norm.weight", vec![d_model as u64], GgmlType::F32, f32_bytes(&ones));
+        w.add_tensor("blk.0.ffn_norm.weight", vec![d_model as u64], GgmlType::F32, f32_bytes(&ones));
+        let add_2d = |w: &mut GgufWriter, name: &str, rows: usize, cols: usize, seed: u64| {
+            let wf = synthetic_fp32_weights(rows, cols, 0.1, seed);
+            w.add_tensor(name, vec![cols as u64, rows as u64], GgmlType::F32, f32_bytes(&wf));
+        };
+        add_2d(&mut w, "blk.0.attn_q.weight", d_model, d_model, 302);
+        add_2d(&mut w, "blk.0.attn_k.weight", kv_dim, d_model, 303);
+        add_2d(&mut w, "blk.0.attn_v.weight", kv_dim, d_model, 304);
+        add_2d(&mut w, "blk.0.attn_output.weight", d_model, d_model, 305);
+        add_2d(&mut w, "blk.0.ffn_gate_inp.weight", n_experts, d_model, 306);
+
+        let ge_w = synthetic_fp32_weights(n_experts * d_ff_exp, d_model, 0.1, 307);
+        let ue_w = synthetic_fp32_weights(n_experts * d_ff_exp, d_model, 0.1, 308);
+        let de_w = synthetic_fp32_weights(n_experts * d_model, d_ff_exp, 0.1, 309);
+        w.add_tensor("blk.0.ffn_gate_exps.weight", vec![d_model as u64, d_ff_exp as u64, n_experts as u64], GgmlType::F32, f32_bytes(&ge_w));
+        w.add_tensor("blk.0.ffn_up_exps.weight", vec![d_model as u64, d_ff_exp as u64, n_experts as u64], GgmlType::F32, f32_bytes(&ue_w));
+        w.add_tensor("blk.0.ffn_down_exps.weight", vec![d_ff_exp as u64, d_model as u64, n_experts as u64], GgmlType::F32, f32_bytes(&de_w));
+
+        let model = GgufBitnetModel::from_gguf(&GgufFile::parse(&w.to_bytes()).unwrap()).unwrap();
+        assert_eq!(model.cfg.n_experts, 4);
+        assert_eq!(model.cfg.n_experts_used, 2);
+        assert!(model.layers[0].dense_ffn().is_none());
+
+        let ids = model.tokenizer.encode("Tryte BitNet 1.58", true);
+        let pool = TmacPool::new(2);
+        let mut sc_b = ForwardScratch::new(&model.cfg);
+        let mut cache_b = GgufKvCache::new(1);
+        model.prefill_incremental(&ids, &mut cache_b, &mut sc_b, &pool);
+        assert!(sc_b.logits.iter().all(|v| v.is_finite()));
+
+        // Batched prefill matches single-token forward on Sparse MoE!
+        let mut sc_t = ForwardScratch::new(&model.cfg);
+        let mut cache_t = GgufKvCache::new(1);
+        for (pos, &tid) in ids.iter().enumerate() {
+            model.forward_token_pooled(tid, pos, &mut cache_t, &mut sc_t, &pool, pos + 1 == ids.len());
+        }
+        for i in 0..sc_b.logits.len() {
+            assert!((sc_b.logits[i] - sc_t.logits[i]).abs() < 1e-2, "MoE batch vs token mismatch at {i}");
+        }
+
+        // Verify embed_text produces L2-normalized dense embeddings!
+        let (emb_v, n_tok) = model.embed_text("Tryte BitNet", &pool);
+        assert_eq!(emb_v.len(), d_model);
+        assert!(n_tok > 0);
+        let l2: f32 = emb_v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!((l2 - 1.0).abs() < 1e-3, "embedding should be unit L2 norm, got {l2}");
     }
 }
