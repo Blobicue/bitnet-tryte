@@ -1,8 +1,8 @@
 [package]
 name = "bitnet-tryte"
-version = "0.12.0"
+version = "0.13.0"
 edition = "2021"
-description = "Zero-dependency pure-Rust 1.58-bit BitNet & 34-model HuggingFace GGUF Hub (Gemma 2/3, Qwen3, Phi-3/4, Granite, DeepSeek-R1, Falcon3, Llama-3, Mistral; I2_S/TQ1_0/Q2_K..Q6_K/Q4_0..Q8_0) with Ed25519 P2P .tchain blockchain, WebGPU WGSL, WASM simd128, and NEON/AVX2"
+description = "Zero-dependency pure-Rust 1.58-bit BitNet & Live HuggingFace GGUF Hub (34 presets + live HF search, multi-model OpenAI hot-swap router, split-view PowerShell TUI, WebGPU Q4_32/Q8_32 WGSL, WASM simd128, and Ed25519 P2P .tchain blockchain)"
 license = "MIT"
 repository = "https://github.com/Blobicue/bitnet-tryte"
 readme = "README.md"

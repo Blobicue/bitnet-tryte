@@ -187,6 +187,7 @@
         </div>
       </div>
       <div class="actions">
+        <select id="model-switcher" style="background:var(--panel-2);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:6px 9px;font-size:12px;font-family:var(--mono);max-width:220px;" title="Hot-swap active model (Ollama-style multi-model router)"></select>
         <button class="btn" id="btn-json" type="button" title="Toggle RFC-8259 structured JSON object mode (response_format)">{ } JSON: OFF</button>
         <button class="btn" id="btn-settings" type="button">Settings</button>
         <button class="btn" id="btn-export" type="button">Export .md</button>
@@ -365,11 +366,24 @@
     try {
       const r = await fetch('/v1/models');
       const j = await r.json();
-      const m = j.data && j.data[0];
+      const list = j.data || [];
+      const m = list[0];
       if (!m) return;
       modelId = m.id;
+      const sel = $('model-switcher');
+      if (sel) {
+        sel.innerHTML = '';
+        for (const item of list) {
+          const opt = document.createElement('option');
+          opt.value = item.id;
+          const tag = item.active ? '● ' : (item.cached ? '○ ' : '☁ ');
+          opt.textContent = `${tag}${item.id}`;
+          if (item.active) opt.selected = true;
+          sel.appendChild(opt);
+        }
+      }
       const b = m.bitnet_tryte || {};
-      $('hdr-ver').textContent = 'v' + (b.version || '0.8.0');
+      $('hdr-ver').textContent = 'v' + (b.version || '0.13.0');
       $('hdr-model').textContent = `${m.id} · ${b.layers || '?'}L · d=${b.d_model || '?'} · vocab=${b.vocab_size || '?'} · ${b.threads || '?'} threads`;
       $('tel-simd').textContent = b.simd_backend || 'SIMD';
       $('tel-head').textContent = `${b.head_mode || 'F16'} / KV ${b.kv_mode || 'F32'}`;
@@ -378,6 +392,30 @@
     } catch (e) {
       $('hdr-model').textContent = 'Error connecting to /v1/models';
     }
+  }
+  const switcher = $('model-switcher');
+  if (switcher) {
+    switcher.addEventListener('change', async () => {
+      const target = switcher.value;
+      if (!target || target === modelId) return;
+      switcher.disabled = true;
+      $('hdr-model').textContent = `Switching router to ${target} (downloading if uncached)...`;
+      try {
+        const res = await fetch('/v1/models/switch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: target }),
+        });
+        const j = await res.json();
+        if (j.error) throw new Error(j.error.message || 'switch failed');
+        history = [];
+        await loadModelInfo();
+      } catch (err) {
+        $('hdr-model').textContent = `Switch failed: ${err.message}`;
+      } finally {
+        switcher.disabled = false;
+      }
+    });
   }
 
   function appendMessage(role, text, asJson) {

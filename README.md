@@ -9,11 +9,18 @@
 
 A **zero-dependency pure-Rust** (`0` external crates!) 1.58-bit balanced-ternary (`{-1, 0, +1}`) & **34-Model HuggingFace GGUF Hub** (`I2_S`, `TQ1_0`, `TQ2_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q5_0`, `Q4_0`, `Q8_0`, `F16`, `BF16`, `F32`) supporting **BitNet-2B, Google Gemma 2/3, Alibaba Qwen2.5/Coder/Math & Qwen3, DeepSeek-R1, Microsoft Phi-3.5/4, IBM Granite-3.3, TII Falcon3, H2O-Danube3, Meta Llama-3.1/3.2, Mistral-7B, TinyLlama, & SmolLM2** — with an **Ed25519-Signed P2P `.tchain` Model Blockchain**, **OpenAI HTTP/SSE server**, **interactive PowerShell Control Center**, and **full-model browser WebGPU WGSL + WASM `simd128` Web Worker** engine!
 
-> **Run 9 HuggingFace models (or paste ANY `hf:owner/repo:file.gguf` URL) on your browser GPU (zero servers, zero install, zero crates):** [**`https://blobicue.github.io/bitnet-tryte/`**](https://blobicue.github.io/bitnet-tryte/)
-> Click one button to load **`SmolLM2-135M`** (`105 MB`, `78.3 tok/s` WebGPU), **`Google Gemma-3-270M-IT`** (`241 MB`, **`45.2 tok/s` WebGPU**, 262k vocab!), **`SmolLM2-360M`**, **`H2O-Danube3-500M`**, **`TinyLlama-1.1B Q2_K`**, **`Qwen3-0.6B`**, **`Qwen2.5-Coder-0.5B`**, **`Qwen2.5-0.5B`**, or **`Llama-3.2-1B Q2_K`** — or mine & P2P-sync Ed25519-signed `.tchain` blockchains in Tab 4!
+> **Search HuggingFace, run 13 models on WebGPU `Q4_32`, and embed live HuggingFace models into Ed25519 `.tchain` blockchains right in your browser (zero servers, zero install, zero crates):** [**`https://blobicue.github.io/bitnet-tryte/`**](https://blobicue.github.io/bitnet-tryte/)
 
-## Highlights (`v0.12.0`)
-- **34-Model Verified HuggingFace GGUF Hub + Universal `hf:owner/repo:file.gguf` Pull (`src/hub.rs`, `docs/index.html`)**:
+## Highlights (`v0.13.0`)
+- **Live HuggingFace Hub Search + Browser Tab 4 `.tchain` Embed Studio (`src/hub.rs`, `docs/index.html`)**:
+  - **`bitnet-tryte search <query>`** (and a live **Search HF** bar right inside Browser Tab 1!) queries HuggingFace Hub directly (`0` crates, `0` proxy servers) to browse public GGUF repos, inspect exact `.gguf` quant sizes, and run or embed any model with one click.
+  - **Browser Tab 4 "Embed Loaded Model → `.tchain`"**: take ANY HuggingFace model loaded in Tab 1 (verified live on real `105 MB` `SmolLM2-135M` -> `29` Merkle blocks + Ed25519 signature + live signed Inference Receipt in `5.56 s`!), tamper-test it, download the `.tchain`, or reload it straight into WebGPU chat!
+- **WebGPU `Q4_32` Packed 4-Bit GPU Shaders (`0.625 B/weight`, `1.80×` Smaller Layer VRAM — `docs/webgpu_llm.js`)**:
+  - New `WGSL_MATVEC_Q4` + `WGSL_EMBED_Q4` (exact `Q4_0`-style signed `[-8, +7]` with full 32-bit `f32` scales — zero `f16` subnormal FTZ!) cut Transformer layer VRAM by **`1.80×`** (`SmolLM2-135M`: `189.9 -> 139.2 MB` VRAM at **`57.2–66.0 tok/s`**; `Google Gemma-3-270M-IT`: `361.9 -> 314.1 MB` VRAM at **`40.7 tok/s`** with exact greedy parity!) and unlock 1B–2B models (`Gemma-3-1B`, `Llama-3.2-1B`, `DeepSeek-R1-1.5B`, `BitNet-2B`) on Browser WebGPU!
+- **Multi-Model OpenAI HTTP/SSE Hot-Swap Router (`bitnet-tryte serve`) + Split-View PowerShell Control Center (`bitnet-tryte ui`)**:
+  - `bitnet-tryte serve [model] [--chain models.tchain]` dynamically hot-swaps across all **34 HuggingFace presets**, local `.gguf` files, `hf:...` URLs, and on-chain `chain:<id>` models via OpenAI `"model": "..."` or `POST /v1/models/switch` + a live Model Switcher dropdown in the embedded offline Web UI (`http://127.0.0.1:8080/`)!
+  - Side-by-side **Split-View PowerShell Control Center** (`src/term.rs` `print_split_cards`) displaying Featured Models + Live HF Hub Search on the left and Local Disk Cache + `.tchain` Node & Router Controls on the right.
+- **34-Model Verified HuggingFace GGUF Hub + Universal `hf:owner/repo:file.gguf` Pull (`src/hub.rs`)**:
   - **34 verified live HuggingFace presets** organized into 6 categories (`bitnet-tryte models [browser|coding|reasoning|gemma|qwen|llama|phi]`): **1.58-Bit Ternary** (`bitnet-2b`), **9 Browser & Edge models (< 560 MB)** (`smollm2-135m`, `gemma-3-270m`, `smollm2-360m`, `danube3-500m`, `tinyllama-q2k`, `qwen3-0.6b`, `qwen2.5-coder-0.5b`, `qwen2.5-0.5b`, `llama-3.2-1b-q2k`), **Compact Chat** (`tinyllama-1.1b`, `gemma-3-1b`, `llama-3.2-1b`, `smollm2-1.7b`, `falcon3-1b`, `qwen2.5-1.5b`), **Reasoning & Math** (`qwen2.5-math-1.5b`, `deepseek-r1-1.5b`, `qwen3-1.7b`, `qwen3-4b`, `deepseek-r1-7b`), **Coding** (`qwen2.5-coder-1.5b/3b/7b`), and **Mid / Pro 2B–8B** (`granite-3.3-2b`, `gemma-2-2b`, `falcon3-3b`, `llama-3.2-3b`, `qwen2.5-3b`, `gemma-3-4b`, `phi-4-mini`, `phi-3.5-mini`, `mistral-7b`, `llama-3.1-8b`).
   - **Pull ANY HuggingFace GGUF directly** in both CLI (`bitnet-tryte run hf:<owner>/<repo>:<file.gguf>`) and **Browser Tab 1** (`Pull HF` box) — zero crates, cached in `~/.cache/bitnet-tryte/models/` or browser IndexedDB, and embeddable straight into `.tchain` blockchains (`bitnet-tryte chain embed models.tchain <preset|hf:...>`).
 - **Broader Architecture & Quantization Engine (`Q2_K`, `Q3_K`, IBM Granite, Phi-4 Partial RoPE, 8 Chat Templates)**:
@@ -39,11 +46,11 @@ Measured in `--release` on a 12-core **Snapdragon X Elite (`aarch64-pc-windows-m
 | **`Llama-3.2-1B-Instruct`** (`F16`, 1.24B) | `Q4_K` + `Q6_K` | `1,058.1 MB` | **`145.6 tok/s`** | **`53.66–63.49 tok/s`** |
 | **`Qwen2.5-0.5B-Instruct`** (`Q8` head, 630M) | `Q5_0` + `Q4_K` + `Q6_K` + `Q8_0` | `641.3 MB` | **`230.5 tok/s`** | **`90.66 tok/s`** |
 | **`Google Gemma-3-270M-IT`** (native CPU, 262k vocab) | `Q5_0` + `Q4_K` + `Q8_0` | `235.0 MB` | **`422.3 tok/s`** | **`115.02 tok/s`** |
-| **`Google Gemma-3-270M-IT`** (**Browser WebGPU WGSL**, 262k vocab) | `Q8_32` GPU (`gemma3`) | **`361.9 MB` VRAM** | `< 0.1 s` | **`45.2 tok/s`** |
+| **`Google Gemma-3-270M-IT`** (**Browser WebGPU `Q4_32` / `Q8_32`**, 262k vocab) | `Q4_32` / `Q8_32` GPU | **`314.1 / 361.9 MB`** | `< 0.1 s` | **`40.7–45.2 tok/s`** |
 | **`H2O.ai Danube3-500M-Chat`** (500M, Llama arch) | `Q4_K` + `Q6_K` | `369.7 MB` | **`286.6 tok/s`** | **`99.05 tok/s`** |
 | **`TinyLlama-1.1B-Chat`** (1.1B, `Q2_K` + `Q3_K`) | `Q2_K` + `Q3_K` + `Q6_K` | `563.2 MB` | **`27.1 tok/s`** | **`24.65 tok/s`** |
 | **`SmolLM2-135M-Instruct`** (native & **`.tchain` 26-shard**, 135M) | `Q5_0` + `Q4_K` + `Q6_K` + `Q8_0` | `124.1 MB` | **`429.5–614.0 tok/s`** | **`216.4–247.3 tok/s`** |
-| **`SmolLM2-135M-Instruct`** (**Browser WebGPU WGSL**) | `Q8_32` GPU (from `Q4_K_M`) | **`189.9 MB` VRAM** | `< 0.1 s` | **`78.3 tok/s`** |
+| **`SmolLM2-135M-Instruct`** (**Browser WebGPU `Q4_32` / `Q8_32`**) | `Q4_32` / `Q8_32` GPU | **`139.2 / 189.9 MB`** | `< 0.1 s` | **`66.0–78.3 tok/s`** |
 | **`SmolLM2-135M-Instruct`** (**Browser WASM `simd128` 1T**) | `Q5_0` + `Q4_K` + `Q6_K` + `Q8_0` | **`98.8 MB` RAM** | **`22.1 tok/s`** | **`31.5 tok/s`** |
 
 ## Quick Start
@@ -54,9 +61,12 @@ cargo install bitnet-tryte
 # Interactive PowerShell / Terminal Control Center (1-key chat, server, .tchain Studio, bench):
 bitnet-tryte ui
 
-# Browse all 34 verified HuggingFace presets (filter by browser/coding/reasoning/gemma):
-bitnet-tryte models
+# Live-search HuggingFace Hub for any GGUF repo & quants (0 crates!):
+bitnet-tryte search gemma-3
 bitnet-tryte models browser
+
+# Launch Multi-Model OpenAI Hot-Swap Router (switches across all 34 presets & --chain models live!):
+bitnet-tryte serve --chain models.tchain --port 8080
 bitnet-tryte run gemma-3-270m
 bitnet-tryte run deepseek-r1-1.5b
 # Or pull & run ANY HuggingFace GGUF directly:
@@ -94,7 +104,7 @@ If you use `bitnet-tryte` in research or software, please cite the archived Zeno
   author       = {Cruise, Owen},
   title        = {{bitnet-tryte: Zero-Dependency Pure-Rust 1.58-Bit BitNet \& Universal GGUF Inference Engine}},
   year         = {2026},
-  version      = {0.12.0},
+  version      = {0.13.0},
   publisher    = {Zenodo},
   doi          = {10.5281/zenodo.25087354},
   url          = {https://doi.org/10.5281/zenodo.25087354}

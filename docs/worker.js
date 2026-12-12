@@ -49,6 +49,26 @@ const PRESETS = {
     sizeMB: 554.0,
     url: 'https://huggingface.co/unsloth/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q2_K.gguf',
   },
+  'gemma-3-1b': {
+    name: 'Google Gemma-3-1B-IT (Q4_K_M — WebGPU Q4_32)',
+    sizeMB: 806.0,
+    url: 'https://huggingface.co/bartowski/google_gemma-3-1b-it-GGUF/resolve/main/google_gemma-3-1b-it-Q4_K_M.gguf',
+  },
+  'llama-32-1b': {
+    name: 'Meta Llama-3.2-1B-Instruct (Q4_K_M — WebGPU Q4_32)',
+    sizeMB: 808.0,
+    url: 'https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q4_K_M.gguf',
+  },
+  'deepseek-r1-15b': {
+    name: 'DeepSeek-R1-Distill-Qwen-1.5B (Q4_K_M — WebGPU Q4_32)',
+    sizeMB: 1065.6,
+    url: 'https://huggingface.co/bartowski/DeepSeek-R1-Distill-Qwen-1.5B-GGUF/resolve/main/DeepSeek-R1-Distill-Qwen-1.5B-Q4_K_M.gguf',
+  },
+  'bitnet-2b': {
+    name: 'Microsoft BitNet-b1.58-2B-4T (I2_S 1.58b — WebGPU Q4_32)',
+    sizeMB: 1180.0,
+    url: 'https://huggingface.co/microsoft/bitnet-b1.58-2B-4T-gguf/resolve/main/ggml-model-i2_s.gguf',
+  },
 };
 
 function parseHfSpecJs(spec) {
@@ -81,6 +101,9 @@ let wasm = null;
 let gpuProbe = null;
 let gpuEngine = null;
 let activeBackend = 'wasm';
+let activeModelId = null;
+let activeModelLabel = null;
+let activeLocalBytes = null;
 let abortRequested = false;
 let generating = false;
 
@@ -208,17 +231,19 @@ async function initWasm() {
 }
 
 async function maybePromoteToWebGpu(enginePref, reloadWasmFn) {
-  const wantGpu = (enginePref === 'webgpu') || (enginePref !== 'wasm' && gpuProbe && gpuProbe.available);
+  const pref = enginePref || 'auto';
+  const wantGpu = (pref === 'webgpu' || pref === 'webgpu-q4' || pref === 'webgpu-q8') || (pref !== 'wasm' && gpuProbe && gpuProbe.available);
+  const quantMode = pref === 'webgpu-q8' ? 'q8' : 'q4';
   if (!wantGpu) {
     activeBackend = 'wasm';
-    return { backend: 'wasm', vramBytes: 0, fallbackReason: '' };
+    return { backend: 'wasm', vramBytes: 0, quantLabel: 'simd128', fallbackReason: '' };
   }
   if (!gpuProbe || !gpuProbe.available) {
-    if (enginePref === 'webgpu') {
+    if (pref.startsWith('webgpu')) {
       throw new Error('WebGPU requested but unavailable: ' + ((gpuProbe && gpuProbe.reason) || 'no adapter'));
     }
     activeBackend = 'wasm';
-    return { backend: 'wasm', vramBytes: 0, fallbackReason: (gpuProbe && gpuProbe.reason) || '' };
+    return { backend: 'wasm', vramBytes: 0, quantLabel: 'simd128', fallbackReason: (gpuProbe && gpuProbe.reason) || '' };
   }
   try {
     gpuEngine = new self.WebGpuLlmEngine(gpuProbe.device, gpuProbe.adapterName);
@@ -232,12 +257,13 @@ async function maybePromoteToWebGpu(enginePref, reloadWasmFn) {
           pct: Math.min(100, (100 * (li + 1)) / Math.max(total, 1)),
         });
       }
-    });
+    }, quantMode);
     activeBackend = 'webgpu';
     return {
       backend: 'webgpu',
       vramBytes: gpuStats.vramBytes,
       maxSeq: gpuStats.maxSeq,
+      quantLabel: gpuStats.quantLabel || 'Q4_32',
       adapterName: gpuProbe.adapterName,
       fallbackReason: '',
     };
@@ -247,13 +273,13 @@ async function maybePromoteToWebGpu(enginePref, reloadWasmFn) {
       gpuEngine.destroy();
       gpuEngine = null;
     }
-    if (enginePref === 'webgpu') {
+    if (pref.startsWith('webgpu')) {
       throw err;
     }
     // Automatic graceful fallback to WASM simd128
     if (reloadWasmFn) reloadWasmFn();
     activeBackend = 'wasm';
-    return { backend: 'wasm', vramBytes: 0, fallbackReason: reason };
+    return { backend: 'wasm', vramBytes: 0, quantLabel: 'simd128', fallbackReason: reason };
   }
 }
 
@@ -331,6 +357,9 @@ async function loadPreset(id, enginePref) {
   const backendInfo = await maybePromoteToWebGpu(enginePref || 'auto', loadIntoWasm);
   const loadMs = performance.now() - t0;
   const cachedKeys = await idbKeys();
+  activeModelId = id;
+  activeModelLabel = preset.name;
+  activeLocalBytes = null;
   self.postMessage({
     type: 'loaded',
     id,
@@ -370,6 +399,9 @@ async function loadHfUrl(spec, enginePref) {
   const backendInfo = await maybePromoteToWebGpu(enginePref || 'auto', loadIntoWasm);
   const loadMs = performance.now() - t0;
   const cachedKeys = await idbKeys();
+  activeModelId = cacheKey;
+  activeModelLabel = label;
+  activeLocalBytes = null;
   self.postMessage({
     type: 'loaded',
     id: cacheKey,
@@ -380,6 +412,67 @@ async function loadHfUrl(spec, enginePref) {
     cachedKeys,
     ...backendInfo,
   });
+}
+
+async function embedActiveModelToChain(chunkKb, difficulty, lastPrompt, lastReply) {
+  await initWasm();
+  if (!activeModelId) {
+    throw new Error('Load a HuggingFace model in Tab 1 first (e.g., SmolLM2-135M or Gemma-3-270M).');
+  }
+  let rawBytes = activeLocalBytes;
+  if (!rawBytes && activeModelId !== 'demo-tq1') {
+    rawBytes = await idbGet(activeModelId);
+  }
+  const t0 = performance.now();
+  let report;
+  const cleanId = activeModelId.replace(/^hf:/, '').replace(/\.gguf$/i, '');
+  if (!rawBytes && activeModelId === 'demo-tq1') {
+    wasm.wasm_chain_build_demo(chunkKb || 64, difficulty || 8);
+    report = readResultJson();
+  } else if (!rawBytes) {
+    throw new Error(`Cached bytes for '${activeModelId}' not found in IndexedDB (re-load the model in Tab 1).`);
+  } else {
+    const autoChunkKb = rawBytes.byteLength > 16 * 1048576
+      ? Math.max(chunkKb || 4096, 4096)
+      : Math.max(chunkKb || 64, 64);
+    const nameU8 = te.encode(cleanId);
+    withWasmBytes(nameU8, (np, nl) => {
+      withWasmBytes(rawBytes, (gp, gl) => {
+        wasm.wasm_chain_embed_raw_model(np, nl, gp, gl, autoChunkKb, difficulty || 8);
+      });
+    });
+    report = readResultJson();
+    if (!report.valid) {
+      throw new Error(report.error || (report.errors || []).join('; ') || 'Failed to embed model');
+    }
+    if (lastPrompt && lastReply) {
+      const pU8 = te.encode(lastPrompt);
+      const rU8 = te.encode(lastReply);
+      withWasmBytes(nameU8, (np, nl) => {
+        withWasmBytes(pU8, (pp, pl) => {
+          withWasmBytes(rU8, (rp, rl) => {
+            wasm.wasm_chain_append_receipt(np, nl, pp, pl, rp, rl, Math.max(1, lastPrompt.split(/\s+/).length), Math.max(1, lastReply.split(/\s+/).length));
+          });
+        });
+      });
+      report = readResultJson();
+    }
+  }
+  const ptr = wasm.wasm_chain_bytes_ptr();
+  const len = wasm.wasm_chain_bytes_len();
+  const chainCopy = new Uint8Array(wasm.memory.buffer, ptr, len).slice();
+  const ms = performance.now() - t0;
+  self.postMessage(
+    {
+      type: 'chain_embedded',
+      modelId: cleanId,
+      label: activeModelLabel || cleanId,
+      report,
+      ms,
+      chainBytes: chainCopy.buffer,
+    },
+    [chainCopy.buffer],
+  );
 }
 
 async function loadDemo(enginePref) {
@@ -396,6 +489,9 @@ async function loadDemo(enginePref) {
   const backendInfo = await maybePromoteToWebGpu(enginePref || 'auto', loadIntoWasm);
   const loadMs = performance.now() - t0;
   const cachedKeys = await idbKeys();
+  activeModelId = 'demo-tq1';
+  activeModelLabel = 'Built-In TQ1_0 BitNet Demo';
+  activeLocalBytes = null;
   self.postMessage({
     type: 'loaded',
     id: 'demo-tq1',
@@ -432,6 +528,9 @@ async function loadLocalFile(name, fileSize, headerBytes, fullBytes, enginePref)
     const backendInfo = await maybePromoteToWebGpu(enginePref || 'auto', loadIntoWasm);
     const loadMs = performance.now() - tl;
     const cachedKeys = await idbKeys();
+    activeModelId = name.replace(/\.gguf$/i, '');
+    activeModelLabel = name;
+    activeLocalBytes = fullU8.byteLength <= 300 * 1048576 ? fullU8 : null;
     self.postMessage({
       type: 'loaded',
       id: 'local',
@@ -667,6 +766,8 @@ self.onmessage = async (ev) => {
       await loadLocalFile(msg.name, msg.fileSize, msg.headerBytes, msg.fullBytes, msg.engine);
     } else if (msg.type === 'load_chain_model') {
       await loadChainModel(msg.chainBytes, msg.modelId, msg.engine);
+    } else if (msg.type === 'embed_active_to_chain') {
+      await embedActiveModelToChain(msg.chunkKb, msg.difficulty, msg.lastPrompt, msg.lastReply);
     } else if (msg.type === 'chat') {
       if (!generating) await startChat(msg);
     } else if (msg.type === 'stop') {

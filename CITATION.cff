@@ -2,21 +2,21 @@ cff-version: 1.2.0
 message: "If you use bitnet-tryte in research or software, please cite it as below."
 type: software
 title: "bitnet-tryte: Zero-Dependency Pure-Rust 1.58-Bit BitNet & Universal GGUF Inference Engine"
-version: 0.12.0
+version: 0.13.0
 doi: "10.5281/zenodo.25087354"
 date-released: 2026-12-12
 license: MIT
 repository-code: "https://github.com/Blobicue/bitnet-tryte"
 url: "https://blobicue.github.io/bitnet-tryte/"
 abstract: >-
-  Zero-dependency pure-Rust 1.58-bit balanced-ternary BitNet and 34-model
-  HuggingFace GGUF Hub supporting Google Gemma 2/3, Alibaba Qwen2.5/Qwen3,
-  DeepSeek-R1, Microsoft Phi-3/3.5/4 (partial RoPE + fused QKV/Gate+Up), IBM
-  Granite-3.3, TII Falcon3, H2O-Danube3, Meta Llama-3.1/3.2, Mistral-7B,
-  TinyLlama, and SmolLM2 across I2_S/TQ1_0/TQ2_0/Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/Q5_0/
-  Q4_0/Q8_0, with an Ed25519-signed P2P .tchain model blockchain, 8-shader
-  browser WebGPU WGSL engine (45.2 tok/s Gemma-3-270M, 78.3 tok/s SmolLM2-135M),
-  WASM simd128 fallback, NEON/AVX2 SIMD, and OpenAI HTTP/SSE server.
+  Zero-dependency pure-Rust 1.58-bit balanced-ternary BitNet and Live
+  HuggingFace GGUF Hub (34 presets + `bitnet-tryte search` + Browser HF search,
+  Gemma 2/3, Qwen2.5/Qwen3, DeepSeek-R1, Phi-3.5/4, IBM Granite-3.3, Falcon3,
+  H2O-Danube3, Llama-3.1/3.2, Mistral-7B, TinyLlama, SmolLM2) featuring an
+  Ollama-style Multi-Model OpenAI HTTP/SSE hot-swap router, split-view
+  PowerShell Control Center, Ed25519-signed P2P .tchain model blockchain
+  (with browser Tab 4 live model embedding), packed WebGPU Q4_32/Q8_32 WGSL
+  compute shaders, WASM simd128 fallback, and ARM64 NEON/x86_64 AVX2 SIMD.
 authors:
   - family-names: "Cruise"
     given-names: "Owen"

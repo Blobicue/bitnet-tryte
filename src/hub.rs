@@ -11,6 +11,7 @@
 //! bitnet-tryte pull hf:bartowski/SmolLM2-360M-Instruct-GGUF:SmolLM2-360M-Instruct-Q4_K_M.gguf
 //! ```
 
+use crate::json::parse_json;
 use crate::term;
 use std::env;
 use std::fs;
@@ -761,6 +762,223 @@ pub fn print_presets_table_filtered(filter: Option<&str>) {
     );
 }
 
+// ============================================================================
+// Live HuggingFace Hub GGUF Search (`bitnet-tryte search <query>`, 0 Crates!)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct HfRepoHit {
+    pub repo_id: String,
+    pub downloads: u64,
+    pub likes: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct HfGgufFile {
+    pub path: String,
+    pub size_bytes: u64,
+    pub supported_quant: bool,
+}
+
+fn url_encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b' ' => out.push_str("%20"),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn curl_get_text(url: &str) -> io::Result<String> {
+    let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
+    let out = Command::new(curl_bin)
+        .args(["-sSL", "--fail", "--max-time", "15", url])
+        .output()
+        .map_err(|e| io::Error::new(e.kind(), format!("failed to invoke '{curl_bin}': {e}")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!("HuggingFace API request failed ({}): {}", out.status, stderr.trim()),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+pub fn parse_hf_search_json(json_text: &str) -> io::Result<Vec<HfRepoHit>> {
+    let val = parse_json(json_text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let arr = val
+        .as_array()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "expected JSON array from HF API"))?;
+    let mut hits = Vec::new();
+    for item in arr {
+        let Some(repo_id) = item.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if item.get("private").and_then(|v| v.as_bool()) == Some(true) {
+            continue;
+        }
+        let downloads = item.get("downloads").and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
+        let likes = item.get("likes").and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
+        hits.push(HfRepoHit { repo_id: repo_id.to_string(), downloads, likes });
+    }
+    Ok(hits)
+}
+
+pub fn is_supported_gguf_filename(name: &str) -> bool {
+    let u = name.to_ascii_uppercase();
+    if !u.ends_with(".GGUF") || u.contains("MMPROJ") || u.contains("IMATRIX") {
+        return false;
+    }
+    // Unsupported IQ1/IQ2/IQ3/IQ4 nonlinear lookup formats are flagged false (native K-quants & standard quants true)
+    !(u.contains("IQ1_") || u.contains("IQ2_") || u.contains("IQ3_") || u.contains("IQ4_"))
+}
+
+pub fn parse_hf_tree_gguf_json(json_text: &str) -> io::Result<Vec<HfGgufFile>> {
+    let val = parse_json(json_text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let arr = val
+        .as_array()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "expected JSON array from HF tree API"))?;
+    let mut files = Vec::new();
+    for item in arr {
+        let Some(path) = item.get("path").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !path.to_ascii_lowercase().ends_with(".gguf") || path.to_ascii_lowercase().contains("mmproj") {
+            continue;
+        }
+        let size_bytes = item
+            .get("lfs")
+            .and_then(|l| l.get("size"))
+            .and_then(|v| v.as_f64())
+            .or_else(|| item.get("size").and_then(|v| v.as_f64()))
+            .unwrap_or(0.0) as u64;
+        files.push(HfGgufFile {
+            supported_quant: is_supported_gguf_filename(path),
+            path: path.to_string(),
+            size_bytes,
+        });
+    }
+    files.sort_by(|a, b| {
+        b.supported_quant
+            .cmp(&a.supported_quant)
+            .then_with(|| a.size_bytes.cmp(&b.size_bytes))
+    });
+    Ok(files)
+}
+
+/// Query HuggingFace Hub for public GGUF model repositories sorted by downloads.
+pub fn search_hf_gguf_repos(query: &str, limit: usize) -> io::Result<Vec<HfRepoHit>> {
+    let q = url_encode_query(query.trim());
+    let lim = limit.clamp(1, 20);
+    let url = format!(
+        "https://huggingface.co/api/models?search={q}&filter=gguf&sort=downloads&direction=-1&limit={lim}"
+    );
+    let body = curl_get_text(&url)?;
+    parse_hf_search_json(&body)
+}
+
+/// List all `.gguf` files (and exact byte sizes) inside a HuggingFace repository's `main` branch.
+pub fn list_hf_repo_gguf_files(repo_id: &str) -> io::Result<Vec<HfGgufFile>> {
+    let url = format!("https://huggingface.co/api/models/{repo_id}/tree/main");
+    let body = curl_get_text(&url)?;
+    parse_hf_tree_gguf_json(&body)
+}
+
+/// List all cached `.gguf` files currently stored in `cache_dir()` and `./models/` with sizes.
+pub fn list_cached_gguf_files() -> Vec<(String, PathBuf, u64)> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for dir in [PathBuf::from("models"), cache_dir()] {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_file() && p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("gguf")) {
+                let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                if seen.insert(name.clone()) {
+                    let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    out.push((name, p, sz));
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// Print live HuggingFace Hub search results + top supported `.gguf` files for top matches.
+pub fn print_hf_search(query: &str, limit: usize) -> io::Result<Vec<(String, Vec<HfGgufFile>)>> {
+    let hits = search_hf_gguf_repos(query, limit)?;
+    let mut lines = Vec::new();
+    let mut enriched = Vec::new();
+    if hits.is_empty() {
+        lines.push(term::amber(&format!("No public GGUF repositories found for '{query}'.")));
+    } else {
+        for (idx, h) in hits.iter().enumerate() {
+            let files = if idx < 5 {
+                list_hf_repo_gguf_files(&h.repo_id).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            lines.push(format!(
+                "  {} {}  {} {}  {} {}",
+                term::bold_cyan(&format!("{:>2}.", idx + 1)),
+                term::bold(&term::truncate_plain(&h.repo_id, 46)),
+                term::dim("↓"),
+                term::emerald(&format!("{:>8}", h.downloads)),
+                term::dim("♥"),
+                term::amber(&format!("{:<5}", h.likes)),
+            ));
+            let supported: Vec<&HfGgufFile> = files.iter().filter(|f| f.supported_quant).collect();
+            for f in supported.iter().take(3) {
+                let mb = f.size_bytes as f64 / 1_048_576.0;
+                let tag = if mb <= 900.0 { term::cyan("web+cli") } else { term::dim("cli    ") };
+                lines.push(format!(
+                    "      {} {:>6.1} MB  {}  {}",
+                    term::dim("└─"),
+                    mb,
+                    tag,
+                    term::dim(&term::truncate_plain(&f.path, 52)),
+                ));
+            }
+            if supported.len() > 3 {
+                lines.push(term::dim(&format!("         ... +{} more supported .gguf files", supported.len() - 3)));
+            }
+            enriched.push((h.repo_id.clone(), files));
+        }
+    }
+    term::print_card(
+        &format!(
+            "{} {} {}",
+            term::bold_cyan("HuggingFace GGUF Search"),
+            term::dim("· query:"),
+            term::bold_amber(query)
+        ),
+        &lines,
+    );
+    if let Some((repo, files)) = enriched.first() {
+        if let Some(best) = files.iter().find(|f| f.supported_quant && f.path.to_ascii_uppercase().contains("Q4_K_M"))
+            .or_else(|| files.iter().find(|f| f.supported_quant))
+        {
+            println!();
+            println!(
+                "  {} {}",
+                term::bold_emerald("Run directly :"),
+                term::cyan(&format!("bitnet-tryte run hf:{repo}:{}", best.path))
+            );
+            println!(
+                "  {} {}",
+                term::bold_emerald("Embed .tchain:"),
+                term::cyan(&format!("bitnet-tryte chain embed models.tchain hf:{repo}:{}", best.path))
+            );
+        }
+    }
+    Ok(enriched)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -788,6 +1006,14 @@ mod tests {
         let (u, f) = parse_hf_spec("hf:bartowski/SmolLM2-360M-Instruct-GGUF:SmolLM2-360M-Instruct-Q4_K_M.gguf").unwrap();
         assert_eq!(u, "https://huggingface.co/bartowski/SmolLM2-360M-Instruct-GGUF/resolve/main/SmolLM2-360M-Instruct-Q4_K_M.gguf");
         assert_eq!(f, "SmolLM2-360M-Instruct-Q4_K_M.gguf");
+        let parsed = parse_hf_search_json(r#"[{"id":"unsloth/gemma-3-270m-it-GGUF","downloads":79470,"likes":181,"private":false}]"#).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].repo_id, "unsloth/gemma-3-270m-it-GGUF");
+        assert_eq!(parsed[0].downloads, 79470);
+        let tree = parse_hf_tree_gguf_json(r#"[{"path":"model-IQ3_M.gguf","size":100},{"path":"model-Q4_K_M.gguf","lfs":{"size":241000000}}]"#).unwrap();
+        assert_eq!(tree.len(), 2);
+        assert!(tree[0].supported_quant);
+        assert_eq!(tree[0].path, "model-Q4_K_M.gguf");
         assert!(!cache_dir().as_os_str().is_empty());
     }
 }

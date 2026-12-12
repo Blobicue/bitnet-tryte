@@ -19,8 +19,8 @@ use bitnet_tryte::gguf_model::{
     GgufBitnetModel, GgufKvCache, KvQuantMode, LoadOptions, SamplerConfig,
 };
 use bitnet_tryte::hub::{
-    find_local_preset, find_preset, parse_hf_spec, print_presets_table,
-    print_presets_table_filtered, pull_preset, resolve_model_arg, PRESETS,
+    find_local_preset, find_preset, list_cached_gguf_files, parse_hf_spec, print_hf_search,
+    print_presets_table, print_presets_table_filtered, pull_preset, resolve_model_arg, PRESETS,
 };
 use bitnet_tryte::json::JsonObjectState;
 use bitnet_tryte::server::{run_server, sample_token_json, ServerConfig};
@@ -58,11 +58,12 @@ fn print_help() {
     );
     println!();
     term::print_divider("Models & Interactive Chat");
-    println!("  {}  {}", term::bold_cyan("ui / menu              "), "Interactive PowerShell control center (chat, server, .tchain, bench)");
-    println!("  {}  {}", term::bold_cyan("models                 "), "List built-in model presets & local cache status");
-    println!("  {}  {}", term::bold_cyan("pull <preset>          "), "Download a preset (bitnet-2b, gemma-3-1b, gemma-2-2b, llama-3.2-1b, qwen2.5-0.5b, smollm2-135m)");
-    println!("  {}  {}", term::bold_cyan("run <preset|file.gguf> "), "Auto-pull & launch styled chat REPL (or pass --prompt TEXT for single-shot)");
-    println!("  {}  {}", term::bold_cyan("serve <preset|gguf>    "), "OpenAI HTTP/SSE API + offline Web Chat UI at http://127.0.0.1:8080/");
+    println!("  {}  {}", term::bold_cyan("ui / menu              "), "Split-view PowerShell control center (chat, HF search, router, .tchain)");
+    println!("  {}  {}", term::bold_cyan("models [filter]        "), "Browse 34 verified HuggingFace presets (browser|coding|reasoning|gemma|...)");
+    println!("  {}  {}", term::bold_cyan("search <query>         "), "Live search HuggingFace Hub GGUF repositories & quants (0 crates)");
+    println!("  {}  {}", term::bold_cyan("pull <preset|hf:...>   "), "Download any preset or hf:<owner>/<repo>:<file.gguf> to local cache");
+    println!("  {}  {}", term::bold_cyan("run <preset|hf:|gguf>  "), "Auto-pull & launch styled chat REPL (or pass --prompt TEXT for single-shot)");
+    println!("  {}  {}", term::bold_cyan("serve [model] [--chain]"), "Multi-Model OpenAI HTTP/SSE Router + offline Web UI (hot-swaps models!)");
     println!();
     term::print_divider("Model Blockchain (.tchain)");
     println!("  {}  {}", term::bold_violet("chain init <f.tchain>  "), "Create a SHA-256/Merkle .tchain ledger [--difficulty 8] [--with-demo]");
@@ -608,40 +609,65 @@ fn cmd_chat(args: &[String]) {
 }
 
 fn cmd_serve(args: &[String]) {
-    if args.is_empty() {
-        eprintln!("Usage: bitnet-tryte serve <preset|model.gguf> [--host 127.0.0.1] [--port 8080] [--q8-head] [--q8-kv] [--threads T] [--system TEXT]");
-        std::process::exit(2);
-    }
-    let (resolved, preset) = resolve_model_arg(&args[0], true).unwrap_or_else(|e| {
-        eprintln!("Error: {e}");
-        std::process::exit(1);
-    });
-    let path = resolved.as_path();
+    let mut model_arg: Option<String> = None;
     let mut host = "127.0.0.1".to_string();
     let mut port: u16 = 8080;
-    let mut q8_head = preset.map(|p| p.recommend_q8_head).unwrap_or(false);
+    let mut q8_head_override: Option<bool> = None;
     let mut kv_mode = KvQuantMode::F32;
     let mut threads = default_threads();
+    let mut chain_path: Option<std::path::PathBuf> = None;
     let mut default_system = "You are a helpful, concise AI assistant.".to_string();
-    let mut i = 1;
+    let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--host" if i + 1 < args.len() => { host = args[i + 1].clone(); i += 2; }
             "--port" if i + 1 < args.len() => { port = args[i + 1].parse().expect("invalid port"); i += 2; }
-            "--q8-head" => { q8_head = true; i += 1; }
-            "--f16-head" => { q8_head = false; i += 1; }
+            "--chain" if i + 1 < args.len() => { chain_path = Some(std::path::PathBuf::from(&args[i + 1])); i += 2; }
+            "--q8-head" => { q8_head_override = Some(true); i += 1; }
+            "--f16-head" => { q8_head_override = Some(false); i += 1; }
             "--q8-kv" => { kv_mode = KvQuantMode::Q8; i += 1; }
             "--threads" if i + 1 < args.len() => { threads = args[i + 1].parse().unwrap(); i += 2; }
             "--system" if i + 1 < args.len() => { default_system = args[i + 1].clone(); i += 2; }
+            other if !other.starts_with("--") && model_arg.is_none() => {
+                model_arg = Some(other.to_string());
+                i += 1;
+            }
             _ => i += 1,
         }
     }
+    let chosen = model_arg.unwrap_or_else(|| {
+        PRESETS
+            .iter()
+            .find(|p| find_local_preset(p).is_some())
+            .map(|p| p.alias.to_string())
+            .unwrap_or_else(|| "smollm2-135m".to_string())
+    });
+    let (resolved, preset) = resolve_model_arg(&chosen, true).unwrap_or_else(|e| {
+        eprintln!("Error: {e}");
+        std::process::exit(1);
+    });
+    let path = resolved.as_path();
+    let q8_head = q8_head_override.unwrap_or_else(|| preset.map(|p| p.recommend_q8_head).unwrap_or(false));
+    let initial_alias = preset.map(|p| p.alias.to_string()).unwrap_or_else(|| chosen.clone());
     let t_load = Instant::now();
     let model = GgufBitnetModel::load_with_options(path, LoadOptions { q8_head })
         .expect("failed to load GGUF model");
     let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
-    run_server(model, ServerConfig { host, port, threads, kv_mode, default_system, load_ms })
-        .expect("HTTP server failed");
+    run_server(
+        model,
+        ServerConfig {
+            host,
+            port,
+            threads,
+            kv_mode,
+            q8_head,
+            initial_alias,
+            chain_path,
+            default_system,
+            load_ms,
+        },
+    )
+    .expect("HTTP server failed");
 }
 
 fn cmd_quantize(args: &[String]) {
@@ -1634,51 +1660,94 @@ fn cmd_ui() {
             "phi-4-mini",
             "smollm2-135m",
         ];
-        let mut lines = vec![
+        let mut left_lines = vec![
             format!(
-                "{} {} · {} · {} threads · {} HF models",
-                term::dim("Engine :"),
-                term::emerald(TmacMatrix::simd_backend_name()),
-                term::bold("0 crates"),
+                "{} · {}T · {} HF presets",
+                term::emerald(&term::truncate_plain(TmacMatrix::simd_backend_name(), 24)),
                 default_threads(),
                 PRESETS.len()
             ),
             String::new(),
-            term::bold("  Featured HuggingFace Models (type 1-8, any preset alias, or hf:owner/repo:file.gguf):"),
+            term::bold("Featured Models (1-8, alias, or hf:repo:file):"),
         ];
         for (idx, alias) in featured.iter().enumerate() {
             if let Some(p) = find_preset(alias) {
                 let cached = find_local_preset(p).is_some();
-                let badge = if cached { term::bold_emerald("● LOCAL ") } else { term::dim("○ hf    ") };
-                lines.push(format!(
-                    "  {} {:<18} {} {:>4} MB  {}",
+                let badge = if cached { term::bold_emerald("●") } else { term::dim("○") };
+                left_lines.push(format!(
+                    "{} {} {:<18} {:>4} MB {}",
                     term::bold_cyan(&format!("[{}]", idx + 1)),
-                    term::bold(p.alias),
                     badge,
+                    term::bold(p.alias),
                     p.size_mb,
-                    term::dim(&term::truncate_plain(p.display_name, 38)),
+                    term::dim(&term::truncate_plain(p.quant_summary, 11)),
                 ));
             }
         }
-        lines.push(String::new());
-        lines.push(term::bold("  Hub, Blockchain & Tools:"));
-        lines.push(format!("  {}  Browse all {} HuggingFace presets (filter by browser/coding/reasoning)", term::bold_cyan("[M] Model Hub "), PRESETS.len()));
-        lines.push(format!("  {}  Open .tchain Model Blockchain Studio (embed, Ed25519 sign, serve, sync)", term::bold_violet("[C] Blockchain")));
-        lines.push(format!("  {}  Start OpenAI HTTP/SSE Server + Offline Web UI (http://127.0.0.1:8080/)", term::bold_emerald("[S] Web Server")));
-        lines.push(format!("  {}  Run Live T-MAC SIMD Benchmark (1T & {}T)", term::bold_amber("[B] Benchmark "), default_threads()));
-        lines.push(format!("  {}  Run Tryte-VM Set CR/CM Hardware Parity Audit", term::cyan("[P] Parity    ")));
-        lines.push(format!("  {}  Quit", term::dim("[Q] Quit      ")));
+        left_lines.push(String::new());
+        left_lines.push(format!("{} Browse all {} presets", term::bold_cyan("[M] Model Hub"), PRESETS.len()));
+        left_lines.push(format!("{} Live HuggingFace GGUF search", term::bold_amber("[H] Search HF")));
 
-        term::print_card(
+        let cached_files = list_cached_gguf_files();
+        let total_gb: f64 = cached_files.iter().map(|(_, _, sz)| *sz as f64).sum::<f64>() / 1_073_741_824.0;
+        let tchains: Vec<String> = std::fs::read_dir(".")
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if p.extension().and_then(|x| x.to_str()).is_some_and(|x| x.eq_ignore_ascii_case("tchain")) {
+                    p.file_name().map(|n| n.to_string_lossy().into_owned())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut right_lines = vec![
+            format!(
+                "{} {} GGUFs ({:.2} GB) · {} .tchain",
+                term::dim("Disk:"),
+                term::bold_emerald(&cached_files.len().to_string()),
+                total_gb,
+                term::bold_violet(&tchains.len().to_string()),
+            ),
+            String::new(),
+            term::bold("Cached Models (instant start):"),
+        ];
+        if cached_files.is_empty() {
+            right_lines.push(term::dim("  (none yet — pick [1-8] or [H])"));
+        } else {
+            for (fname, _, sz) in cached_files.iter().take(4) {
+                right_lines.push(format!(
+                    "  {} {:>6.0} MB {}",
+                    term::emerald("●"),
+                    *sz as f64 / 1_048_576.0,
+                    term::dim(&term::truncate_plain(fname, 24)),
+                ));
+            }
+            if cached_files.len() > 4 {
+                right_lines.push(term::dim(&format!("  ... +{} more cached GGUFs", cached_files.len() - 4)));
+            }
+        }
+        right_lines.push(String::new());
+        right_lines.push(term::bold("Node & Server Controls:"));
+        right_lines.push(format!("{} .tchain Studio (Sign/Serve/Sync)", term::bold_violet("[C]")));
+        right_lines.push(format!("{} Multi-Model OpenAI Router (:8080)", term::bold_emerald("[S]")));
+        right_lines.push(format!("{} Benchmark   {} Parity   {} Quit", term::bold_amber("[B]"), term::cyan("[P]"), term::dim("[Q]")));
+
+        term::print_split_cards(
             &format!(
                 "{} {} {}",
                 term::bold_cyan("bitnet-tryte"),
                 term::bold(&format!("v{}", env!("CARGO_PKG_VERSION"))),
-                term::dim("· PowerShell Control Center")
+                term::dim("· Model Hub")
             ),
-            &lines,
+            &left_lines,
+            &term::bold_violet("Local Cache & .tchain Nodes"),
+            &right_lines,
         );
-        let Some(choice) = prompt_line(&format!("\n{} ", term::bold_cyan("Select [1-8 / M / C / S / B / P / Q or alias/hf:...] ›"))) else {
+        let Some(choice) = prompt_line(&format!("\n{} ", term::bold_cyan("Select [1-8 / M / H / C / S / B / P / Q or alias/hf:...] ›"))) else {
             break;
         };
         let raw_choice = choice.trim();
@@ -1696,6 +1765,40 @@ fn cmd_ui() {
             continue;
         }
         match c.as_str() {
+            "h" | "search" => {
+                if let Some(q) = prompt_line(&format!("{} ", term::bold_amber("Search HuggingFace GGUF query ›"))) {
+                    if !q.is_empty() {
+                        match print_hf_search(&q, 8) {
+                            Ok(results) => {
+                                if let Some(spec) = prompt_line(&format!("\n{} ", term::bold_cyan("Paste `hf:repo:file.gguf` to chat, or repo # (1-5) for Q4_K_M, or Enter ›"))) {
+                                    let st = spec.trim();
+                                    if !st.is_empty() {
+                                        let target = if let Ok(idx) = st.parse::<usize>() {
+                                            results.get(idx.saturating_sub(1)).and_then(|(repo, files)| {
+                                                files
+                                                    .iter()
+                                                    .find(|f| f.supported_quant && f.path.to_ascii_uppercase().contains("Q4_K_M"))
+                                                    .or_else(|| files.iter().find(|f| f.supported_quant))
+                                                    .map(|f| format!("hf:{repo}:{}", f.path))
+                                            })
+                                        } else {
+                                            Some(st.to_string())
+                                        };
+                                        if let Some(t) = target {
+                                            cmd_chat(&[t]);
+                                            let _ = prompt_line(&term::dim("\nPress Enter to return to dashboard..."));
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("Search failed: {e}");
+                                let _ = prompt_line(&term::dim("\nPress Enter to return to dashboard..."));
+                            }
+                        }
+                    }
+                }
+            }
             "m" | "models" | "hub" => {
                 let filt = prompt_line(&format!("{} ", term::bold_cyan("Filter [Enter=all / browser / coding / reasoning / gemma / qwen / llama / phi] ›")));
                 print_presets_table_filtered(filt.as_deref());
@@ -1745,6 +1848,29 @@ fn main() {
     match args[0].as_str() {
         "ui" | "menu" | "dashboard" => cmd_ui(),
         "models" | "list" => print_presets_table_filtered(args.get(1).map(|s| s.as_str())),
+        "search" => {
+            if args.len() < 2 {
+                eprintln!("Usage: bitnet-tryte search <query> [--limit N]");
+                std::process::exit(2);
+            }
+            let mut limit = 8usize;
+            let mut query_parts = Vec::new();
+            let mut i = 1;
+            while i < args.len() {
+                if args[i] == "--limit" && i + 1 < args.len() {
+                    limit = args[i + 1].parse().unwrap_or(8);
+                    i += 2;
+                } else {
+                    query_parts.push(args[i].as_str());
+                    i += 1;
+                }
+            }
+            let query = query_parts.join(" ");
+            if let Err(e) = print_hf_search(&query, limit) {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
         "pull" => {
             if args.len() < 2 {
                 eprintln!("Usage: bitnet-tryte pull <preset>");

@@ -99,7 +99,7 @@ pub fn init() {
     let (vt_ok, detected_w): (bool, Option<usize>) = (true, None);
 
     let env_w = env::var("COLUMNS").ok().and_then(|s| s.parse::<usize>().ok());
-    let width = detected_w.or(env_w).unwrap_or(92).clamp(68, 112);
+    let width = detected_w.or(env_w).unwrap_or(104).clamp(68, 124);
     TERM_WIDTH.store(width, Ordering::Relaxed);
 
     let enable_color = !no_color && (force_color || (is_tty && vt_ok));
@@ -228,6 +228,68 @@ pub fn print_card(title: &str, lines: &[String]) {
         println!("{} {}{} {}", border("│"), line, " ".repeat(pad), border("│"));
     }
     println!("{}", border(&format!("╰{}╯", "─".repeat(inner + 2))));
+}
+
+/// Render two rounded cards side-by-side on wide terminals (`width() >= 96`),
+/// or cleanly stacked on narrow consoles.
+pub fn print_split_cards(
+    left_title: &str,
+    left_lines: &[String],
+    right_title: &str,
+    right_lines: &[String],
+) {
+    let w = width();
+    if w < 96 {
+        print_card(left_title, left_lines);
+        print_card(right_title, right_lines);
+        return;
+    }
+    let gap = 2usize;
+    let left_w = (w - gap) * 56 / 100;
+    let right_w = w - gap - left_w;
+    let l_in = left_w.saturating_sub(4);
+    let r_in = right_w.saturating_sub(4);
+    let border = |s: &str| dim(s);
+
+    let l_top_fill = l_in.saturating_sub(visible_len(left_title) + 2);
+    let r_top_fill = r_in.saturating_sub(visible_len(right_title) + 2);
+    println!(
+        "{} {} {}{}{} {} {}",
+        border("╭─"),
+        left_title,
+        border(&format!("{}╮", "─".repeat(l_top_fill + 1))),
+        " ".repeat(gap),
+        border("╭─"),
+        right_title,
+        border(&format!("{}╮", "─".repeat(r_top_fill + 1))),
+    );
+
+    let rows = left_lines.len().max(right_lines.len());
+    for i in 0..rows {
+        let ll = left_lines.get(i).map(|s| s.as_str()).unwrap_or("");
+        let rl = right_lines.get(i).map(|s| s.as_str()).unwrap_or("");
+        let lpad = l_in.saturating_sub(visible_len(ll));
+        let rpad = r_in.saturating_sub(visible_len(rl));
+        println!(
+            "{} {}{} {}{}{} {}{} {}",
+            border("│"),
+            ll,
+            " ".repeat(lpad),
+            border("│"),
+            " ".repeat(gap),
+            border("│"),
+            rl,
+            " ".repeat(rpad),
+            border("│"),
+        );
+    }
+
+    println!(
+        "{}{}{}",
+        border(&format!("╰{}╯", "─".repeat(l_in + 2))),
+        " ".repeat(gap),
+        border(&format!("╰{}╯", "─".repeat(r_in + 2))),
+    );
 }
 
 /// Print a section divider `─── Label ─────────`.

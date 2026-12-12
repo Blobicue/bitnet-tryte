@@ -3054,6 +3054,58 @@ fn quantize_f32_block32_into(vals: &[f32; 32], dst_u32: &mut Vec<u32>, dst_scale
     pack_i8_block32(&q, dst_u32);
 }
 
+/// Convert a `Q8_32` GPU weight buffer (`8 u32` + `1 f32` = `36 B / 32 weights`) into packed
+/// symmetric **`Q4_32`** (`4 u32` offset-binary 4-bit weights `q+8 in [1..15]` + `1 f32` full-range scale =
+/// **`20 B / 32 weights = 0.625 B/weight`**), cutting WebGPU VRAM & bandwidth by **`1.80×`** with zero
+/// `f16` subnormal flush-to-zero risk and half the inner-loop ALU!
+pub fn convert_q8_32_to_q4_32(
+    q8_qs: &[u32],
+    q8_scales: &[f32],
+    dst_q4_qs: &mut Vec<u32>,
+    dst_q4_scales: &mut Vec<f32>,
+) {
+    let n_blocks = q8_scales.len();
+    debug_assert_eq!(q8_qs.len(), n_blocks * 8);
+    dst_q4_qs.clear();
+    dst_q4_scales.clear();
+    dst_q4_qs.reserve(n_blocks * 4);
+    dst_q4_scales.reserve(n_blocks);
+    let mut fbuf = [0.0f32; 32];
+    for blk in 0..n_blocks {
+        let sc = q8_scales[blk];
+        let mut amax = 0.0f32;
+        let mut max_v = 0.0f32;
+        let base = blk * 8;
+        for w in 0..8 {
+            let word = q8_qs[base + w];
+            let vs = [
+                ((word & 0xFF) as u8 as i8 as f32) * sc,
+                (((word >> 8) & 0xFF) as u8 as i8 as f32) * sc,
+                (((word >> 16) & 0xFF) as u8 as i8 as f32) * sc,
+                (((word >> 24) & 0xFF) as u8 as i8 as f32) * sc,
+            ];
+            for (k, &v) in vs.iter().enumerate() {
+                fbuf[w * 4 + k] = v;
+                if v.abs() > amax {
+                    amax = v.abs();
+                    max_v = v;
+                }
+            }
+        }
+        let scale = max_v / -8.0;
+        let inv = if scale != 0.0 { 1.0 / scale } else { 0.0 };
+        for wi in 0..4 {
+            let mut word = 0u32;
+            for k in 0..8 {
+                let q = ((fbuf[wi * 8 + k] * inv).round().clamp(-8.0, 7.0) as i32 + 8) as u32;
+                word |= (q & 0xF) << (k * 4);
+            }
+            dst_q4_qs.push(word);
+        }
+        dst_q4_scales.push(scale);
+    }
+}
+
 /// Export rows `[row_start..row_end]` of an `F16` embedding matrix into uniform GPU `Q8_32`.
 pub fn export_f16_q8_32_range(
     f16_bits: &[u16],
@@ -5352,6 +5404,29 @@ mod tests {
             let y_gpu = eval_q8_32(&qs, &scales, nr, cp);
             let c = cos(&y_cpu, &y_gpu);
             assert!(c > 0.9995, "Q8_32 GPU export parity failed for {name}: cos={c}");
+
+            // Also verify Q4_32 (0.625 B/weight, 1.80x smaller VRAM, full f32 scale) GPU parity!
+            let mut q4_qs = Vec::new();
+            let mut q4_scales = Vec::new();
+            convert_q8_32_to_q4_32(&qs, &scales, &mut q4_qs, &mut q4_scales);
+            let bpr = cp / 32;
+            let mut y_q4 = vec![0.0f32; nr];
+            for r in 0..nr {
+                let mut acc = 0.0f32;
+                for b in 0..bpr {
+                    let sc = q4_scales[r * bpr + b];
+                    for wi in 0..4 {
+                        let word = q4_qs[(r * bpr + b) * 4 + wi];
+                        for k in 0..8 {
+                            let q = (((word >> (k * 4)) & 15) as i32 - 8) as f32;
+                            acc += (q * sc) * x[b * 32 + wi * 8 + k];
+                        }
+                    }
+                }
+                y_q4[r] = acc;
+            }
+            let c4 = cos(&y_cpu, &y_q4);
+            assert!(c4 > 0.992, "Q4_32 GPU export parity failed for {name}: cos={c4}");
         }
         // Verify chunked row export (e.g. split lm_head halves) matches full export
         let f16_w: Vec<u16> = w_f32.iter().map(|&v| crate::gguf::f32_to_f16(v)).collect();

@@ -835,6 +835,112 @@ pub extern "C" fn wasm_gpu_stage_layer_matrix(layer_idx: usize, mat_id: u32) -> 
     })
 }
 
+#[no_mangle]
+pub extern "C" fn wasm_gpu_stage_embed_chunk_q4(row_start: usize, row_end: usize) -> usize {
+    MODEL_STATE.with(|cell| {
+        let guard = cell.borrow();
+        let st = match guard.as_ref() {
+            Some(s) => s,
+            None => return set_result(r#"{"error":"no GGUF model loaded"}"#.into()),
+        };
+        let mut tmp_qs = Vec::new();
+        let mut tmp_sc = Vec::new();
+        let (nr, cp) = st.model.token_embd.export_q8_32_range(
+            st.model.cfg.vocab_size,
+            st.model.cfg.d_model,
+            row_start,
+            row_end,
+            &mut tmp_qs,
+            &mut tmp_sc,
+        );
+        let (qs_len, sc_len) = GPU_U32_BUF.with(|ub| {
+            GPU_F32_BUF.with(|fb| {
+                let mut q4 = ub.borrow_mut();
+                let mut sc = fb.borrow_mut();
+                crate::tmac::convert_q8_32_to_q4_32(&tmp_qs, &tmp_sc, &mut q4, &mut sc);
+                (q4.len(), sc.len())
+            })
+        });
+        set_result(format!(
+            "{{\"rows\":{nr},\"cols\":{cp},\"qs_words\":{qs_len},\"scales_len\":{sc_len}}}"
+        ))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_gpu_stage_lm_head_chunk_q4(row_start: usize, row_end: usize) -> usize {
+    MODEL_STATE.with(|cell| {
+        let guard = cell.borrow();
+        let st = match guard.as_ref() {
+            Some(s) => s,
+            None => return set_result(r#"{"error":"no GGUF model loaded"}"#.into()),
+        };
+        let mut tmp_qs = Vec::new();
+        let mut tmp_sc = Vec::new();
+        let (nr, cp) = match &st.model.lm_head {
+            Some(h) => h.export_q8_32_range(row_start, row_end, &mut tmp_qs, &mut tmp_sc),
+            None => st.model.token_embd.export_q8_32_range(
+                st.model.cfg.vocab_size,
+                st.model.cfg.d_model,
+                row_start,
+                row_end,
+                &mut tmp_qs,
+                &mut tmp_sc,
+            ),
+        };
+        let (qs_len, sc_len) = GPU_U32_BUF.with(|ub| {
+            GPU_F32_BUF.with(|fb| {
+                let mut q4 = ub.borrow_mut();
+                let mut sc = fb.borrow_mut();
+                crate::tmac::convert_q8_32_to_q4_32(&tmp_qs, &tmp_sc, &mut q4, &mut sc);
+                (q4.len(), sc.len())
+            })
+        });
+        set_result(format!(
+            "{{\"rows\":{nr},\"cols\":{cp},\"qs_words\":{qs_len},\"scales_len\":{sc_len}}}"
+        ))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_gpu_stage_layer_matrix_q4(layer_idx: usize, mat_id: u32) -> usize {
+    MODEL_STATE.with(|cell| {
+        let guard = cell.borrow();
+        let st = match guard.as_ref() {
+            Some(s) => s,
+            None => return set_result(r#"{"error":"no GGUF model loaded"}"#.into()),
+        };
+        let layer = match st.model.layers.get(layer_idx) {
+            Some(l) => l,
+            None => return set_result(r#"{"error":"layer out of range"}"#.into()),
+        };
+        let mat = match mat_id {
+            0 => &layer.wq,
+            1 => &layer.wk,
+            2 => &layer.wv,
+            3 => &layer.wo,
+            4 => &layer.w_gate,
+            5 => &layer.w_up,
+            6 => &layer.w_down,
+            _ => return set_result(r#"{"error":"invalid mat_id"}"#.into()),
+        };
+        let mut tmp_qs = Vec::new();
+        let mut tmp_sc = Vec::new();
+        let (nr, cp) = mat.export_q8_32_range(0, mat.rows(), &mut tmp_qs, &mut tmp_sc);
+        let (qs_len, sc_len) = GPU_U32_BUF.with(|ub| {
+            GPU_F32_BUF.with(|fb| {
+                let mut q4 = ub.borrow_mut();
+                let mut sc = fb.borrow_mut();
+                crate::tmac::convert_q8_32_to_q4_32(&tmp_qs, &tmp_sc, &mut q4, &mut sc);
+                (q4.len(), sc.len())
+            })
+        });
+        set_result(format!(
+            "{{\"rows\":{nr},\"cols\":{cp},\"qs_words\":{qs_len},\"scales_len\":{sc_len}}}"
+        ))
+    })
+}
+
 /// Stage layer `layer_idx` 1D norm/bias vector `vec_id`
 /// (`0=attn_norm, 1=attn_sub_norm, 2=q_bias, 3=k_bias, 4=v_bias, 5=ffn_norm, 6=ffn_sub_norm,
 ///   7=attn_q_norm, 8=attn_k_norm, 9=post_attn_norm, 10=post_ffn_norm`)
@@ -1129,5 +1235,78 @@ pub unsafe extern "C" fn wasm_chain_load_model(name_ptr: *const u8, name_len: us
     match res {
         Ok(j) => set_result(j),
         Err(e) => set_result(format!("{{\"error\":{}}}", json_escape(&e))),
+    }
+}
+
+/// Embed any loaded HuggingFace / local `.gguf` byte buffer directly into a fresh Ed25519-signed
+/// `.tchain` blockchain inside WebAssembly (supporting multi-hundred-MB sharded models!).
+#[no_mangle]
+pub unsafe extern "C" fn wasm_chain_embed_raw_model(
+    name_ptr: *const u8,
+    name_len: usize,
+    gguf_ptr: *const u8,
+    gguf_len: usize,
+    chunk_kb: usize,
+    difficulty: u32,
+) -> usize {
+    let model_id = String::from_utf8_lossy(std::slice::from_raw_parts(name_ptr, name_len)).into_owned();
+    let gguf_bytes = std::slice::from_raw_parts(gguf_ptr, gguf_len);
+    let diff = difficulty.min(12);
+    let chunk_bytes = chunk_kb.clamp(64, 16 * 1024) * 1024;
+    let kp = Ed25519Keypair::from_seed([0x5Au8; 32]);
+    let mut chain = ModelChain::new(diff, "bitnet-tryte browser model studio");
+    match chain.embed_model_bytes_signed(&model_id, gguf_bytes, chunk_bytes, Some(&kp), |_, _| {}) {
+        Ok(_) => {
+            let raw = chain.to_bytes();
+            let len = raw.len();
+            CHAIN_BUF.with(|b| *b.borrow_mut() = raw);
+            set_result(chain_summary_json(&chain, len))
+        }
+        Err(e) => set_result(format!("{{\"valid\":false,\"error\":{}}}", json_escape(&e.to_string()))),
+    }
+}
+
+/// Append an Ed25519-signed `INFER_RECEIPT` block for the active `CHAIN_BUF` model!
+#[no_mangle]
+pub unsafe extern "C" fn wasm_chain_append_receipt(
+    model_ptr: *const u8,
+    model_len: usize,
+    prompt_ptr: *const u8,
+    prompt_len: usize,
+    out_ptr: *const u8,
+    out_len: usize,
+    prompt_tokens: usize,
+    generated_tokens: usize,
+) -> usize {
+    let model_id = String::from_utf8_lossy(std::slice::from_raw_parts(model_ptr, model_len)).into_owned();
+    let prompt = String::from_utf8_lossy(std::slice::from_raw_parts(prompt_ptr, prompt_len)).into_owned();
+    let output = String::from_utf8_lossy(std::slice::from_raw_parts(out_ptr, out_len)).into_owned();
+    let bytes = CHAIN_BUF.with(|b| b.borrow().clone());
+    match ModelChain::from_bytes(&bytes) {
+        Ok(mut chain) => {
+            let merkle = chain
+                .list_models()
+                .into_iter()
+                .find(|m| m.model_id == model_id)
+                .map(|m| m.merkle_root)
+                .unwrap_or_default();
+            let kp = Ed25519Keypair::from_seed([0x5Au8; 32]);
+            chain.record_inference_receipt_signed(
+                &model_id,
+                &merkle,
+                &prompt,
+                &output,
+                42,
+                0.0,
+                prompt_tokens,
+                generated_tokens,
+                Some(&kp),
+            );
+            let raw = chain.to_bytes();
+            let len = raw.len();
+            CHAIN_BUF.with(|b| *b.borrow_mut() = raw);
+            set_result(chain_summary_json(&chain, len))
+        }
+        Err(e) => set_result(format!("{{\"valid\":false,\"error\":{}}}", json_escape(&e.to_string()))),
     }
 }

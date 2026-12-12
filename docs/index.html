@@ -146,8 +146,8 @@
       <div class="brand">
         <div class="logo">{-1}</div>
         <div>
-          <h1>bitnet-tryte <span id="ver" style="color:var(--cyan);font-family:var(--mono);font-size:15px;">v0.12.0</span></h1>
-          <div class="subtitle">Zero-Dependency Pure-Rust 1.58-Bit BitNet &amp; 34-Model HuggingFace GGUF Hub (Gemma 2/3, Qwen3, Phi-3/4, Granite, DeepSeek-R1, Falcon3, Llama-3, Mistral)</div>
+          <h1>bitnet-tryte <span id="ver" style="color:var(--cyan);font-family:var(--mono);font-size:15px;">v0.13.0</span></h1>
+          <div class="subtitle">Zero-Dependency Pure-Rust 1.58-Bit BitNet &amp; Live HuggingFace GGUF Hub &middot; WebGPU <code>Q4_32</code> + Ed25519 P2P <code>.tchain</code> Studio</div>
         </div>
       </div>
       <div class="links">
@@ -193,12 +193,19 @@
               <option value="qwen25-05b">Qwen2.5-0.5B-Instruct Q4_K_M (491 MB — Smart Chat)</option>
               <option value="llama-32-1b-q2k">Meta Llama-3.2-1B-Instruct Q2_K (554 MB — 1.24B Llama-3)</option>
             </optgroup>
+            <optgroup label="WebGPU Q4_32 Pro 1B–2B Class (806–1180 MB)">
+              <option value="gemma-3-1b">Google Gemma-3-1B-IT Q4_K_M (806 MB — Q4_32 GPU)</option>
+              <option value="llama-32-1b">Meta Llama-3.2-1B-Instruct Q4_K_M (808 MB — Q4_32 GPU)</option>
+              <option value="deepseek-r1-15b">DeepSeek-R1-Distill-Qwen-1.5B Q4_K_M (1.07 GB — CoT)</option>
+              <option value="bitnet-2b">Microsoft BitNet-b1.58-2B-4T I2_S (1.18 GB — 1.58b)</option>
+            </optgroup>
           </select>
         </div>
         <div class="row">
           <select id="engine-select" style="flex:1;min-width:170px;" title="Choose full-model inference backend">
-            <option value="auto">Engine: Auto (WebGPU WGSL &rarr; WASM)</option>
-            <option value="webgpu">Engine: WebGPU WGSL (GPU Only)</option>
+            <option value="auto">Engine: Auto (WebGPU Q4_32 &rarr; WASM)</option>
+            <option value="webgpu-q4">Engine: WebGPU Q4_32 (2&times; Less VRAM / Faster)</option>
+            <option value="webgpu-q8">Engine: WebGPU Q8_32 (Max Precision GPU)</option>
             <option value="wasm">Engine: WASM simd128 (CPU Only)</option>
           </select>
         </div>
@@ -206,8 +213,13 @@
           <button class="btn primary" id="btn-load-preset" disabled style="flex:1;">Load Model into Browser</button>
           <button class="btn" id="btn-load-demo" disabled title="Instant 400 KB built-in TQ1_0 demo">Demo</button>
         </div>
+        <div class="row" style="margin-bottom:6px;">
+          <input id="hf-search-input" type="text" placeholder="Search HuggingFace GGUF (e.g. gemma, qwen3, coder)" style="flex:1;min-width:160px;font-size:11.5px;" />
+          <button class="btn" id="btn-hf-search" style="padding:7px 10px;font-size:12px;">Search HF</button>
+        </div>
+        <div id="hf-search-results" style="display:none;max-height:175px;overflow-y:auto;background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:8px;margin-bottom:8px;font-family:var(--mono);font-size:11px;"></div>
         <div class="row" style="margin-bottom:8px;">
-          <input id="hf-url-input" type="text" placeholder="Any HF GGUF: hf:owner/repo:file.gguf or https://..." style="flex:1;min-width:160px;font-size:11.5px;" />
+          <input id="hf-url-input" type="text" placeholder="Or paste hf:owner/repo:file.gguf or https://..." style="flex:1;min-width:160px;font-size:11.5px;" />
           <button class="btn" id="btn-load-hf" disabled style="padding:7px 10px;font-size:12px;">Pull HF</button>
         </div>
         <details style="margin:6px 0 10px;font-size:11.5px;color:var(--muted);">
@@ -234,7 +246,7 @@
         </div>
         <div class="dropzone" id="gguf-drop">
           <div style="font-weight:600;font-size:13px;margin-bottom:3px;">Or drop any local <code>.gguf</code> file</div>
-          <div style="font-size:11.5px;color:var(--muted);">Inspects multi-GB headers in ~40 ms; runs &le;560 MB models in WASM</div>
+          <div style="font-size:11.5px;color:var(--muted);">Inspects multi-GB headers in ~40 ms; runs &le;1.2 GB models on WebGPU Q4_32</div>
           <input type="file" id="gguf-file" accept=".gguf" style="display:none;" />
         </div>
         <div class="row" style="margin-top:10px;margin-bottom:0;justify-content:space-between;">
@@ -347,9 +359,10 @@
         Pure-Rust FIPS 180-4 <strong>SHA-256</strong> + <strong>RFC 8032 Ed25519</strong> + <strong>domain-separated Binary Merkle Trees</strong> (<code>0</code> external crates). Embeds models inline or across Merkle shards, signs models &amp; inference receipts with Ed25519, and syncs live over HTTP from any <code>bitnet-tryte chain serve</code> peer.
       </p>
       <div class="row">
-        <label style="font-size:12px;color:var(--muted);">Shard KiB: <input id="chain-chunk" type="number" min="32" max="256" value="64" style="width:68px;" /></label>
+        <label style="font-size:12px;color:var(--muted);">Shard KiB: <input id="chain-chunk" type="number" min="32" max="16384" value="64" style="width:76px;" /></label>
         <label style="font-size:12px;color:var(--muted);">PoW Bits: <input id="chain-diff" type="number" min="4" max="12" value="8" style="width:58px;" /></label>
         <button class="btn primary" id="btn-chain-mine" disabled>Mine Signed .tchain</button>
+        <button class="btn primary" id="btn-chain-embed-active" disabled title="Shard &amp; Ed25519-sign the HuggingFace model currently loaded in Tab 1">Embed Loaded Model &rarr; .tchain</button>
         <button class="btn danger" id="btn-chain-tamper" disabled>1-Bit Tamper Test</button>
         <button class="btn" id="btn-chain-load" disabled>Load On-Chain Model &rarr; Chat</button>
         <button class="btn" id="btn-chain-dl" disabled>Download .tchain</button>
@@ -455,7 +468,7 @@
           : m.stage === 'caching'
             ? 'Saving to IndexedDB cache...'
             : m.stage === 'uploading_gpu'
-              ? `Uploading Q8_32 layers to WebGPU (${m.loaded}/${m.total})...`
+              ? `Uploading GPU layers (${m.loaded}/${m.total})...`
               : 'Compiling weights in WASM simd128...';
         $('prog-stage').textContent = stageText;
         $('prog-pct').textContent = `${m.pct.toFixed(0)}%`;
@@ -463,31 +476,39 @@
       } else if (m.type === 'inspected') {
         showGgufSummary(m.summary, null);
         $('gguf-info').textContent = `[Header inspected in ${m.hdrMs.toFixed(1)} ms]\n` + $('gguf-info').textContent;
-        if (m.fileSize > 560 * 1024 * 1024) {
-          appendMsg('sys', `${m.name} (${(m.fileSize / 1048576).toFixed(0)} MB) inspected cleanly! For 1B+ models, run native CLI: bitnet-tryte serve ${m.name} --q8-head`);
+        if (m.fileSize > 1250 * 1024 * 1024) {
+          appendMsg('sys', `${m.name} (${(m.fileSize / 1048576).toFixed(0)} MB) inspected cleanly! For 2B+ models, run native CLI: bitnet-tryte serve ${m.name} --q8-head`);
         }
       } else if (m.type === 'loaded') {
         $('prog-wrap').style.display = 'none';
         $('btn-load-preset').disabled = false;
         $('btn-load-demo').disabled = false;
         $('btn-load-hf').disabled = false;
+        $('btn-chain-embed-active').disabled = false;
         modelLoaded = true;
         activeModelIsDemo = (m.id === 'demo-tq1');
         chatHistory = [];
         updateCacheLabel(m.cachedKeys);
         showGgufSummary(m.model.summary, m.model);
         const isGpu = m.backend === 'webgpu';
-        const backendBadge = isGpu ? 'WebGPU WGSL' : 'WASM simd128';
+        const qTag = m.quantLabel || 'Q4_32';
+        const backendBadge = isGpu ? `WebGPU ${qTag}` : 'WASM simd128';
         $('active-model-pill').textContent = `· ${m.label} [${backendBadge}]`;
         $('chat-input').disabled = false;
         $('btn-chat-send').disabled = false;
         $('chat-box').innerHTML = '';
         const srcTag = m.fromCache ? 'from cache' : 'downloaded + cached';
         const memSummary = isGpu
-          ? `${(m.vramBytes / 1048576).toFixed(1)} MB GPU VRAM, F32 KV`
+          ? `${(m.vramBytes / 1048576).toFixed(1)} MB GPU VRAM (${qTag}), F32 KV`
           : `${((m.model.tmac_kb + m.model.emb_kb) / 1024).toFixed(1)} MB WASM RAM, Q8 KV`;
         const fbNote = m.fallbackReason ? ` (WebGPU fallback: ${m.fallbackReason})` : '';
         appendMsg('sys', `Ready [${backendBadge}]: ${m.label} (${srcTag}, loaded in ${(m.loadMs / 1000).toFixed(2)} s, ${memSummary})${fbNote}.`);
+      } else if (m.type === 'chain_embedded') {
+        activeChainBytes = new Uint8Array(m.chainBytes);
+        mainChainSynced = false;
+        $('btn-chain-embed-active').disabled = false;
+        ['btn-chain-tamper', 'btn-chain-load', 'btn-chain-dl'].forEach((id) => { $(id).disabled = !m.report.valid; });
+        renderChainReport(m.report, `Embedded '${m.label}' (+ Ed25519) in ${(m.ms / 1000).toFixed(2)} s`);
         if (!activeModelIsDemo && !$('chat-input').value) {
           $('chat-input').value = 'Explain balanced ternary computing in two concise sentences.';
         } else if (activeModelIsDemo && !$('chat-input').value) {
@@ -529,6 +550,7 @@
         $('btn-load-preset').disabled = false;
         $('btn-load-demo').disabled = false;
         $('btn-load-hf').disabled = false;
+        $('btn-chain-embed-active').disabled = !modelLoaded;
         $('btn-chat-send').disabled = !modelLoaded;
         $('btn-chat-stop').style.display = 'none';
         appendMsg('sys', 'Error: ' + m.error);
@@ -597,7 +619,7 @@
     const headerBuf = await file.slice(0, Math.min(file.size, 24 * 1024 * 1024)).arrayBuffer();
     let fullBuf = null;
     const transfers = [headerBuf];
-    if (file.size <= 560 * 1024 * 1024) {
+    if (file.size <= 1250 * 1024 * 1024) {
       fullBuf = await file.arrayBuffer();
       transfers.push(fullBuf);
     }
@@ -836,8 +858,97 @@
   }
   $('btn-quant').addEventListener('click', runQuantPreview);
 
+  // Live HuggingFace GGUF Hub Search (direct CORS API, 0 proxy servers!)
+  async function runHfSearch() {
+    const q = ($('hf-search-input').value || '').trim();
+    if (!q) return;
+    const box = $('hf-search-results');
+    box.style.display = 'block';
+    box.textContent = `Searching HuggingFace GGUF repos for "${q}"...`;
+    $('btn-hf-search').disabled = true;
+    try {
+      const resp = await fetch(`https://huggingface.co/api/models?search=${encodeURIComponent(q)}&filter=gguf&sort=downloads&direction=-1&limit=8`);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const repos = await resp.json();
+      box.innerHTML = '';
+      if (!repos || !repos.length) {
+        box.textContent = `No public GGUF repos found for "${q}".`;
+        return;
+      }
+      for (const r of repos) {
+        if (r.private) continue;
+        const row = document.createElement('div');
+        row.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:6px;padding:4px 2px;border-bottom:1px solid rgba(35,48,74,0.6);';
+        const left = document.createElement('span');
+        left.style.cssText = 'color:var(--cyan);cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+        left.textContent = `${r.id} (↓${(r.downloads || 0).toLocaleString()})`;
+        const btn = document.createElement('button');
+        btn.className = 'btn';
+        btn.style.cssText = 'padding:2px 7px;font-size:10.5px;flex-shrink:0;';
+        btn.textContent = 'Files';
+        const openFiles = async () => {
+          btn.disabled = true;
+          btn.textContent = '...';
+          try {
+            const tr = await fetch(`https://huggingface.co/api/models/${r.id}/tree/main`);
+            if (!tr.ok) throw new Error(`HTTP ${tr.status}`);
+            const tree = await tr.json();
+            const ggufs = tree
+              .filter((f) => f.path && /\.gguf$/i.test(f.path) && !/mmproj|imatrix|IQ[1-4]_/i.test(f.path))
+              .map((f) => ({ path: f.path, bytes: (f.lfs && f.lfs.size) || f.size || 0 }))
+              .sort((a, b) => a.bytes - b.bytes);
+            box.innerHTML = '';
+            const hdr = document.createElement('div');
+            hdr.style.cssText = 'color:var(--emerald);margin-bottom:5px;display:flex;justify-content:space-between;';
+            hdr.innerHTML = `<b>${r.id}</b> <span>${ggufs.length} supported .gguf</span>`;
+            box.appendChild(hdr);
+            for (const g of ggufs.slice(0, 12)) {
+              const mb = (g.bytes / 1048576).toFixed(0);
+              const frow = document.createElement('div');
+              frow.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:6px;padding:3px 0;border-bottom:1px solid rgba(35,48,74,0.4);';
+              const fname = document.createElement('span');
+              fname.style.cssText = 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text);';
+              fname.textContent = `${g.path} (${mb} MB)`;
+              const loadBtn = document.createElement('button');
+              loadBtn.className = 'btn primary';
+              loadBtn.style.cssText = 'padding:2px 7px;font-size:10.5px;flex-shrink:0;';
+              loadBtn.textContent = Number(mb) <= 1250 ? 'Load GPU' : 'Copy CLI';
+              loadBtn.addEventListener('click', () => {
+                const spec = `hf:${r.id}:${g.path}`;
+                $('hf-url-input').value = spec;
+                if (Number(mb) <= 1250 && !$('btn-load-hf').disabled) {
+                  $('btn-load-hf').click();
+                } else {
+                  navigator.clipboard && navigator.clipboard.writeText(`bitnet-tryte run ${spec}`).catch(() => {});
+                  appendMsg('sys', `CLI command ready: bitnet-tryte run ${spec}`);
+                }
+              });
+              frow.appendChild(fname);
+              frow.appendChild(loadBtn);
+              box.appendChild(frow);
+            }
+          } catch (e) {
+            box.textContent = `Could not list files for ${r.id}: ${e.message}`;
+          }
+        };
+        left.addEventListener('click', openFiles);
+        btn.addEventListener('click', openFiles);
+        row.appendChild(left);
+        row.appendChild(btn);
+        box.appendChild(row);
+      }
+    } catch (err) {
+      box.textContent = `Search failed: ${err.message}`;
+    } finally {
+      $('btn-hf-search').disabled = false;
+    }
+  }
+  $('btn-hf-search').addEventListener('click', runHfSearch);
+  $('hf-search-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') runHfSearch(); });
+
   // Tab 4: .tchain Model Blockchain Explorer & Merkle Verifier
   let activeChainBytes = null;
+  let mainChainSynced = false;
   let activeChainFirstModel = 'bitnet-demo-sharded';
 
   function renderChainReport(r, headerNote) {
@@ -901,8 +1012,25 @@
     const ptr = wasm.wasm_chain_bytes_ptr();
     const len = wasm.wasm_chain_bytes_len();
     activeChainBytes = new Uint8Array(wasm.memory.buffer, ptr, len).slice();
+    mainChainSynced = true;
     ['btn-chain-tamper', 'btn-chain-load', 'btn-chain-dl'].forEach((id) => { $(id).disabled = false; });
     renderChainReport(r, `Mined in ${ms.toFixed(1)} ms`);
+  });
+
+  $('btn-chain-embed-active').addEventListener('click', () => {
+    if (!worker || !modelLoaded) return;
+    const chunkKb = Math.max(64, Math.min(16384, parseInt($('chain-chunk').value, 10) || 4096));
+    const diff = Math.max(4, Math.min(12, parseInt($('chain-diff').value, 10) || 8));
+    $('btn-chain-embed-active').disabled = true;
+    $('chain-out').textContent = 'Sharding, hashing Merkle tree & Ed25519-signing the active Tab 1 model into a .tchain blockchain...';
+    const lastTurn = chatHistory.length ? chatHistory[chatHistory.length - 1] : null;
+    worker.postMessage({
+      type: 'embed_active_to_chain',
+      chunkKb,
+      difficulty: diff,
+      lastPrompt: lastTurn ? lastTurn[0] : '',
+      lastReply: lastTurn ? lastTurn[1] : '',
+    });
   });
 
   $('btn-chain-sync').addEventListener('click', async () => {
@@ -916,6 +1044,7 @@
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const buf = new Uint8Array(await resp.arrayBuffer());
       activeChainBytes = buf;
+      mainChainSynced = true;
       const ptr = wasm.wasm_alloc(buf.byteLength);
       new Uint8Array(wasm.memory.buffer, ptr, buf.byteLength).set(buf);
       try {
@@ -935,6 +1064,16 @@
   });
 
   $('btn-chain-tamper').addEventListener('click', () => {
+    if (!mainChainSynced && activeChainBytes) {
+      const ptr = wasm.wasm_alloc(activeChainBytes.byteLength);
+      new Uint8Array(wasm.memory.buffer, ptr, activeChainBytes.byteLength).set(activeChainBytes);
+      try {
+        wasm.wasm_chain_inspect_verify(ptr, activeChainBytes.byteLength);
+      } finally {
+        wasm.wasm_free(ptr, activeChainBytes.byteLength);
+      }
+      mainChainSynced = true;
+    }
     wasm.wasm_chain_tamper_test();
     const r = readResultJson();
     renderChainReport(r, '1-Bit Weight Shard Flip Test');
