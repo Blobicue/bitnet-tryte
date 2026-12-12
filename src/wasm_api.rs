@@ -2178,3 +2178,240 @@ pub unsafe extern "C" fn wasm_stream_stage_matrix_raw(
         "{{\"rows\":{nr},\"cols\":{cp},\"qs_words\":{qs_len},\"scales_len\":{sc_len}}}"
     ))
 }
+
+// ---------------------------------------------------------------------------
+// Multi-Core SharedArrayBuffer + Atomics WASM Shard Engine (v0.22.0)
+// ---------------------------------------------------------------------------
+// Each worker in the browser pool loads ONLY its disjoint row slice [r0..r1)
+// of each matrix into Q8_32 (1x total RAM across all N workers, zero duplication)
+// and runs WASM simd128 i8x16->i32x4_dot_i16x8 matvecs on demand.
+
+struct WasmShardMatrix {
+    rows: usize,
+    cols_pad: usize,
+    qs: Vec<i8>,
+    scales: Vec<f32>,
+}
+
+thread_local! {
+    static SHARD_MATS: RefCell<Vec<Option<WasmShardMatrix>>> = const { RefCell::new(Vec::new()) };
+    static SHARD_XQ: RefCell<Vec<i8>> = const { RefCell::new(Vec::new()) };
+    static SHARD_XS: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn quantize_x_q8_32(x: &[f32], cols_pad: usize, xq: &mut Vec<i8>, xs: &mut Vec<f32>) {
+    let n_groups = cols_pad / 32;
+    xq.resize(cols_pad, 0);
+    xs.resize(n_groups, 0.0);
+    for g in 0..n_groups {
+        let base = g * 32;
+        let mut amax = 0.0f32;
+        for i in 0..32 {
+            let v = if base + i < x.len() { x[base + i].abs() } else { 0.0 };
+            if v > amax {
+                amax = v;
+            }
+        }
+        let scale = amax / 127.0;
+        xs[g] = scale;
+        let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+        for i in 0..32 {
+            let v = if base + i < x.len() { x[base + i] } else { 0.0 };
+            xq[base + i] = (v * inv).round().clamp(-127.0, 127.0) as i8;
+        }
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+unsafe fn dot_i8x32_simd(w_ptr: *const i8, x_ptr: *const i8) -> i32 {
+    use core::arch::wasm32::*;
+    let w0 = v128_load(w_ptr as *const v128);
+    let x0 = v128_load(x_ptr as *const v128);
+    let w1 = v128_load(w_ptr.add(16) as *const v128);
+    let x1 = v128_load(x_ptr.add(16) as *const v128);
+
+    let p0 = i32x4_dot_i16x8(i16x8_extend_low_i8x16(w0), i16x8_extend_low_i8x16(x0));
+    let p1 = i32x4_dot_i16x8(i16x8_extend_high_i8x16(w0), i16x8_extend_high_i8x16(x0));
+    let p2 = i32x4_dot_i16x8(i16x8_extend_low_i8x16(w1), i16x8_extend_low_i8x16(x1));
+    let p3 = i32x4_dot_i16x8(i16x8_extend_high_i8x16(w1), i16x8_extend_high_i8x16(x1));
+
+    let s = i32x4_add(i32x4_add(p0, p1), i32x4_add(p2, p3));
+    i32x4_extract_lane::<0>(s)
+        + i32x4_extract_lane::<1>(s)
+        + i32x4_extract_lane::<2>(s)
+        + i32x4_extract_lane::<3>(s)
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline]
+unsafe fn dot_i8x32_simd(w_ptr: *const i8, x_ptr: *const i8) -> i32 {
+    let mut sum = 0i32;
+    for i in 0..32 {
+        sum += (*w_ptr.add(i) as i32) * (*x_ptr.add(i) as i32);
+    }
+    sum
+}
+
+fn shard_matvec_q8_32(mat: &WasmShardMatrix, x: &[f32], y: &mut [f32]) {
+    let n_groups = mat.cols_pad / 32;
+    SHARD_XQ.with(|xq_cell| {
+        SHARD_XS.with(|xs_cell| {
+            let mut xq = xq_cell.borrow_mut();
+            let mut xs = xs_cell.borrow_mut();
+            quantize_x_q8_32(x, mat.cols_pad, &mut xq, &mut xs);
+            let xq_ptr = xq.as_ptr();
+            let qs_ptr = mat.qs.as_ptr();
+            for r in 0..mat.rows {
+                let row_q_off = r * mat.cols_pad;
+                let row_s_off = r * n_groups;
+                let mut acc = 0.0f32;
+                for g in 0..n_groups {
+                    let dot = unsafe {
+                        dot_i8x32_simd(qs_ptr.add(row_q_off + g * 32), xq_ptr.add(g * 32))
+                    };
+                    acc += (dot as f32) * mat.scales[row_s_off + g] * xs[g];
+                }
+                y[r] = acc;
+            }
+        });
+    });
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_shard_reset() {
+    SHARD_MATS.with(|c| c.borrow_mut().clear());
+}
+
+/// Stage a raw GGUF row slice directly into worker slot `slot_id` in packed `Q8_32`.
+/// Returns total payload bytes stored (0 on error).
+#[no_mangle]
+pub unsafe extern "C" fn wasm_shard_load_raw(
+    slot_id: usize,
+    dtype_id: u32,
+    rows: usize,
+    cols: usize,
+    data_ptr: *const u8,
+    data_len: usize,
+    post_scale: f32,
+) -> usize {
+    let raw = std::slice::from_raw_parts(data_ptr, data_len);
+    let dtype = GgmlType::from_u32(dtype_id);
+    let mut tmp_qs = Vec::new();
+    let mut tmp_sc = Vec::new();
+    let (nr, cp) = match crate::tmac::export_raw_tensor_to_q8_32(
+        raw, dtype, rows, cols, post_scale, &mut tmp_qs, &mut tmp_sc,
+    ) {
+        Ok(v) => v,
+        Err(_) => return 0,
+    };
+    let mut qs_i8 = Vec::with_capacity(tmp_qs.len() * 4);
+    for w in tmp_qs {
+        let b = w.to_le_bytes();
+        qs_i8.push(b[0] as i8);
+        qs_i8.push(b[1] as i8);
+        qs_i8.push(b[2] as i8);
+        qs_i8.push(b[3] as i8);
+    }
+    let bytes = qs_i8.len() + tmp_sc.len() * 4;
+    SHARD_MATS.with(|c| {
+        let mut mats = c.borrow_mut();
+        if slot_id >= mats.len() {
+            mats.resize_with(slot_id + 1, || None);
+        }
+        mats[slot_id] = Some(WasmShardMatrix {
+            rows: nr,
+            cols_pad: cp,
+            qs: qs_i8,
+            scales: tmp_sc,
+        });
+    });
+    bytes
+}
+
+/// Run WASM `simd128` Q8_32 matvec on worker slot `slot_id`: `y[0..rows] = W_shard * x[0..x_len]`.
+#[no_mangle]
+pub unsafe extern "C" fn wasm_shard_matvec(
+    slot_id: usize,
+    x_ptr: *const f32,
+    x_len: usize,
+    y_ptr: *mut f32,
+) -> usize {
+    let x = std::slice::from_raw_parts(x_ptr, x_len);
+    SHARD_MATS.with(|c| {
+        let mats = c.borrow();
+        let mat = match mats.get(slot_id).and_then(|o| o.as_ref()) {
+            Some(m) => m,
+            None => return 0,
+        };
+        let y = std::slice::from_raw_parts_mut(y_ptr, mat.rows);
+        shard_matvec_q8_32(mat, x, y);
+        mat.rows
+    })
+}
+
+/// Dequantize a single local row from a sharded Q8_32 embedding slot into `out_ptr[0..out_len]`.
+#[no_mangle]
+pub unsafe extern "C" fn wasm_shard_dequant_row(
+    slot_id: usize,
+    local_row: usize,
+    out_ptr: *mut f32,
+    out_len: usize,
+) -> usize {
+    SHARD_MATS.with(|c| {
+        let mats = c.borrow();
+        let mat = match mats.get(slot_id).and_then(|o| o.as_ref()) {
+            Some(m) => m,
+            None => return 0,
+        };
+        if local_row >= mat.rows {
+            return 0;
+        }
+        let n_groups = mat.cols_pad / 32;
+        let out = std::slice::from_raw_parts_mut(out_ptr, out_len.min(mat.cols_pad));
+        let row_q = local_row * mat.cols_pad;
+        let row_s = local_row * n_groups;
+        for (i, dst) in out.iter_mut().enumerate() {
+            *dst = (mat.qs[row_q + i] as f32) * mat.scales[row_s + (i >> 5)];
+        }
+        out.len()
+    })
+}
+
+#[cfg(test)]
+mod shard_tests {
+    use super::*;
+
+    #[test]
+    fn wasm_shard_q8_32_matvec_matches_f32_exact() {
+        let rows = 8usize;
+        let cols = 64usize;
+        let mut w_f32 = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            for c in 0..cols {
+                w_f32[r * cols + c] = (((r * 17 + c * 13) % 23) as f32 - 11.0) * 0.05;
+            }
+        }
+        let mut raw = Vec::with_capacity(w_f32.len() * 4);
+        for &v in &w_f32 {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        let x: Vec<f32> = (0..cols).map(|c| ((c % 11) as f32 - 5.0) * 0.1).collect();
+        wasm_shard_reset();
+        let bytes = unsafe {
+            wasm_shard_load_raw(0, GgmlType::F32 as u32, rows, cols, raw.as_ptr(), raw.len(), 1.0)
+        };
+        assert!(bytes > 0);
+        let mut y = vec![0.0f32; rows];
+        let n = unsafe { wasm_shard_matvec(0, x.as_ptr(), x.len(), y.as_mut_ptr()) };
+        assert_eq!(n, rows);
+        for r in 0..rows {
+            let mut ref_v = 0.0f32;
+            for c in 0..cols {
+                ref_v += w_f32[r * cols + c] * x[c];
+            }
+            assert!((y[r] - ref_v).abs() < 0.05, "row {r}: got {}, ref {}", y[r], ref_v);
+        }
+    }
+}

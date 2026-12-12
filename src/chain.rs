@@ -1480,6 +1480,344 @@ impl ModelChain {
         Ok((info, proof))
     }
 
+    /// Enforce an enterprise/government Trust-Anchor Allowlist (`--trusted-keys`, v0.22.0).
+    ///
+    /// First runs full chain integrity + Merkle + Ed25519 signature verification (`verify()`),
+    /// then asserts that EVERY embedded model, RAG vault, and inference receipt carries a valid
+    /// RFC 8032 Ed25519 signature from a public key listed in `trusted_pubkeys`.
+    pub fn verify_trusted_publishers(&self, trusted_pubkeys: &[[u8; 32]]) -> Result<usize, String> {
+        if trusted_pubkeys.is_empty() {
+            return Err("trusted key allowlist is empty".to_string());
+        }
+        let rep = self.verify();
+        if !rep.valid {
+            return Err(format!("chain integrity failed: {}", rep.errors.join("; ")));
+        }
+        let allow: Vec<String> = trusted_pubkeys.iter().map(|k| hex_encode(k)).collect();
+        let is_allowed = |pk_hex: &str| allow.iter().any(|a| a.eq_ignore_ascii_case(pk_hex));
+
+        let mut verified = 0usize;
+        for m in self.list_models() {
+            match (&m.publisher_pubkey, &m.signature) {
+                (Some(pk), Some(_)) if is_allowed(pk) => verified += 1,
+                (Some(pk), Some(_)) => {
+                    return Err(format!(
+                        "trust-anchor violation: model '{}' at block #{} signed by untrusted key {}..",
+                        m.model_id,
+                        m.manifest_height,
+                        &pk[..pk.len().min(16)]
+                    ));
+                }
+                _ => {
+                    return Err(format!(
+                        "trust-anchor violation: model '{}' at block #{} is UNSIGNED",
+                        m.model_id, m.manifest_height
+                    ));
+                }
+            }
+        }
+        for v in self.list_rag_vaults() {
+            match (&v.signer_pubkey, &v.signature) {
+                (Some(pk), Some(_)) if is_allowed(pk) => verified += 1,
+                (Some(pk), Some(_)) => {
+                    return Err(format!(
+                        "trust-anchor violation: RAG vault '{}' at block #{} signed by untrusted key {}..",
+                        v.vault_id,
+                        v.block_height,
+                        &pk[..pk.len().min(16)]
+                    ));
+                }
+                _ => {
+                    return Err(format!(
+                        "trust-anchor violation: RAG vault '{}' at block #{} is UNSIGNED",
+                        v.vault_id, v.block_height
+                    ));
+                }
+            }
+        }
+        for r in self.list_receipts() {
+            match (&r.signer_pubkey, &r.signature) {
+                (Some(pk), Some(_)) if is_allowed(pk) => verified += 1,
+                (Some(pk), Some(_)) => {
+                    return Err(format!(
+                        "trust-anchor violation: receipt #{} (model '{}') signed by untrusted key {}..",
+                        r.block_height,
+                        r.model_id,
+                        &pk[..pk.len().min(16)]
+                    ));
+                }
+                _ => {
+                    return Err(format!(
+                        "trust-anchor violation: receipt #{} (model '{}') is UNSIGNED",
+                        r.block_height, r.model_id
+                    ));
+                }
+            }
+        }
+        Ok(verified)
+    }
+
+    /// Generate a 100% self-contained, zero-CDN offline HTML/Print-to-PDF cryptographic audit
+    /// report for `.tchain` provenance review (`bitnet-tryte chain report`, v0.22.0).
+    pub fn generate_audit_report_html(
+        &self,
+        source_label: &str,
+        trusted_pubkeys: Option<&[[u8; 32]]>,
+    ) -> String {
+        let rep = self.verify();
+        let trust_res = trusted_pubkeys.map(|ks| self.verify_trusted_publishers(ks));
+        let models = self.list_models();
+        let vaults = self.list_rag_vaults();
+        let receipts = self.list_receipts();
+        let genesis_hex = self
+            .blocks
+            .first()
+            .map(|b| hex_encode(&b.block_hash))
+            .unwrap_or_else(|| "none".to_string());
+        let html_esc = |s: &str| -> String {
+            s.replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;")
+        };
+
+        let verdict_badge = match (&rep.valid, &trust_res) {
+            (true, Some(Ok(n))) => format!(
+                "<span class='badge ok'>VERIFIED &amp; TRUST-ANCHORED ({n} signed artifacts)</span>"
+            ),
+            (true, Some(Err(e))) => format!(
+                "<span class='badge bad'>TRUST-ANCHOR VIOLATION: {}</span>",
+                html_esc(e)
+            ),
+            (true, None) => "<span class='badge ok'>CHAIN INTEGRITY VALID</span>".to_string(),
+            (false, _) => format!(
+                "<span class='badge bad'>INTEGRITY FAILED ({} errors)</span>",
+                rep.errors.len()
+            ),
+        };
+
+        let mut model_rows = String::new();
+        for m in &models {
+            let sig_badge = match (&m.publisher_pubkey, &m.signature) {
+                (Some(pk), Some(_)) => format!(
+                    "<span class='badge ok'>Ed25519 {}..</span>",
+                    html_esc(&pk[..pk.len().min(16)])
+                ),
+                _ => "<span class='badge warn'>UNSIGNED</span>".to_string(),
+            };
+            model_rows.push_str(&format!(
+                "<tr><td><b>{}</b><div class='sub'>{} · {}</div></td><td>{:.2} MiB ({} shards)</td><td class='mono'>{}</td><td class='mono'>{}</td><td>{}</td></tr>\n",
+                html_esc(&m.model_id),
+                html_esc(&m.arch),
+                html_esc(&m.storage_mode),
+                m.total_bytes as f64 / 1_048_576.0,
+                m.shard_count,
+                html_esc(&m.merkle_root),
+                html_esc(&m.file_sha256),
+                sig_badge
+            ));
+        }
+        if model_rows.is_empty() {
+            model_rows.push_str("<tr><td colspan='5' class='sub'>No embedded models in this chain.</td></tr>\n");
+        }
+
+        let mut vault_rows = String::new();
+        for v in &vaults {
+            let sig_badge = match (&v.signer_pubkey, &v.signature) {
+                (Some(pk), Some(_)) => format!(
+                    "<span class='badge ok'>Ed25519 {}..</span>",
+                    html_esc(&pk[..pk.len().min(16)])
+                ),
+                _ => "<span class='badge warn'>UNSIGNED</span>".to_string(),
+            };
+            vault_rows.push_str(&format!(
+                "<tr><td>#{}</td><td><b>{}</b></td><td>{} ({} chunks · d={})</td><td class='mono'>{}</td><td>{}</td></tr>\n",
+                v.block_height,
+                html_esc(&v.vault_id),
+                html_esc(&v.model_id),
+                v.chunk_count,
+                v.embed_dim,
+                html_esc(&v.vault_sha256),
+                sig_badge
+            ));
+        }
+        if vault_rows.is_empty() {
+            vault_rows.push_str("<tr><td colspan='5' class='sub'>No embedded RAG vaults in this chain.</td></tr>\n");
+        }
+
+        let mut receipt_rows = String::new();
+        for r in &receipts {
+            let sig_badge = match (&r.signer_pubkey, &r.signature) {
+                (Some(pk), Some(_)) => format!(
+                    "<span class='badge ok'>Ed25519 {}..</span>",
+                    html_esc(&pk[..pk.len().min(16)])
+                ),
+                _ => "<span class='badge warn'>UNSIGNED</span>".to_string(),
+            };
+            receipt_rows.push_str(&format!(
+                "<tr><td>#{}</td><td><b>{}</b><div class='sub'>tok={}+{} · seed={}</div></td><td class='mono'>prompt: {}<br>output: {}<br>model: {}</td><td>{}</td><td>{}</td></tr>\n",
+                r.block_height,
+                html_esc(&r.model_id),
+                r.prompt_tokens,
+                r.generated_tokens,
+                r.seed,
+                html_esc(&r.prompt_sha256),
+                html_esc(&r.output_sha256),
+                html_esc(&r.model_merkle_root),
+                html_esc(&r.output_preview),
+                sig_badge
+            ));
+        }
+        if receipt_rows.is_empty() {
+            receipt_rows.push_str("<tr><td colspan='5' class='sub'>No inference receipts recorded yet.</td></tr>\n");
+        }
+
+        let trusted_keys_html = match trusted_pubkeys {
+            Some(ks) if !ks.is_empty() => ks
+                .iter()
+                .map(|k| format!("<li><code>{}</code></li>", hex_encode(k)))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => "<li class='sub'>No trust-anchor allowlist supplied (pass --trusted-keys to enforce publisher pinning).</li>".to_string(),
+        };
+
+        let manifest_summary = format!(
+            "bitnet-tryte-audit-v1|source={}|blocks={}|tip={}|models={}|vaults={}|receipts={}|valid={}",
+            source_label,
+            rep.block_count,
+            rep.tip_hash,
+            rep.model_count,
+            vaults.len(),
+            rep.receipt_count,
+            rep.valid
+        );
+        let manifest_sha = hex_encode(&sha256(manifest_summary.as_bytes()));
+
+        format!(
+r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>bitnet-tryte Cryptographic Audit Report — {title}</title>
+<style>
+  :root {{ --bg:#0b1020; --panel:#12192d; --border:#26324f; --text:#e6edf7; --muted:#95a5c6; --ok:#22c55e; --bad:#ef4444; --warn:#f59e0b; --cyan:#38bdf8; }}
+  @media print {{ body {{ background:#fff; color:#111; }} .card {{ background:#fff; border:1px solid #ccc; }} .no-print {{ display:none; }} }}
+  body {{ margin:0; padding:28px; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--text); line-height:1.45; }}
+  .wrap {{ max-width:1180px; margin:0 auto; }}
+  h1 {{ margin:0 0 6px; font-size:24px; }}
+  h2 {{ margin:0 0 12px; font-size:16px; color:var(--cyan); }}
+  .sub {{ font-size:12px; color:var(--muted); }}
+  .card {{ background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:18px; margin:16px 0; }}
+  .grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:12px; }}
+  .kpi {{ background:rgba(255,255,255,0.03); border:1px solid var(--border); border-radius:8px; padding:10px 12px; }}
+  .kpi .v {{ font-size:20px; font-weight:700; margin-top:2px; }}
+  .badge {{ display:inline-block; padding:3px 9px; border-radius:999px; font-size:11.5px; font-weight:700; }}
+  .badge.ok {{ background:rgba(34,197,94,0.16); color:#4ade80; border:1px solid rgba(34,197,94,0.45); }}
+  .badge.bad {{ background:rgba(239,68,68,0.16); color:#f87171; border:1px solid rgba(239,68,68,0.45); }}
+  .badge.warn {{ background:rgba(245,158,11,0.16); color:#fbbf24; border:1px solid rgba(245,158,11,0.45); }}
+  table {{ width:100%; border-collapse:collapse; font-size:12px; }}
+  th, td {{ text-align:left; padding:8px 10px; border-bottom:1px solid var(--border); vertical-align:top; }}
+  th {{ color:var(--muted); font-weight:600; }}
+  .mono {{ font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:11px; word-break:break-all; }}
+  button {{ background:#0ea5e9; color:#06121f; border:none; border-radius:8px; padding:7px 14px; font-weight:700; cursor:pointer; margin-right:8px; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:12px;">
+    <div>
+      <h1>bitnet-tryte Cryptographic Provenance Audit Report</h1>
+      <div class="sub">Source: <code>{title}</code> · Generated offline by <code>bitnet-tryte v0.22.0</code> (0 external crates · FIPS 180-4 SHA-256 · RFC 8032 Ed25519 · Binary Merkle Tree)</div>
+      <div style="margin-top:8px;">{verdict_badge}</div>
+    </div>
+    <div class="no-print">
+      <button onclick="verifyOfflineDigest()">Re-Verify Manifest SHA-256</button>
+      <button onclick="window.print()">Print / Save PDF</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>1. Ledger Integrity &amp; Chain Anchors</h2>
+    <div class="grid">
+      <div class="kpi"><div class="sub">Total Blocks</div><div class="v">{blocks}</div></div>
+      <div class="kpi"><div class="sub">Embedded Models</div><div class="v">{n_models} ({signed_models} signed)</div></div>
+      <div class="kpi"><div class="sub">RAG Knowledge Vaults</div><div class="v">{n_vaults}</div></div>
+      <div class="kpi"><div class="sub">Inference Receipts</div><div class="v">{n_receipts} ({signed_receipts} signed)</div></div>
+    </div>
+    <p class="mono" style="margin-top:12px;">
+      <b>Genesis Block Hash:</b> {genesis}<br/>
+      <b>Chain Tip Hash:</b> {tip}<br/>
+      <b>Audit Manifest SHA-256:</b> <span id="expected-sha">{manifest_sha}</span>
+      <span id="offline-check" class="sub"></span>
+    </p>
+    <div class="sub"><b>Pinned Trust-Anchor Publisher Keys:</b></div>
+    <ul style="margin:6px 0 0 18px;padding:0;" class="mono">{trusted_keys_html}</ul>
+  </div>
+
+  <div class="card">
+    <h2>2. Embedded Models (Merkle Roots &amp; Ed25519 Publisher Attestations)</h2>
+    <table>
+      <thead><tr><th>Model ID / Arch</th><th>Size</th><th>Merkle Root (SHA-256)</th><th>Full GGUF SHA-256</th><th>Signature</th></tr></thead>
+      <tbody>{model_rows}</tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>3. Embedded RAG Knowledge Vaults</h2>
+    <table>
+      <thead><tr><th>Block</th><th>Vault ID</th><th>Embedding Model</th><th>Vault Payload SHA-256</th><th>Signature</th></tr></thead>
+      <tbody>{vault_rows}</tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>4. Verifiable Inference &amp; Multimodal Receipts</h2>
+    <table>
+      <thead><tr><th>Block</th><th>Model / Params</th><th>Cryptographic Digests (SHA-256)</th><th>Output Preview</th><th>Signature</th></tr></thead>
+      <tbody>{receipt_rows}</tbody>
+    </table>
+  </div>
+</div>
+<script id="audit-manifest" type="text/plain">{manifest_summary}</script>
+<script>
+async function verifyOfflineDigest() {{
+  const el = document.getElementById('offline-check');
+  try {{
+    const text = document.getElementById('audit-manifest').textContent;
+    const expected = document.getElementById('expected-sha').textContent.trim();
+    const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+    const got = Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+    el.innerHTML = got === expected
+      ? ' <span class="badge ok">OFFLINE WEBCRYPTO SHA-256 MATCH</span>'
+      : ' <span class="badge bad">MANIFEST TAMPERED</span>';
+  }} catch (e) {{
+    el.textContent = ' (WebCrypto unavailable: ' + e + ')';
+  }}
+}}
+</script>
+</body>
+</html>
+"#,
+            title = html_esc(source_label),
+            verdict_badge = verdict_badge,
+            blocks = rep.block_count,
+            n_models = rep.model_count,
+            signed_models = rep.signed_models,
+            n_vaults = vaults.len(),
+            n_receipts = rep.receipt_count,
+            signed_receipts = rep.signed_receipts,
+            genesis = html_esc(&genesis_hex),
+            tip = html_esc(&rep.tip_hash),
+            manifest_sha = manifest_sha,
+            trusted_keys_html = trusted_keys_html,
+            model_rows = model_rows,
+            vault_rows = vault_rows,
+            receipt_rows = receipt_rows,
+            manifest_summary = html_esc(&manifest_summary),
+        )
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(CHAIN_MAGIC);
@@ -1537,6 +1875,44 @@ impl ModelChain {
         let mut f = io::BufReader::new(File::open(path)?);
         Self::read_from(&mut f)
     }
+}
+
+/// Parse a `--trusted-keys` specification: either a path to a newline-delimited `.pub`/`.txt`
+/// allowlist file (ignoring `#` comments and blank lines) or comma/whitespace-separated 64-hex
+/// Ed25519 public keys (`v0.22.0`).
+pub fn parse_trusted_keys_spec(spec: &str) -> Result<Vec<[u8; 32]>, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("empty --trusted-keys specification".to_string());
+    }
+    let raw = if Path::new(trimmed).is_file() {
+        std::fs::read_to_string(trimmed)
+            .map_err(|e| format!("failed to read trusted keys file '{trimmed}': {e}"))?
+    } else {
+        trimmed.to_string()
+    };
+    let mut keys = Vec::new();
+    for line in raw.lines() {
+        let clean = line.split('#').next().unwrap_or("").trim();
+        if clean.is_empty() {
+            continue;
+        }
+        for tok in clean.split(|c: char| c == ',' || c.is_whitespace()) {
+            let t = tok.trim().trim_start_matches("0x");
+            if t.is_empty() {
+                continue;
+            }
+            let pk = hex_decode_32(t)
+                .map_err(|_| format!("invalid 64-hex Ed25519 public key: '{t}'"))?;
+            if !keys.contains(&pk) {
+                keys.push(pk);
+            }
+        }
+    }
+    if keys.is_empty() {
+        return Err("no valid 64-hex Ed25519 public keys found in --trusted-keys".to_string());
+    }
+    Ok(keys)
 }
 
 #[cfg(test)]
@@ -1656,5 +2032,72 @@ mod tests {
         let idx = last.payload.len() - 1;
         last.payload[idx] ^= 0x01;
         assert!(!bad.verify().valid);
+    }
+
+    #[test]
+    fn trusted_keys_allowlist_and_audit_report_html() {
+        let kp_trusted = Ed25519Keypair::from_seed([0x41u8; 32]);
+        let kp_rogue = Ed25519Keypair::from_seed([0x99u8; 32]);
+
+        let mut chain = ModelChain::new(4, "trusted allowlist test");
+        let demo = build_demo_bitnet_gguf_bytes();
+        let mi = chain
+            .embed_model_bytes_signed(
+                "trusted-model",
+                &demo,
+                128 * 1024,
+                Some(&kp_trusted),
+                |_, _| {},
+            )
+            .unwrap();
+        chain.record_inference_receipt_signed(
+            "trusted-model",
+            &mi.merkle_root,
+            "prompt",
+            "Paris.",
+            42,
+            0.0,
+            4,
+            2,
+            Some(&kp_trusted),
+        );
+
+        // 1. Trusted key passes allowlist
+        let ok_cnt = chain.verify_trusted_publishers(&[kp_trusted.public_key]).unwrap();
+        assert_eq!(ok_cnt, 2);
+
+        // 2. Rogue key allowlist MUST reject!
+        let err = chain.verify_trusted_publishers(&[kp_rogue.public_key]).unwrap_err();
+        assert!(err.contains("untrusted key"), "expected untrusted key rejection, got: {err}");
+
+        // 3. Unsigned receipt MUST be rejected under allowlist!
+        let mut chain_unsigned = chain.clone();
+        chain_unsigned.record_inference_receipt(
+            "trusted-model",
+            &mi.merkle_root,
+            "p2",
+            "out2",
+            1,
+            0.0,
+            2,
+            1,
+        );
+        let err_u = chain_unsigned
+            .verify_trusted_publishers(&[kp_trusted.public_key])
+            .unwrap_err();
+        assert!(err_u.contains("UNSIGNED"), "expected UNSIGNED rejection, got: {err_u}");
+
+        // 4. parse_trusted_keys_spec accepts comma-separated hex keys
+        let spec = format!("{}, {}", hex_encode(&kp_trusted.public_key), hex_encode(&kp_rogue.public_key));
+        let parsed = parse_trusted_keys_spec(&spec).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0], kp_trusted.public_key);
+
+        // 5. Self-contained offline HTML audit report contains verdict, Merkle root, and WebCrypto check
+        let html = chain.generate_audit_report_html("unit-test.tchain", Some(&[kp_trusted.public_key]));
+        assert!(html.contains("VERIFIED &amp; TRUST-ANCHORED"));
+        assert!(html.contains("trusted-model"));
+        assert!(html.contains("verifyOfflineDigest"));
+        assert!(!html.contains("https://"), "audit report must be 100% offline with zero external CDN URLs");
     }
 }

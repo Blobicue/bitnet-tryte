@@ -2320,4 +2320,83 @@ mod tests {
         assert!(btw.contains(&tok.token_to_id["<start_of_image>"]));
         assert!(suf.contains(&tok.token_to_id["<end_of_image>"]));
     }
+
+    #[test]
+    fn test_gemma3_mmproj_gguf_multi_image_e2e() {
+        use crate::gguf::{GgmlType, GgufFile, GgufValue, GgufWriter};
+        use crate::tmac::TmacPool;
+
+        // Build a compact Gemma-3-4B-architecture mmproj GGUF (image=16, patch=4 -> 4x4=16 patches, scale=2 -> 2x2=4 visual tokens!)
+        let d_vis = 32usize;
+        let d_ff = 64usize;
+        let d_llm = 32usize;
+        let ps = 4usize;
+        let img_sz = 16usize;
+        let n_patches = (img_sz / ps) * (img_sz / ps); // 16
+
+        let f32_bytes = |v: &[f32]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(v.len() * 4);
+            for &x in v {
+                out.extend_from_slice(&x.to_le_bytes());
+            }
+            out
+        };
+        let mat = |n: usize, seed: usize| -> Vec<f32> {
+            (0..n).map(|i| (((i * 19 + seed * 7) % 13) as f32 - 6.0) * 0.04).collect()
+        };
+        let ones = vec![1.0f32; d_vis];
+        let zeros = vec![0.0f32; d_vis];
+
+        let mut w = GgufWriter::new();
+        w.add_kv("general.architecture", GgufValue::Str("clip".into()));
+        w.add_kv("clip.projector_type", GgufValue::Str("gemma3".into()));
+        w.add_kv("clip.vision.block_count", GgufValue::U32(1));
+        w.add_kv("clip.vision.embedding_length", GgufValue::U32(d_vis as u32));
+        w.add_kv("clip.vision.feed_forward_length", GgufValue::U32(d_ff as u32));
+        w.add_kv("clip.vision.attention.head_count", GgufValue::U32(2));
+        w.add_kv("clip.vision.image_size", GgufValue::U32(img_sz as u32));
+        w.add_kv("clip.vision.patch_size", GgufValue::U32(ps as u32));
+        w.add_kv("clip.vision.projection_dim", GgufValue::U32(d_llm as u32));
+        w.add_kv("clip.vision.projector.scale_factor", GgufValue::U32(2));
+        w.add_kv("clip.vision.attention.layer_norm_epsilon", GgufValue::F32(1e-6));
+
+        w.add_tensor("v.patch_embd.weight", vec![ps as u64, ps as u64, 3, d_vis as u64], GgmlType::F32, f32_bytes(&mat(ps * ps * 3 * d_vis, 1)));
+        w.add_tensor("v.patch_embd.bias", vec![d_vis as u64], GgmlType::F32, f32_bytes(&zeros));
+        w.add_tensor("v.position_embd.weight", vec![d_vis as u64, n_patches as u64], GgmlType::F32, f32_bytes(&mat(n_patches * d_vis, 2)));
+        w.add_tensor("v.post_ln.weight", vec![d_vis as u64], GgmlType::F32, f32_bytes(&ones));
+        w.add_tensor("v.post_ln.bias", vec![d_vis as u64], GgmlType::F32, f32_bytes(&zeros));
+
+        w.add_tensor("v.blk.0.ln1.weight", vec![d_vis as u64], GgmlType::F32, f32_bytes(&ones));
+        w.add_tensor("v.blk.0.ln1.bias", vec![d_vis as u64], GgmlType::F32, f32_bytes(&zeros));
+        w.add_tensor("v.blk.0.ln2.weight", vec![d_vis as u64], GgmlType::F32, f32_bytes(&ones));
+        w.add_tensor("v.blk.0.ln2.bias", vec![d_vis as u64], GgmlType::F32, f32_bytes(&zeros));
+        w.add_tensor("v.blk.0.attn_q.weight", vec![d_vis as u64, d_vis as u64], GgmlType::F32, f32_bytes(&mat(d_vis * d_vis, 3)));
+        w.add_tensor("v.blk.0.attn_k.weight", vec![d_vis as u64, d_vis as u64], GgmlType::F32, f32_bytes(&mat(d_vis * d_vis, 4)));
+        w.add_tensor("v.blk.0.attn_v.weight", vec![d_vis as u64, d_vis as u64], GgmlType::F32, f32_bytes(&mat(d_vis * d_vis, 5)));
+        w.add_tensor("v.blk.0.attn_out.weight", vec![d_vis as u64, d_vis as u64], GgmlType::F32, f32_bytes(&mat(d_vis * d_vis, 6)));
+        w.add_tensor("v.blk.0.ffn_down.weight", vec![d_vis as u64, d_ff as u64], GgmlType::F32, f32_bytes(&mat(d_ff * d_vis, 7)));
+        w.add_tensor("v.blk.0.ffn_up.weight", vec![d_ff as u64, d_vis as u64], GgmlType::F32, f32_bytes(&mat(d_vis * d_ff, 8)));
+
+        // Gemma-3 multimodal projector tensors
+        w.add_tensor("mm.soft_emb_norm.weight", vec![d_vis as u64], GgmlType::F32, f32_bytes(&ones));
+        w.add_tensor("mm.input_projection.weight", vec![d_vis as u64, d_llm as u64], GgmlType::F32, f32_bytes(&mat(d_llm * d_vis, 9)));
+
+        let gguf = GgufFile::parse(&w.to_bytes()).unwrap();
+        let vm = ClipVisionModel::from_gguf(&gguf).unwrap();
+        assert_eq!(vm.cfg.projector_type, "gemma3");
+        assert!(matches!(vm.projector, VisionProjector::Gemma3 { .. }));
+
+        let img1 = RgbImage { width: 16, height: 16, data: vec![200u8; 16 * 16 * 3] };
+        let img2 = RgbImage { width: 16, height: 16, data: vec![40u8; 16 * 16 * 3] };
+        let pool = TmacPool::new(2);
+        let embs = vm.encode_images(&[img1, img2], &pool);
+        assert_eq!(embs.len(), 2);
+        assert_eq!(embs[0].0.len(), 4 * d_llm, "4x4 grid avg-pooled by 2x2 must emit 4 visual tokens");
+        assert_eq!(embs[1].0.len(), 4 * d_llm);
+        assert!(embs[0].0.iter().all(|x| x.is_finite()));
+        assert!(embs[1].0.iter().all(|x| x.is_finite()));
+        // Distinct images must yield distinct projected embeddings!
+        let diff: f32 = embs[0].0.iter().zip(embs[1].0.iter()).map(|(a, b)| (a - b).abs()).sum();
+        assert!(diff > 1e-3, "distinct images produced identical Gemma-3 embeddings");
+    }
 }

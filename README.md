@@ -9,9 +9,29 @@
 
 A **zero-dependency pure-Rust** (`0` external crates!) 1.58-bit balanced-ternary (`{-1, 0, +1}`), **Sparse Mixture-of-Experts (`MoE`)**, & **105-Model HuggingFace GGUF Hub across 21+ AI Labs** (`I2_S`, `TQ1_0`, `TQ2_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `Q5_1`, `Q5_0`, `Q4_1`, `Q4_0`, `Q8_0`, `F16`, `BF16`, `F32`) supporting **BitNet-2B, TII Falcon3 1.58-Bit (1B–10B), SmolVLM Vision (256M/500M), Whisper-Tiny Voice STT, IBM Granite-MoE (`A400M`/`A800M`), AllenAI OLMo 2 & OLMoE, Alibaba Qwen3-30B-A3B & Qwen2.5/3, Mistral Mixtral-8x7B/Small-24B/Ministral/Nemo, HuggingFace SmolLM2/SmolLM3, LG EXAONE 3.5 & Deep, InternLM2.5, Google Gemma 2/3 & MedGemma, DeepSeek-R1/Coder, Microsoft Phi-3.5/4, NVIDIA Nemotron, Meta Llama-3.1/3.2/CodeLlama, Dolphin 3.0, Hermes-3, EuroLLM, Salamandra, Yi-1.5, & SOLAR** — with **Ed25519-Signed `X-Tchain-Receipt` OpenAI & Ollama APIs**, **Multi-Model `.tchain` Cartridges**, **Split-View PowerShell Control Center**, and **full-model browser WebGPU `Q4_32` + WASM `simd128`** engine!
 
-> **Run 29/29 Verified Browser Models (up to 3.2B via Streaming WebGPU `Q4_32` + `Q8` KV 4K!) + Side-by-Side Model Arena + Multi-Image WebGPU SigLIP Vision (`SmolVLM-256M/500M` + Live Webcam) + Hands-Free Whisper Voice (`2.14× RT` WASM STT + TTS Loop), Sparse MoE (`IBM Granite-3.1-1B-A400M` at `36.3 tok/s`), PDF/Folder RAG & P2P `.tchain` Mesh 100% locally in your browser (zero servers, zero install, zero crates):** [**`https://blobicue.github.io/bitnet-tryte/`**](https://blobicue.github.io/bitnet-tryte/)
+> **Run 29/29 Verified Browser Models (up to 3.2B via Streaming WebGPU `Q4_32` + `Q8` KV 4K & Multi-Core `SharedArrayBuffer` WASM!) + Side-by-Side Model Arena + Live Webcam SigLIP Vision (`SmolVLM-256M/500M`) + Hands-Free Whisper Voice (`2.14× RT` WASM STT + TTS Loop), Sparse MoE (`IBM Granite-3.1-1B-A400M` at `36.3 tok/s`), PDF/Folder RAG & Trust-Anchored `.tchain` Mesh 100% locally in your browser (zero servers, zero install, zero crates):** [**`https://blobicue.github.io/bitnet-tryte/`**](https://blobicue.github.io/bitnet-tryte/)
 
-## Highlights (`v0.21.0`)
+<p align="center">
+  <img src="docs/assets/studio-arena.png" alt="bitnet-tryte Live Browser Studio & Side-by-Side Model Arena" width="49%" />
+  <img src="docs/assets/tchain-trust-anchor.png" alt="bitnet-tryte Trust-Anchored .tchain Provenance & COI/SAB Isolation" width="49%" />
+</p>
+
+## Highlights (`v0.22.0`)
+- **`23.5×` Faster Multi-Session TTFT via LRU Prefix KV-Cache Pool (`src/gguf_model.rs`, `src/server.rs`, `src/main.rs`)**:
+  - Added `PrefixKvPool` (4 LRU evaluated KV snapshots) to `bitnet-tryte serve` and persistent Q8 KV reuse across every step of `bitnet-tryte agent`, exposing OpenAI-standard `usage.prompt_tokens_details.cached_tokens` plus `X-Bitnet-Prefix-Cache-Hits` & `X-Bitnet-Prefill-Ms` headers!
+  - Verified live on interleaved multi-session requests (`smollm2-135m`, `296` prompt tokens): cold `A1` took **`1,442.2 ms`**, interleaved `B1` used a different system prompt, and returning to `A2` restored **`288/296` (`97.3%`)** cached prefix tokens in **`61.4 ms`** — **`23.5×` faster TTFT** with bit-exact unit-tested logits (`prefix_kv_pool_multi_session_bit_exact`)!
+- **True Multi-Core Browser WASM (`SharedArrayBuffer` + `Atomics` — `src/wasm_api.rs`, `docs/wasm_pool_worker.js`, `docs/multicore_wasm_llm.js`, `docs/coi-serviceworker.js`)**:
+  - 100% stable Rust (`0` crates, no nightly `-Z build-std`!) row-sharded `Q8_32` WASM `simd128` (`i8x16` -> `i32x4_dot_i16x8`) parallel matvec engine distributing projections across `N` Web Workers (`1×` total weight RAM across all workers, sub-microsecond `Atomics.wait`/`Atomics.notify` sync).
+  - `coi-serviceworker.js` auto-enables `COI/SAB Isolated (12T SAB ✓)` on GitHub Pages & localhost; verified live in Chromium (`0` console errors): **`20.2 tok/s`** (`SAB 4T Q8_32`, `"The capital of France is Paris."`, signed `✓Ed25519` receipt) vs `18.6 tok/s` single-thread WASM on `smollm2-135m`!
+- **Enterprise / Government Provenance Suite: `--trusted-keys` Allowlists & Offline HTML Audit Reports (`src/chain.rs`, `src/server.rs`, `src/main.rs`, `docs/index.html`)**:
+  - **`--trusted-keys <pubkeys.txt|hex,...>`** enforces RFC 8032 Ed25519 publisher key pinning across `chain verify`, `chain run`, `chain sync`, `serve --chain`, `rag --vault`, AND Browser Tab 4 (`Pin Current Signer` / `Verify Allowlist`), rejecting unsigned or rogue-signed weights before inference (`17.2 ms` pass / `16.8 ms` rogue reject, verified live in CLI & Chromium!).
+  - **`bitnet-tryte chain report <ledger.tchain> --out audit.html [--trusted-keys ...]`** (and Browser Tab 4 **`📄 Audit Report (HTML)`**): emits a `100%` offline, zero-CDN standalone HTML/Print-to-PDF cryptographic audit report with embedded WebCrypto SHA-256 verification.
+- **Zero-Crate Repo Coding Assistant + MCP Client Mode + Live Webcam VLM Narration (`src/rag.rs`, `src/mcp.rs`, `src/vision.rs`, `docs/index.html`)**:
+  - Upgraded **`bitnet-tryte agent`** with sandboxed **`edit_file`** (unified diff preview + interactive confirmation or `--auto-approve`), allowlisted **`run_cmd`**, persistent JSON **`--session <file.json>`**, Prefix KV-Cache reuse, AND **Zero-Crate Stdio MCP Client Mode (`--mcp-server "<cmd>"`)** — verified live connecting to `bitnet-tryte mcp` over JSON-RPC 2.0 NDJSON (discovering all `6` tools and fixing multi-line `tools/list` NDJSON framing!).
+  - Added **`🔴 Live Narrate`** continuous webcam frame narration toggle in Browser Tab 1 + synthetic Gemma-3 `mmproj` GGUF multi-image E2E test (`56/56` unit tests passing, `-D warnings`).
+- **Auto-Publishing OIDC Trusted Publishing (`publish.yml`)**: Pushing any `v*` tag now automatically ships **GitHub Release + 5-platform binaries + GitHub Pages + crates.io (`cargo install bitnet-tryte`)** with zero stored secrets!
+
+### Previous Highlights (`v0.21.0`)
 - **Streaming Layer-by-Layer WebGPU 3B Loader + `Q8` GPU KV Cache (`4,096` ctx) + Tiled Prefill (`B <= 8`) (`src/gguf.rs`, `src/tmac.rs`, `src/wasm_api.rs`, `docs/webgpu_llm.js`, `docs/worker.js`, `docs/coi-serviceworker.js`)**:
   - Eliminated the `~2.2 GiB` non-streaming WASM heap wall by parsing only the GGUF header and streaming each tensor slice through WASM straight into WebGPU `Q4_32`/`Q8_32` VRAM (`wasm_stream_open_header`, `wasm_stream_stage_matrix_raw`): verified across all 28 layers (`197` matrices) of **`qwen3-17b` (`1.22 GB`)** at **`122.6 MB` peak WASM heap** (`10×` smaller than file size!) and **`llama-32-3b-q2k` (`1.30 GB`)** at **`216.0 MB` peak WASM heap** (`6×` smaller than file size!).
   - Added quantized **`Q8` GPU KV-Cache (`WGSL_ROPE_KV_Q8`, `WGSL_GQA_ATTN_Q8`)** (`~3.8×` smaller KV VRAM, unlocking **`4,096`-token context** in the browser!), tiled multi-token WGSL prefill (`WGSL_GEMM_Q4_BATCH`, `WGSL_GEMM_Q8_BATCH`, `WGSL_RMSNORM_BATCH`), and `docs/coi-serviceworker.js` (`COOP/COEP credentialless` for `SharedArrayBuffer`).
@@ -225,9 +245,14 @@ bitnet-tryte rag ./docs --save-vault knowledge.tchain --key publisher.tkey
 bitnet-tryte rag --vault knowledge.tchain "Who is the lead architect?" --model qwen2.5-0.5b
 bitnet-tryte rag README.md "How many verified HuggingFace models does bitnet-tryte support?" --model qwen2.5-0.5b
 
-# Zero-dep local Coding & Audit Agent (list_files, read_file, search_text, calc, verify_tchain):
-bitnet-tryte agent "Use calc to compute (42 * 17) + 19, then report the exact result." --model qwen2.5-0.5b
+# Zero-dep local Coding & Audit Agent (edit_file with diff preview, safe run_cmd, persistent session, Prefix KV-Cache & MCP Client!):
+bitnet-tryte agent "Use calc to compute (42 * 17) + 19, then report the exact result." --model qwen2.5-0.5b --session agent.json --mcp-server "bitnet-tryte mcp --dir ."
 bitnet-tryte agent "Search for WGSL_MOE_ROUTER in docs and tell me which file defines it." --dir docs
+
+# Enforce publisher Trust-Anchor allowlists & generate offline HTML/PDF cryptographic audit reports:
+bitnet-tryte chain verify models.tchain --trusted-keys trusted_publishers.pub
+bitnet-tryte chain report models.tchain --out audit.html --trusted-keys trusted_publishers.pub
+bitnet-tryte serve --chain models.tchain --trusted-keys trusted_publishers.pub --key node.tkey --port 8080
 
 # Launch Signed Multi-Model OpenAI + Ollama Router (103 presets, /v1/embeddings, tools, X-Tchain-Receipt!):
 bitnet-tryte chain pack vault.tchain smollm2-135m,granite-3.1-1b-a400m-q2k --key publisher.tkey
@@ -251,7 +276,7 @@ bitnet-tryte chain sync replica.tchain http://127.0.0.1:8090
 # Or launch the OpenAI HTTP/SSE server + embedded Web Chat Workbench at http://127.0.0.1:8080/
 bitnet-tryte serve bitnet-2b --q8-kv
 
-# Or build & test from source (52 unit tests, 0 crates):
+# Or build & test from source (56 unit tests, 0 crates):
 git clone https://github.com/Blobicue/bitnet-tryte && cd bitnet-tryte
 cargo test
 cargo build --release
@@ -270,7 +295,7 @@ If you use `bitnet-tryte` in research or software, please cite the archived Zeno
   author       = {Cruise, Owen},
   title        = {{bitnet-tryte: Zero-Dependency Pure-Rust 1.58-Bit BitNet \& Universal GGUF Inference Engine}},
   year         = {2026},
-  version      = {0.21.0},
+  version      = {0.22.0},
   publisher    = {Zenodo},
   doi          = {10.5281/zenodo.25087354},
   url          = {https://doi.org/10.5281/zenodo.25087354}

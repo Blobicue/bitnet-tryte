@@ -23,7 +23,7 @@ use crate::ed25519::Ed25519Keypair;
 use crate::gguf::GgufFile;
 use crate::gguf_model::{
     sample_token, ForwardScratch, GgufBitnetModel, GgufKvCache, KvQuantMode, LoadOptions,
-    SamplerConfig,
+    PrefixKvPool, SamplerConfig,
 };
 use crate::hub::{download_cached_asset, find_local_preset, resolve_model_arg, PRESETS};
 use crate::json::{json_escape, parse_json, JsonObjectState, JsonValue};
@@ -52,6 +52,7 @@ pub struct ServerConfig {
     pub whisper_path: Option<PathBuf>,
     pub chain_path: Option<PathBuf>,
     pub signing_key: Option<Ed25519Keypair>,
+    pub trusted_pubkeys: Option<Vec<[u8; 32]>>,
     pub default_system: String,
     pub load_ms: f64,
 }
@@ -64,6 +65,7 @@ struct EngineState {
     active_alias: String,
     load_ms: f64,
     cache: GgufKvCache,
+    prefix_pool: PrefixKvPool,
     scratch: ForwardScratch,
     pool: TmacPool,
 }
@@ -74,6 +76,7 @@ struct SharedServer {
     whisper_path: Option<PathBuf>,
     chain_path: Option<PathBuf>,
     signing_key: Option<Ed25519Keypair>,
+    trusted_pubkeys: Option<Vec<[u8; 32]>>,
     chain_lock: Mutex<()>,
     default_system: String,
     threads: usize,
@@ -629,6 +632,9 @@ fn switch_model_if_needed(
             .as_ref()
             .ok_or_else(|| "no .tchain attached (start server with --chain <file.tchain>)".to_string())?;
         let chain = ModelChain::load_file(chain_path).map_err(|e| format!("failed to load .tchain: {e}"))?;
+        if let Some(tkeys) = &srv.trusted_pubkeys {
+            chain.verify_trusted_publishers(tkeys)?;
+        }
         let (_info, raw_gguf) = chain
             .extract_model_bytes(chain_id)
             .map_err(|e| format!("chain model '{chain_id}' failed: {e}"))?;
@@ -652,6 +658,7 @@ fn switch_model_if_needed(
     };
     engine.scratch = ForwardScratch::new(&new_model.cfg);
     engine.cache = GgufKvCache::new_with_mode(new_model.cfg.n_layers, srv.kv_mode);
+    engine.prefix_pool.clear();
     engine.model = new_model;
     engine.model_id = new_id;
     engine.active_alias = new_alias;
@@ -1327,12 +1334,16 @@ fn run_generation(
         if prompt_ids.is_empty() {
             return send_json(stream, "400 Bad Request", r#"{"error":{"message":"empty prompt"}}"#);
         }
+        let _ = engine.prefix_pool.checkout_best(&prompt_ids, &mut engine.cache);
         let (r_t, n_t) = engine.model.prefill_incremental(
             &prompt_ids,
             &mut engine.cache,
             &mut engine.scratch,
             &engine.pool,
         );
+        if prompt_ids.len() >= 8 {
+            engine.prefix_pool.save_snapshot(&engine.cache);
+        }
         reused_toks = r_t;
         new_prefill_toks = n_t;
     }
@@ -1476,11 +1487,15 @@ fn run_generation(
         gen_tokens as f64 / decode_s.max(1e-9)
     };
     let kv_seq_len = engine.cache.seq_len();
+    if !multimodal_used && engine.cache.tokens.len() >= 8 {
+        engine.prefix_pool.save_snapshot(&engine.cache);
+    }
     srv.kv_len.store(kv_seq_len, Ordering::Relaxed);
 
     let timings_json = format!(
-        "{{\"kv_reused_tokens\":{},\"prefill_tokens\":{},\"prefill_ms\":{:.1},\"prefill_tps\":{:.2},\"decode_tokens\":{},\"decode_ms\":{:.1},\"decode_tps\":{:.2},\"kv_seq_len\":{}}}",
+        "{{\"kv_reused_tokens\":{},\"prefix_cache_slots\":{},\"prefill_tokens\":{},\"prefill_ms\":{:.1},\"prefill_tps\":{:.2},\"decode_tokens\":{},\"decode_ms\":{:.1},\"decode_tps\":{:.2},\"kv_seq_len\":{}}}",
         reused_toks,
+        engine.prefix_pool.slot_count(),
         new_prefill_toks,
         prefill_s * 1000.0,
         prefill_tps,
@@ -1490,10 +1505,11 @@ fn run_generation(
         kv_seq_len,
     );
     let usage_json = format!(
-        "{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}",
+        "{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}}}}",
         prompt_ids.len(),
         gen_tokens,
         prompt_ids.len() + gen_tokens,
+        reused_toks,
     );
 
     let receipt = record_api_receipt(
@@ -1510,10 +1526,12 @@ fn run_generation(
         .as_ref()
         .map(|r| format!(",\"tchain_receipt\":{}", receipt_to_json(r)))
         .unwrap_or_default();
-    let extra_headers = receipt
+    let mut extra_headers = receipt
         .as_ref()
         .map(receipt_http_headers)
         .unwrap_or_default();
+    extra_headers.push(("X-Bitnet-Prefix-Cache-Hits", reused_toks.to_string()));
+    extra_headers.push(("X-Bitnet-Prefill-Ms", format!("{:.1}", prefill_s * 1000.0)));
 
     let detected_tools = if is_chat && !tool_names.is_empty() {
         extract_tool_calls(&full_text, &tool_names, req_id)
@@ -1742,8 +1760,9 @@ fn handle_client(mut stream: TcpStream, srv: Arc<SharedServer>) {
         ("POST", "/v1/reset") => {
             let mut st = srv.engine.lock().unwrap();
             st.cache.clear();
+            st.prefix_pool.clear();
             srv.kv_len.store(0, Ordering::Relaxed);
-            let _ = send_json(&mut stream, "200 OK", r#"{"status":"cleared","kv_len":0}"#);
+            let _ = send_json(&mut stream, "200 OK", r#"{"status":"cleared","kv_len":0,"prefix_cache_slots":0}"#);
         }
         ("POST", "/v1/chat/completions") => {
             let parsed = match parse_json(&req.body) {
@@ -1937,8 +1956,14 @@ pub fn run_server(model: GgufBitnetModel, cfg: ServerConfig) -> io::Result<()> {
     println!("  Ollama   : http://{addr}/api/tags  (/api/chat + /api/generate + /api/embeddings)");
     println!("  Models   : http://{addr}/v1/models  ({cached_presets}/{} cached HF presets + dynamic pull)", PRESETS.len());
     if let Some(cp) = &cfg.chain_path {
+        if let Some(tkeys) = &cfg.trusted_pubkeys {
+            let ch = ModelChain::load_file(cp)?;
+            ch.verify_trusted_publishers(tkeys)
+                .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
+        }
         let sig_tag = if cfg.signing_key.is_some() { " + Ed25519 signed X-Tchain-Receipt headers" } else { " + SHA-256 receipts" };
-        println!("  .tchain  : {} (/v1/chain/status & /v1/chain/verify{sig_tag})", cp.display());
+        let trust_tag = cfg.trusted_pubkeys.as_ref().map(|k| format!(" + {} trusted publisher key(s) enforced", k.len())).unwrap_or_default();
+        println!("  .tchain  : {} (/v1/chain/status & /v1/chain/verify{sig_tag}{trust_tag})", cp.display());
     }
     println!("  Active   : {active_alias} ({}, {} layers, d={}, vocab={})", model.cfg.arch, model.cfg.n_layers, model.cfg.d_model, model.cfg.vocab_size);
     println!("  Backend  : {} ({} threads) | Head: {} | KV: {}", TmacMatrix::simd_backend_name(), cfg.threads, model.head_mode_name(), cfg.kv_mode.as_str());
@@ -1973,6 +1998,7 @@ pub fn run_server(model: GgufBitnetModel, cfg: ServerConfig) -> io::Result<()> {
         whisper_path: cfg.whisper_path,
         chain_path: cfg.chain_path,
         signing_key: cfg.signing_key,
+        trusted_pubkeys: cfg.trusted_pubkeys,
         chain_lock: Mutex::new(()),
         default_system: cfg.default_system,
         threads: cfg.threads,
@@ -1986,6 +2012,7 @@ pub fn run_server(model: GgufBitnetModel, cfg: ServerConfig) -> io::Result<()> {
             active_alias,
             load_ms: cfg.load_ms,
             cache,
+            prefix_pool: PrefixKvPool::new(4),
             scratch,
             pool,
         }),

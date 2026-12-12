@@ -814,6 +814,198 @@ pub fn execute_agent_tool(root: &Path, name: &str, args_json: &str) -> Result<St
     }
 }
 
+/// Build an extended coding-assistant system prompt including `edit_file`, `run_cmd`,
+/// and any dynamically discovered remote MCP server tools (`v0.22.0`).
+pub fn agent_system_prompt_extended(extra_mcp_tools: &[(String, String)]) -> String {
+    let mut s = String::from(
+        "You are bitnet-tryte, a local zero-dependency coding and audit assistant.\n\
+         You may call tools by responding ONLY with a compact JSON object:\n\
+         {\"tool\":\"<name>\",\"args\":{...}}\n\
+         When you have the final answer, respond with:\n\
+         {\"final\":\"<clear concise answer>\"}\n\
+         Available tools:\n\
+         - list_files: {\"path\":\".\"}\n\
+         - read_file: {\"path\":\"src/main.rs\",\"start_line\":1,\"end_line\":60}\n\
+         - search_text: {\"query\":\"symbol_name\"}\n\
+         - edit_file: {\"path\":\"file.rs\",\"target\":\"old exact text\",\"replacement\":\"new text\"}\n\
+         - run_cmd: {\"cmd\":\"cargo check\"} (allowlisted safe commands: cargo test/check/build, git status/diff/log)\n\
+         - calc: {\"expression\":\"(42 * 17) + 19\"}\n\
+         - verify_tchain: {\"path\":\"models.tchain\"}\n",
+    );
+    for (name, desc) in extra_mcp_tools {
+        s.push_str(&format!("- mcp:{name}: {desc}\n"));
+    }
+    s
+}
+
+/// Format a compact unified-style diff preview between `target` and `replacement`.
+pub fn format_edit_diff_preview(rel_path: &str, target: &str, replacement: &str) -> String {
+    let mut out = format!("--- a/{rel_path}\n+++ b/{rel_path}\n");
+    for line in target.lines() {
+        out.push_str(&format!("-{line}\n"));
+    }
+    for line in replacement.lines() {
+        out.push_str(&format!("+{line}\n"));
+    }
+    out
+}
+
+/// Execute coding-agent tools (`edit_file`, `run_cmd`, plus all read/audit tools) with workspace
+/// sandboxing, diff preview, and optional interactive confirmation (`v0.22.0`).
+pub fn execute_agent_tool_coding(
+    root: &Path,
+    name: &str,
+    args_json: &str,
+    auto_approve: bool,
+) -> Result<String, String> {
+    match name {
+        "edit_file" => {
+            let args = parse_json(args_json).map_err(|e| format!("invalid JSON args: {e}"))?;
+            let rel = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing required argument 'path'".to_string())?;
+            let target = args
+                .get("target")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing required argument 'target'".to_string())?;
+            let replacement = args
+                .get("replacement")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing required argument 'replacement'".to_string())?;
+            if target.is_empty() {
+                return Err("'target' cannot be empty".into());
+            }
+            let file_path = resolve_safe_path(root, rel)?;
+            let original = fs::read_to_string(&file_path)
+                .map_err(|e| format!("cannot read {}: {e}", file_path.display()))?;
+            let occurrences = original.matches(target).count();
+            if occurrences == 0 {
+                return Err(format!("target text not found in '{rel}'"));
+            }
+            let diff = format_edit_diff_preview(rel, target, replacement);
+            if !auto_approve {
+                eprint!("\n[edit_file preview]\n{diff}Apply edit to '{rel}' ({occurrences} match)? [y/N]: ");
+                let _ = std::io::Write::flush(&mut std::io::stderr());
+                let mut ans = String::new();
+                let _ = std::io::stdin().read_line(&mut ans);
+                let a = ans.trim().to_ascii_lowercase();
+                if a != "y" && a != "yes" {
+                    return Ok(format!("Edit declined by user for '{rel}'."));
+                }
+            }
+            let updated = original.replacen(target, replacement, 1);
+            fs::write(&file_path, updated)
+                .map_err(|e| format!("cannot write {}: {e}", file_path.display()))?;
+            Ok(format!("Applied edit to '{rel}' (1 of {occurrences} match replaced).\n{diff}"))
+        }
+        "run_cmd" => {
+            let args = parse_json(args_json).map_err(|e| format!("invalid JSON args: {e}"))?;
+            let cmd_str = args
+                .get("cmd")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing required argument 'cmd'".to_string())?
+                .trim();
+            if cmd_str.is_empty() {
+                return Err("empty command".into());
+            }
+            // Reject shell metacharacters to guarantee no command injection!
+            for bad in [';', '|', '&', '>', '<', '`', '$', '\n', '\r'] {
+                if cmd_str.contains(bad) {
+                    return Err(format!("disallowed shell metacharacter '{bad}' in run_cmd"));
+                }
+            }
+            let parts: Vec<&str> = cmd_str.split_whitespace().collect();
+            let prog = parts[0];
+            let sub = parts.get(1).copied().unwrap_or("");
+            let allowed = match prog {
+                "cargo" => matches!(sub, "check" | "test" | "build" | "fmt" | "clippy" | "--version"),
+                "git" => matches!(sub, "status" | "diff" | "log" | "branch" | "show"),
+                "rustc" => sub == "--version",
+                _ => false,
+            };
+            if !allowed {
+                return Err(format!(
+                    "command '{cmd_str}' blocked by safe allowlist (allowed: cargo check/test/build, git status/diff/log/show)"
+                ));
+            }
+            if !auto_approve {
+                eprint!("\n[run_cmd] Execute `{cmd_str}` in {}? [y/N]: ", root.display());
+                let _ = std::io::Write::flush(&mut std::io::stderr());
+                let mut ans = String::new();
+                let _ = std::io::stdin().read_line(&mut ans);
+                let a = ans.trim().to_ascii_lowercase();
+                if a != "y" && a != "yes" {
+                    return Ok(format!("Command '{cmd_str}' declined by user."));
+                }
+            }
+            let out = std::process::Command::new(prog)
+                .args(&parts[1..])
+                .current_dir(root)
+                .output()
+                .map_err(|e| format!("failed to spawn '{prog}': {e}"))?;
+            let code = out.status.code().unwrap_or(-1);
+            let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+            if !out.stderr.is_empty() {
+                if !combined.is_empty() {
+                    combined.push('\n');
+                }
+                combined.push_str(&String::from_utf8_lossy(&out.stderr));
+            }
+            if combined.len() > 3000 {
+                combined.truncate(3000);
+                combined.push_str("\n... (truncated)");
+            }
+            Ok(format!("exit_code={code}\n{combined}"))
+        }
+        _ => execute_agent_tool(root, name, args_json),
+    }
+}
+
+/// Persistent JSON session memory for `bitnet-tryte agent --session <file.json>` (`v0.22.0`).
+#[derive(Debug, Clone, Default)]
+pub struct AgentSession {
+    pub turns: Vec<(String, String)>,
+}
+
+impl AgentSession {
+    pub fn load_file(path: &Path) -> Self {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let Ok(v) = parse_json(&raw) else {
+            return Self::default();
+        };
+        let mut turns = Vec::new();
+        if let Some(arr) = v.get("turns").and_then(|x| x.as_array()) {
+            for item in arr {
+                let u = item.get("user").and_then(|x| x.as_str()).unwrap_or("");
+                let a = item.get("assistant").and_then(|x| x.as_str()).unwrap_or("");
+                if !u.is_empty() || !a.is_empty() {
+                    turns.push((u.to_string(), a.to_string()));
+                }
+            }
+        }
+        Self { turns }
+    }
+
+    pub fn save_file(&self, path: &Path) -> std::io::Result<()> {
+        let mut json = String::from("{\"version\":1,\"turns\":[\n");
+        for (i, (u, a)) in self.turns.iter().enumerate() {
+            if i > 0 {
+                json.push_str(",\n");
+            }
+            json.push_str(&format!(
+                "  {{\"user\":{},\"assistant\":{}}}",
+                crate::json::json_escape(u),
+                crate::json::json_escape(a)
+            ));
+        }
+        json.push_str("\n]}\n");
+        fs::write(path, json)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -880,5 +1072,51 @@ mod tests {
         assert!(res.contains("733"));
         let listed = execute_agent_tool(root, "list_files", r#"{"path":"."}"#).unwrap();
         assert!(listed.contains("Cargo.toml"));
+    }
+
+    #[test]
+    fn test_agent_edit_file_run_cmd_and_session() {
+        let tmp = std::env::temp_dir().join(format!("bitnet_tryte_agent_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp);
+        let sample = tmp.join("demo.txt");
+        fs::write(&sample, "hello world\nsecond line\n").unwrap();
+
+        // 1. edit_file with auto_approve replaces target and emits unified diff
+        let res = execute_agent_tool_coding(
+            &tmp,
+            "edit_file",
+            r#"{"path":"demo.txt","target":"hello world","replacement":"hello tryte"}"#,
+            true,
+        )
+        .unwrap();
+        assert!(res.contains("-hello world") && res.contains("+hello tryte"));
+        assert_eq!(fs::read_to_string(&sample).unwrap(), "hello tryte\nsecond line\n");
+
+        // 2. Path traversal in edit_file MUST fail!
+        assert!(execute_agent_tool_coding(
+            &tmp,
+            "edit_file",
+            r#"{"path":"../escape.txt","target":"a","replacement":"b"}"#,
+            true,
+        )
+        .is_err());
+
+        // 3. run_cmd blocks shell injection & non-allowlisted commands, allows rustc --version
+        assert!(execute_agent_tool_coding(&tmp, "run_cmd", r#"{"cmd":"rm -rf /"}"#, true).is_err());
+        assert!(execute_agent_tool_coding(&tmp, "run_cmd", r#"{"cmd":"cargo check; whoami"}"#, true).is_err());
+        let ok_cmd = execute_agent_tool_coding(&tmp, "run_cmd", r#"{"cmd":"rustc --version"}"#, true).unwrap();
+        assert!(ok_cmd.contains("exit_code=0"));
+
+        // 4. Persistent AgentSession JSON round-trip
+        let sess_path = tmp.join("session.json");
+        let sess = AgentSession {
+            turns: vec![("Summarize Cargo.toml".into(), "Zero external crates!".into())],
+        };
+        sess.save_file(&sess_path).unwrap();
+        let back = AgentSession::load_file(&sess_path);
+        assert_eq!(back.turns.len(), 1);
+        assert_eq!(back.turns[0].1, "Zero external crates!");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

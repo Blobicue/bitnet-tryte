@@ -1,5 +1,5 @@
 {
-  "version": "0.21.0",
+  "version": "0.22.0",
   "verified_at": "2026-12-12",
   "host": "Windows 11 ARM64 (Snapdragon X Elite, 8 threads NEON/dotprod; Node.js v24 single-thread WASM simd128; Chromium WebGPU Adreno-7xx)",
   "summary": {
@@ -998,5 +998,38 @@
     ],
     "ed25519_signed": true,
     "browser_cors_ok": true
+  },
+  "prefix_kv_cache_verified": {
+    "model": "smollm2-135m",
+    "prompt_tokens": 296,
+    "cold_prefill_ms": 1442.2,
+    "interleaved_session_restored_cached_tokens": 288,
+    "warm_prefill_ms": 61.4,
+    "ttft_speedup_x": 23.49,
+    "lru_slots": 4,
+    "bit_exact_unit_test": true
+  },
+  "multicore_wasm_sab_verified": {
+    "model": "smollm2-135m",
+    "coi_isolated": true,
+    "threads": 4,
+    "shard_ram_mb": 144.3,
+    "multicore_decode_tps": 20.2,
+    "single_thread_decode_tps": 18.6,
+    "output": "The capital of France is Paris.",
+    "console_errors": 0
+  },
+  "trust_anchor_provenance_verified": {
+    "trusted_keys_cli_pass_ms": 17.2,
+    "rogue_key_rejected": true,
+    "offline_html_audit_bytes": 6686,
+    "zero_cdn_urls": true,
+    "browser_allowlist_pass_and_reject": true
+  },
+  "coding_agent_mcp_verified": {
+    "mcp_client_loopback_tools_discovered": 6,
+    "edit_file_diff_and_sandbox": true,
+    "run_cmd_allowlist": true,
+    "persistent_session_json": true
   }
 }

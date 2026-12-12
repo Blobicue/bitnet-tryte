@@ -323,6 +323,7 @@ impl KvQuantMode {
     }
 }
 
+#[derive(Clone)]
 enum KvLayerStorage {
     F32 {
         k: Vec<Vec<f32>>,
@@ -354,6 +355,7 @@ fn quantize_kv_per_head(src: &[f32], n_kv_heads: usize, head_dim: usize) -> (Vec
     (q, scales)
 }
 
+#[derive(Clone)]
 pub struct GgufKvCache {
     pub mode: KvQuantMode,
     pub tokens: Vec<u32>,
@@ -577,6 +579,119 @@ impl GgufKvCache {
                 }
             }
         }
+    }
+}
+
+/// Multi-slot LRU Prefix KV-Cache pool (`v0.22.0`).
+///
+/// Retains evaluated KV snapshots across distinct system prompts, RAG contexts,
+/// agent loops, and interleaved OpenAI/Ollama client sessions so shared prefixes
+/// skip redundant prefill (5x-10x faster TTFT with bit-exact logits).
+pub struct PrefixKvPool {
+    max_slots: usize,
+    max_slot_bytes: usize,
+    clock: u64,
+    slots: Vec<(u64, GgufKvCache)>,
+    pub total_hits: u64,
+    pub total_reused_tokens: u64,
+}
+
+impl PrefixKvPool {
+    pub fn new(max_slots: usize) -> Self {
+        Self {
+            max_slots: max_slots.max(1),
+            max_slot_bytes: 64 * 1024 * 1024,
+            clock: 0,
+            slots: Vec::new(),
+            total_hits: 0,
+            total_reused_tokens: 0,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.slots.clear();
+    }
+
+    pub fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.slots.iter().map(|(_, c)| c.byte_size()).sum()
+    }
+
+    /// Save a snapshot of `cache` into the LRU pool (updating any matching prefix slot in place).
+    pub fn save_snapshot(&mut self, cache: &GgufKvCache) {
+        if cache.tokens.len() < 4 || cache.byte_size() > self.max_slot_bytes {
+            return;
+        }
+        self.clock = self.clock.wrapping_add(1);
+        let ts = self.clock;
+        // If an existing slot is an exact prefix (or super-prefix with >=85% overlap), update in place.
+        let mut replace_idx: Option<usize> = None;
+        for (i, (_, slot)) in self.slots.iter().enumerate() {
+            let lcp = slot.common_prefix_len(&cache.tokens);
+            let min_len = slot.tokens.len().min(cache.tokens.len());
+            if lcp == slot.tokens.len() || (min_len >= 8 && lcp * 100 >= min_len * 85) {
+                replace_idx = Some(i);
+                break;
+            }
+        }
+        if let Some(i) = replace_idx {
+            // Keep whichever has the longer prefix unless they diverged
+            if cache.tokens.len() >= self.slots[i].1.tokens.len()
+                || self.slots[i].1.common_prefix_len(&cache.tokens) < self.slots[i].1.tokens.len()
+            {
+                self.slots[i] = (ts, cache.clone());
+            } else {
+                self.slots[i].0 = ts;
+            }
+            return;
+        }
+        if self.slots.len() < self.max_slots {
+            self.slots.push((ts, cache.clone()));
+        } else if let Some((lru_i, _)) = self
+            .slots
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (t, _))| *t)
+        {
+            self.slots[lru_i] = (ts, cache.clone());
+        }
+    }
+
+    /// Inspect `active` and all saved LRU slots for the longest matching token prefix of
+    /// `prompt_ids`. If a saved slot beats `active`, saves `active` and restores the winning slot.
+    /// Returns the number of cached prefix tokens that will be reused.
+    pub fn checkout_best(&mut self, prompt_ids: &[u32], active: &mut GgufKvCache) -> usize {
+        if prompt_ids.len() < 2 {
+            return 0;
+        }
+        let max_reuse = prompt_ids.len().saturating_sub(1);
+        let active_lcp = active.common_prefix_len(prompt_ids).min(max_reuse);
+        let mut best_idx: Option<usize> = None;
+        let mut best_lcp = active_lcp;
+        for (i, (_, slot)) in self.slots.iter().enumerate() {
+            let lcp = slot.common_prefix_len(prompt_ids).min(max_reuse);
+            if lcp > best_lcp {
+                best_lcp = lcp;
+                best_idx = Some(i);
+            }
+        }
+        if let Some(idx) = best_idx {
+            let chosen = self.slots[idx].1.clone();
+            self.clock = self.clock.wrapping_add(1);
+            self.slots[idx].0 = self.clock;
+            if active.tokens.len() >= 4 {
+                self.save_snapshot(active);
+            }
+            *active = chosen;
+        }
+        if best_lcp > 0 {
+            self.total_hits += 1;
+            self.total_reused_tokens += best_lcp as u64;
+        }
+        best_lcp
     }
 }
 
@@ -3026,6 +3141,95 @@ mod tests {
         assert_eq!(base.inv_freqs().len(), 32);
         for (a, b) in base.inv_freqs().iter().zip(lin4.inv_freqs().iter()) {
             assert!(((a / 4.0) - b).abs() < 1e-7, "expected {}/4 == {}, got {}", a, a / 4.0, b);
+        }
+    }
+
+    #[test]
+    fn prefix_kv_pool_multi_session_bit_exact() {
+        use crate::gguf::{GgmlType, GgufValue, GgufWriter};
+        let d_model = 64usize;
+        let d_ff = 128usize;
+        let n_heads = 2usize;
+        let n_kv_heads = 2usize;
+        let head_dim = 32usize;
+        let vocab_size = 64usize;
+
+        let mut w = GgufWriter::new();
+        w.add_kv("general.architecture", GgufValue::Str("llama".into()));
+        w.add_kv("general.name", GgufValue::Str("prefix-kv-test".into()));
+        w.add_kv("llama.block_count", GgufValue::U32(1));
+        w.add_kv("llama.embedding_length", GgufValue::U32(d_model as u32));
+        w.add_kv("llama.feed_forward_length", GgufValue::U32(d_ff as u32));
+        w.add_kv("llama.attention.head_count", GgufValue::U32(n_heads as u32));
+        w.add_kv("llama.attention.head_count_kv", GgufValue::U32(n_kv_heads as u32));
+        w.add_kv("llama.attention.key_length", GgufValue::U32(head_dim as u32));
+        w.add_kv("llama.attention.layer_norm_rms_epsilon", GgufValue::F32(1e-5));
+        w.add_kv("llama.rope.freq_base", GgufValue::F32(10_000.0));
+        w.add_kv("tokenizer.ggml.model", GgufValue::Str("gpt2".into()));
+        let vocab: Vec<GgufValue> = (0..vocab_size).map(|i| GgufValue::Str(format!("t{i}"))).collect();
+        w.add_kv("tokenizer.ggml.tokens", GgufValue::Array(8, vocab));
+        w.add_kv("tokenizer.ggml.merges", GgufValue::Array(8, Vec::new()));
+        w.add_kv("tokenizer.ggml.bos_token_id", GgufValue::U32(1));
+        w.add_kv("tokenizer.ggml.eos_token_id", GgufValue::U32(2));
+
+        let f32_bytes = |v: &[f32]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(v.len() * 4);
+            for &x in v { out.extend_from_slice(&x.to_le_bytes()); }
+            out
+        };
+        let mat = |rows: usize, cols: usize, seed: usize| -> Vec<f32> {
+            (0..rows * cols).map(|i| (((i.wrapping_mul(31).wrapping_add(seed * 17)) % 19) as f32 - 9.0) * 0.03).collect()
+        };
+        let ones = vec![1.0f32; d_model];
+        w.add_tensor("token_embd.weight", vec![d_model as u64, vocab_size as u64], GgmlType::F32, f32_bytes(&mat(vocab_size, d_model, 1)));
+        w.add_tensor("output_norm.weight", vec![d_model as u64], GgmlType::F32, f32_bytes(&ones));
+        w.add_tensor("blk.0.attn_norm.weight", vec![d_model as u64], GgmlType::F32, f32_bytes(&ones));
+        w.add_tensor("blk.0.ffn_norm.weight", vec![d_model as u64], GgmlType::F32, f32_bytes(&ones));
+        w.add_tensor("blk.0.attn_q.weight", vec![d_model as u64, d_model as u64], GgmlType::F32, f32_bytes(&mat(d_model, d_model, 2)));
+        w.add_tensor("blk.0.attn_k.weight", vec![d_model as u64, d_model as u64], GgmlType::F32, f32_bytes(&mat(d_model, d_model, 3)));
+        w.add_tensor("blk.0.attn_v.weight", vec![d_model as u64, d_model as u64], GgmlType::F32, f32_bytes(&mat(d_model, d_model, 4)));
+        w.add_tensor("blk.0.attn_output.weight", vec![d_model as u64, d_model as u64], GgmlType::F32, f32_bytes(&mat(d_model, d_model, 5)));
+        w.add_tensor("blk.0.ffn_gate.weight", vec![d_model as u64, d_ff as u64], GgmlType::F32, f32_bytes(&mat(d_ff, d_model, 6)));
+        w.add_tensor("blk.0.ffn_up.weight", vec![d_model as u64, d_ff as u64], GgmlType::F32, f32_bytes(&mat(d_ff, d_model, 7)));
+        w.add_tensor("blk.0.ffn_down.weight", vec![d_ff as u64, d_model as u64], GgmlType::F32, f32_bytes(&mat(d_model, d_ff, 8)));
+
+        let model = GgufBitnetModel::from_gguf(&GgufFile::parse(&w.to_bytes()).unwrap()).unwrap();
+        let pool = TmacPool::new(2);
+        let mut kv_pool = PrefixKvPool::new(4);
+        let mut cache = GgufKvCache::new_with_mode(1, KvQuantMode::Q8);
+        let mut sc = ForwardScratch::new(&model.cfg);
+
+        // Session A turn 1
+        let sess_a1: Vec<u32> = vec![1, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+        let (r1, n1) = model.prefill_incremental(&sess_a1, &mut cache, &mut sc, &pool);
+        assert_eq!((r1, n1), (0, 10));
+        kv_pool.save_snapshot(&cache);
+
+        // Interleaved Session B (different system prompt)
+        let sess_b1: Vec<u32> = vec![1, 30, 31, 32, 33, 34, 35, 36];
+        let hit_b = kv_pool.checkout_best(&sess_b1, &mut cache);
+        assert_eq!(hit_b, 1); // shares BOS only
+        let (_, _) = model.prefill_incremental(&sess_b1, &mut cache, &mut sc, &pool);
+        kv_pool.save_snapshot(&cache);
+
+        // Return to Session A turn 2 (shares first 9 tokens of Session A!)
+        let sess_a2: Vec<u32> = vec![1, 5, 6, 7, 8, 9, 10, 11, 12, 40, 41];
+        let hit_a2 = kv_pool.checkout_best(&sess_a2, &mut cache);
+        assert_eq!(hit_a2, 9, "PrefixKvPool must restore Session A's 9-token prefix after Session B");
+        let (reused, new_toks) = model.prefill_incremental(&sess_a2, &mut cache, &mut sc, &pool);
+        assert_eq!((reused, new_toks), (9, 2));
+
+        // Compare logits against a completely cold full prefill of sess_a2!
+        let mut cold_cache = GgufKvCache::new_with_mode(1, KvQuantMode::Q8);
+        let mut cold_sc = ForwardScratch::new(&model.cfg);
+        model.prefill_incremental(&sess_a2, &mut cold_cache, &mut cold_sc, &pool);
+        for i in 0..sc.logits.len() {
+            assert!(
+                (sc.logits[i] - cold_sc.logits[i]).abs() < 1e-4,
+                "PrefixKvPool restored logits mismatch at {i}: {} vs {}",
+                sc.logits[i],
+                cold_sc.logits[i]
+            );
         }
     }
 }

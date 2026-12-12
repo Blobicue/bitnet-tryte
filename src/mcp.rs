@@ -201,14 +201,16 @@ fn tool_text_result(text: &str, is_error: bool) -> String {
 }
 
 fn tools_list_json() -> &'static str {
-    r#"{"tools":[
-{"name":"rag_search","description":"Search a signed .tchain Knowledge Vault or local folder/file using zero-dep hybrid IDF + dense retrieval with [file:Lstart-Lend] citations.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Natural language search query"},"vault":{"type":"string","description":"Optional path to a .tchain RAG Vault file"},"path":{"type":"string","description":"Optional local folder or file path to search if no vault is specified"},"top_k":{"type":"integer","description":"Number of citations to return (default 4)"},"dense":{"type":"boolean","description":"Use neural dense embeddings in addition to lexical IDF (default false for instant lookup, true when model embedding is desired)"}},"required":["query"]}},
-{"name":"verify_tchain","description":"Cryptographically audit a .tchain Model Blockchain or Knowledge Vault (SHA-256, PoW, Merkle roots, Ed25519 signatures).","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to the .tchain file"}},"required":["path"]}},
-{"name":"vision_describe","description":"Describe or answer a question about a local JPEG, PNG, BMP, or PPM image using zero-crate SigLIP + SmolVLM.","inputSchema":{"type":"object","properties":{"image_path":{"type":"string","description":"Path to local image file (.jpg, .png, .bmp, .ppm)"},"question":{"type":"string","description":"Question about the image (default: Describe this image concisely.)"},"max_tokens":{"type":"integer","description":"Maximum tokens to generate (default 96)"}},"required":["image_path"]}},
-{"name":"transcribe_wav","description":"Transcribe a local .wav speech audio file to text using zero-crate Whisper-Tiny (ggml-tiny.en-q8_0.bin).","inputSchema":{"type":"object","properties":{"wav_path":{"type":"string","description":"Path to local .wav file"}},"required":["wav_path"]}},
-{"name":"search_workspace","description":"Read-only local workspace exploration: list_files, read_file, or search_text.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["list_files","read_file","search_text"],"description":"Workspace action"},"path":{"type":"string","description":"Relative file or folder path (for list_files / read_file)"},"query":{"type":"string","description":"Substring to search for (for search_text)"},"start_line":{"type":"integer","description":"1-based start line for read_file"},"end_line":{"type":"integer","description":"1-based end line for read_file"}},"required":["action"]}},
-{"name":"calc","description":"Evaluate an exact arithmetic expression (+ - * / ^ parentheses) in pure Rust.","inputSchema":{"type":"object","properties":{"expression":{"type":"string","description":"Arithmetic expression, e.g. (42 * 17) + 19"}},"required":["expression"]}}
-]}"#
+    concat!(
+        r#"{"tools":["#,
+        r#"{"name":"rag_search","description":"Search a signed .tchain Knowledge Vault or local folder/file using zero-dep hybrid IDF + dense retrieval with [file:Lstart-Lend] citations.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Natural language search query"},"vault":{"type":"string","description":"Optional path to a .tchain RAG Vault file"},"path":{"type":"string","description":"Optional local folder or file path to search if no vault is specified"},"top_k":{"type":"integer","description":"Number of citations to return (default 4)"},"dense":{"type":"boolean","description":"Use neural dense embeddings in addition to lexical IDF (default false for instant lookup, true when model embedding is desired)"}},"required":["query"]}},"#,
+        r#"{"name":"verify_tchain","description":"Cryptographically audit a .tchain Model Blockchain or Knowledge Vault (SHA-256, PoW, Merkle roots, Ed25519 signatures).","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to the .tchain file"}},"required":["path"]}},"#,
+        r#"{"name":"vision_describe","description":"Describe or answer a question about a local JPEG, PNG, BMP, or PPM image using zero-crate SigLIP + SmolVLM.","inputSchema":{"type":"object","properties":{"image_path":{"type":"string","description":"Path to local image file (.jpg, .png, .bmp, .ppm)"},"question":{"type":"string","description":"Question about the image (default: Describe this image concisely.)"},"max_tokens":{"type":"integer","description":"Maximum tokens to generate (default 96)"}},"required":["image_path"]}},"#,
+        r#"{"name":"transcribe_wav","description":"Transcribe a local .wav speech audio file to text using zero-crate Whisper-Tiny (ggml-tiny.en-q8_0.bin).","inputSchema":{"type":"object","properties":{"wav_path":{"type":"string","description":"Path to local .wav file"}},"required":["wav_path"]}},"#,
+        r#"{"name":"search_workspace","description":"Read-only local workspace exploration: list_files, read_file, or search_text.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["list_files","read_file","search_text"],"description":"Workspace action"},"path":{"type":"string","description":"Relative file or folder path (for list_files / read_file)"},"query":{"type":"string","description":"Substring to search for (for search_text)"},"start_line":{"type":"integer","description":"1-based start line for read_file"},"end_line":{"type":"integer","description":"1-based end line for read_file"}},"required":["action"]}},"#,
+        r#"{"name":"calc","description":"Evaluate an exact arithmetic expression (+ - * / ^ parentheses) in pure Rust.","inputSchema":{"type":"object","properties":{"expression":{"type":"string","description":"Arithmetic expression, e.g. (42 * 17) + 19"}},"required":["expression"]}}"#,
+        r#"]}"#
+    )
 }
 
 fn dispatch_tool_call(name: &str, args: &JsonValue, ctx: &mut McpContext) -> Result<String, String> {
@@ -606,6 +608,183 @@ pub fn run_mcp_stdio(ctx: &mut McpContext) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Crate JSON-RPC 2.0 Stdio MCP Client (v0.22.0)
+// ---------------------------------------------------------------------------
+// Allows `bitnet-tryte agent --mcp-server "<cmd> [args...]"` to connect to ANY
+// external MCP server, discover its tools (`tools/list`), and invoke them (`tools/call`).
+
+#[derive(Debug, Clone)]
+pub struct McpRemoteTool {
+    pub name: String,
+    pub description: String,
+}
+
+pub struct McpClient {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    stdout: BufReader<std::process::ChildStdout>,
+    next_id: u64,
+    pub server_name: String,
+    pub tools: Vec<McpRemoteTool>,
+}
+
+impl McpClient {
+    pub fn connect(cmd_line: &str) -> Result<Self, String> {
+        let parts: Vec<&str> = cmd_line.split_whitespace().collect();
+        if parts.is_empty() {
+            return Err("empty --mcp-server command".into());
+        }
+        let mut child = std::process::Command::new(parts[0])
+            .args(&parts[1..])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("failed to spawn MCP server '{}': {e}", parts[0]))?;
+        let stdin = child.stdin.take().ok_or_else(|| "MCP child stdin unavailable".to_string())?;
+        let stdout = BufReader::new(
+            child.stdout.take().ok_or_else(|| "MCP child stdout unavailable".to_string())?,
+        );
+        let mut client = Self {
+            child,
+            stdin,
+            stdout,
+            next_id: 1,
+            server_name: parts[0].to_string(),
+            tools: Vec::new(),
+        };
+        let init_res = client.request(
+            "initialize",
+            r#"{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"bitnet-tryte-agent","version":"0.22.0"}}"#,
+        )?;
+        if let Some(sn) = init_res
+            .get("serverInfo")
+            .and_then(|s| s.get("name"))
+            .and_then(|n| n.as_str())
+        {
+            client.server_name = sn.to_string();
+        }
+        client.notify("notifications/initialized", "{}")?;
+        client.tools = client.fetch_tools()?;
+        Ok(client)
+    }
+
+    fn notify(&mut self, method: &str, params_json: &str) -> Result<(), String> {
+        let msg = format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":{},\"params\":{params_json}}}\n",
+            json_escape(method)
+        );
+        self.stdin
+            .write_all(msg.as_bytes())
+            .and_then(|_| self.stdin.flush())
+            .map_err(|e| format!("MCP notify write failed: {e}"))
+    }
+
+    fn request(&mut self, method: &str, params_json: &str) -> Result<JsonValue, String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let msg = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":{},\"params\":{params_json}}}\n",
+            json_escape(method)
+        );
+        self.stdin
+            .write_all(msg.as_bytes())
+            .and_then(|_| self.stdin.flush())
+            .map_err(|e| format!("MCP request write failed: {e}"))?;
+
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = self
+                .stdout
+                .read_line(&mut line)
+                .map_err(|e| format!("MCP stdout read failed: {e}"))?;
+            if n == 0 {
+                return Err("MCP server closed stdout unexpectedly".into());
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let body = if let Some(rest) = trimmed
+                .strip_prefix("Content-Length:")
+                .or_else(|| trimmed.strip_prefix("content-length:"))
+            {
+                let clen: usize = rest.trim().parse().unwrap_or(0);
+                loop {
+                    line.clear();
+                    let hn = self.stdout.read_line(&mut line).map_err(|e| e.to_string())?;
+                    if hn == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let mut buf = vec![0u8; clen];
+                self.stdout.read_exact(&mut buf).map_err(|e| e.to_string())?;
+                String::from_utf8_lossy(&buf).into_owned()
+            } else {
+                trimmed.to_string()
+            };
+            let v = parse_json(&body).map_err(|e| format!("invalid JSON from MCP server: {e}"))?;
+            if let Some(err) = v.get("error") {
+                let emsg = err.get("message").and_then(|m| m.as_str()).unwrap_or("MCP error");
+                return Err(format!("MCP error: {emsg}"));
+            }
+            if let Some(res) = v.get("result") {
+                return Ok(res.clone());
+            }
+        }
+    }
+
+    fn fetch_tools(&mut self) -> Result<Vec<McpRemoteTool>, String> {
+        let res = self.request("tools/list", "{}")?;
+        let mut out = Vec::new();
+        if let Some(arr) = res.get("tools").and_then(|t| t.as_array()) {
+            for item in arr {
+                if let Some(name) = item.get("name").and_then(|n| n.as_str()) {
+                    let desc = item
+                        .get("description")
+                        .and_then(|d| d.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    out.push(McpRemoteTool {
+                        name: name.to_string(),
+                        description: desc,
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn call_tool(&mut self, name: &str, args_json: &str) -> Result<String, String> {
+        let clean_args = if args_json.trim().is_empty() { "{}" } else { args_json.trim() };
+        let params = format!("{{\"name\":{},\"arguments\":{clean_args}}}", json_escape(name));
+        let res = self.request("tools/call", &params)?;
+        let mut texts = Vec::new();
+        if let Some(arr) = res.get("content").and_then(|c| c.as_array()) {
+            for item in arr {
+                if let Some(t) = item.get("text").and_then(|s| s.as_str()) {
+                    texts.push(t.to_string());
+                }
+            }
+        }
+        let joined = texts.join("\n");
+        if res.get("isError").and_then(|b| b.as_bool()).unwrap_or(false) {
+            Err(joined)
+        } else {
+            Ok(joined)
+        }
+    }
+}
+
+impl Drop for McpClient {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 #[cfg(test)]

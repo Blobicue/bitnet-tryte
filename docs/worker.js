@@ -2,6 +2,7 @@
 'use strict';
 
 importScripts('./webgpu_llm.js');
+importScripts('./multicore_wasm_llm.js');
 
 const PRESETS = {
   'smolvlm-256m': {
@@ -185,8 +186,10 @@ const td = new TextDecoder();
 const te = new TextEncoder();
 
 let wasm = null;
+let wasmModule = null;
 let gpuProbe = null;
 let gpuEngine = null;
+let mtEngine = null;
 let activeBackend = 'wasm';
 let activeModelId = null;
 let activeModelLabel = null;
@@ -288,6 +291,10 @@ function unloadAll() {
     gpuEngine.destroy();
     gpuEngine = null;
   }
+  if (mtEngine) {
+    mtEngine.dispose();
+    mtEngine = null;
+  }
   if (gpuVision) {
     gpuVision.destroy();
     gpuVision = null;
@@ -302,12 +309,20 @@ async function initWasm() {
   let inst;
   if (WebAssembly.instantiateStreaming) {
     try {
-      inst = (await WebAssembly.instantiateStreaming(resp.clone(), {})).instance;
+      const out = await WebAssembly.instantiateStreaming(resp.clone(), {});
+      wasmModule = out.module;
+      inst = out.instance;
     } catch (_) {
-      inst = (await WebAssembly.instantiate(await resp.arrayBuffer(), {})).instance;
+      const buf = await resp.arrayBuffer();
+      const out = await WebAssembly.instantiate(buf, {});
+      wasmModule = out.module;
+      inst = out.instance;
     }
   } else {
-    inst = (await WebAssembly.instantiate(await resp.arrayBuffer(), {})).instance;
+    const buf = await resp.arrayBuffer();
+    const out = await WebAssembly.instantiate(buf, {});
+    wasmModule = out.module;
+    inst = out.instance;
   }
   wasm = inst.exports;
   wasm.wasm_info();
@@ -330,7 +345,7 @@ async function initWasm() {
 
 async function loadRawBytesWithStreaming(rawBytes, enginePref) {
   const pref = enginePref || 'auto';
-  const wantGpu = (pref === 'webgpu' || pref === 'webgpu-q4' || pref === 'webgpu-q8' || pref === 'webgpu-f32kv') || (pref !== 'wasm' && gpuProbe && gpuProbe.available);
+  const wantGpu = (pref === 'webgpu' || pref === 'webgpu-q4' || pref === 'webgpu-q8' || pref === 'webgpu-f32kv') || (pref !== 'wasm' && pref !== 'wasm-mt' && gpuProbe && gpuProbe.available);
   const quantMode = pref === 'webgpu-q8' ? 'q8' : 'q4';
   const kvMode = pref === 'webgpu-f32kv' ? 'f32' : 'q8';
   if (wantGpu && gpuProbe && gpuProbe.available && wasm.wasm_stream_open_header) {
@@ -381,6 +396,53 @@ async function loadRawBytesWithStreaming(rawBytes, enginePref) {
         gpuEngine = null;
       }
       if (pref.startsWith('webgpu')) throw err;
+    }
+  }
+  const wantMt = (pref === 'wasm-mt' || (pref === 'auto' && (!gpuProbe || !gpuProbe.available))) && self.MultiCoreWasmLlmEngine && self.MultiCoreWasmLlmEngine.isSupported() && wasmModule && wasm.wasm_stream_open_header;
+  if (wantMt) {
+    try {
+      const hdrLen = Math.min(rawBytes.byteLength, 24 * 1024 * 1024);
+      withWasmBytes(rawBytes.subarray(0, hdrLen), (p, n) => wasm.wasm_stream_open_header(p, n));
+      const meta = readResultJson();
+      if (meta.error) throw new Error(meta.error);
+      mtEngine = new self.MultiCoreWasmLlmEngine();
+      const mtStats = await mtEngine.loadFromStream(wasm, wasmModule, rawBytes, meta, (msgText) => {
+        self.postMessage({ type: 'progress', stage: 'loading', pct: 50, loaded: 0, total: 0, message: msgText });
+      });
+      activeBackend = 'wasm-mt';
+      return {
+        res: {
+          loaded: true,
+          arch: meta.arch,
+          name: meta.name,
+          layers: meta.n_layers,
+          d_model: meta.d_model,
+          n_heads: meta.n_heads,
+          n_kv_heads: meta.n_kv_heads,
+          d_ff: meta.d_ff,
+          vocab_size: meta.vocab_size,
+          tmac_kb: Math.round(mtStats.shardMB * 1024),
+          emb_kb: 0,
+          streamed: true,
+        },
+        backendInfo: {
+          backend: 'wasm-mt',
+          threads: mtStats.threads,
+          vramBytes: Math.round(mtStats.shardMB * 1048576),
+          maxSeq: mtEngine.maxSeq,
+          quantLabel: `SAB ${mtStats.threads}T Q8_32`,
+          kvLabel: 'F32',
+          streamLoaded: true,
+          adapterName: `${mtStats.threads}-Core WASM simd128 (SharedArrayBuffer)`,
+          fallbackReason: '',
+        },
+      };
+    } catch (err) {
+      if (mtEngine) {
+        mtEngine.dispose();
+        mtEngine = null;
+      }
+      if (pref === 'wasm-mt') throw err;
     }
   }
   const loadIntoWasm = () => {
@@ -905,6 +967,93 @@ function startChatWasm(msg, payloadBytes) {
   setTimeout(stepOnce, 0);
 }
 
+async function startChatMultiCoreWasm(msg, payloadBytes) {
+  const nIds = withWasmBytes(payloadBytes, (p, n) => wasm.wasm_tok_encode_turns(p, n));
+  if (!nIds) {
+    generating = false;
+    self.postMessage({ type: 'error', error: 'Tokenizer not loaded' });
+    return;
+  }
+  const idPtr = wasm.wasm_gpu_u32_ptr() >>> 0;
+  const promptIds = Array.from(new Uint32Array(wasm.memory.buffer, idPtr, nIds));
+  const temp = Math.max(0.0, msg.temp ?? 0.2);
+  const maxTokens = Math.min(512, Math.max(1, msg.maxTokens || 128));
+  let rng = BigInt(Math.max(1, msg.seed || 42));
+
+  const tPre = performance.now();
+  const pre = mtEngine.prefillIncremental(promptIds);
+  const prefillMs = performance.now() - tPre;
+  const recent = promptIds.slice();
+  let pos = promptIds.length;
+
+  let sampled = self.sampleTokenJs(pre.logits, recent, temp, 40, 0.9, 1.1, rng);
+  rng = sampled.rng;
+  let nextTok = sampled.token;
+  wasm.wasm_tok_decode_one(nextTok);
+  let dec = readResultJson();
+
+  const kvBytes = mtEngine.kvLength() * mtEngine.meta.n_layers * mtEngine.meta.n_kv_heads * mtEngine.meta.head_dim * 8;
+  self.postMessage({
+    type: 'prefill',
+    prompt_tokens: promptIds.length,
+    kv_reused: pre.reused,
+    new_prefill: pre.prefilled,
+    kv_bytes: kvBytes,
+    done: !!dec.stop,
+    prefillMs,
+    backend: 'wasm-mt',
+  });
+  if (dec.stop) {
+    generating = false;
+    self.postMessage({ type: 'done', generated: 0, decodeMs: 0, decodeTps: 0, kvBytes, stopped: false, backend: 'wasm-mt' });
+    return;
+  }
+
+  const tDec = performance.now();
+  let generated = 0;
+  while (!abortRequested && generated < maxTokens) {
+    if (dec.stop) break;
+    recent.push(nextTok);
+    generated += 1;
+    const decodeMs = performance.now() - tDec;
+    const decodeTps = generated > 1 ? ((generated - 1) / Math.max(decodeMs / 1000, 1e-6)) : 0;
+    const curKv = mtEngine.kvLength() * mtEngine.meta.n_layers * mtEngine.meta.n_kv_heads * mtEngine.meta.head_dim * 8;
+    self.postMessage({
+      type: 'token',
+      token: dec.token,
+      generated,
+      decodeTps,
+      kvBytes: curKv,
+      backend: 'wasm-mt',
+    });
+    if (generated >= maxTokens || pos >= mtEngine.maxSeq) break;
+    const logits = mtEngine.forwardToken(nextTok, pos, true);
+    pos += 1;
+    sampled = self.sampleTokenJs(logits, recent, temp, 40, 0.9, 1.1, rng);
+    rng = sampled.rng;
+    nextTok = sampled.token;
+    wasm.wasm_tok_decode_one(nextTok);
+    dec = readResultJson();
+    await new Promise((r) => setTimeout(r, 0));
+  }
+
+  generating = false;
+  const decodeMs = performance.now() - tDec;
+  const decodeTps = generated > 1
+    ? ((generated - 1) / Math.max(decodeMs / 1000, 1e-6))
+    : (generated / Math.max(decodeMs / 1000, 1e-6));
+  const finalKv = mtEngine.kvLength() * mtEngine.meta.n_layers * mtEngine.meta.n_kv_heads * mtEngine.meta.head_dim * 8;
+  self.postMessage({
+    type: 'done',
+    generated,
+    decodeMs,
+    decodeTps,
+    kvBytes: finalKv,
+    stopped: abortRequested,
+    backend: 'wasm-mt',
+  });
+}
+
 async function startChat(msg) {
   if (!wasm) {
     self.postMessage({ type: 'error', error: 'WASM not initialized' });
@@ -923,6 +1072,8 @@ async function startChat(msg) {
 
   if (activeBackend === 'webgpu' && gpuEngine) {
     await startChatWebGpu(msg, payloadBytes);
+  } else if (activeBackend === 'wasm-mt' && mtEngine) {
+    await startChatMultiCoreWasm(msg, payloadBytes);
   } else {
     startChatWasm(msg, payloadBytes);
   }
@@ -1313,6 +1464,7 @@ self.onmessage = async (ev) => {
     } else if (msg.type === 'reset') {
       abortRequested = true;
       if (gpuEngine) gpuEngine.resetKv();
+      if (mtEngine) mtEngine.resetKv();
       if (wasm) wasm.wasm_chat_reset();
       self.postMessage({ type: 'reset_ok' });
     } else if (msg.type === 'clear_cache') {

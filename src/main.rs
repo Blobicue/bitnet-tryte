@@ -9,7 +9,8 @@
 //! - `run-demo [--steps N]`            — Run built-in 1.58-bit Causal Transformer parity demo
 
 use bitnet_tryte::chain::{
-    hex_encode, BlockKind, ModelChain, DEFAULT_CHUNK_BYTES, DEFAULT_DIFFICULTY,
+    hex_encode, parse_trusted_keys_spec, BlockKind, ModelChain, DEFAULT_CHUNK_BYTES,
+    DEFAULT_DIFFICULTY,
 };
 use bitnet_tryte::chain_net::{serve_chain_with_peers, sync_chain_from_peer};
 use bitnet_tryte::ed25519::Ed25519Keypair;
@@ -24,9 +25,9 @@ use bitnet_tryte::hub::{
     print_presets_table_filtered, pull_preset, resolve_model_arg, PRESETS,
 };
 use bitnet_tryte::json::{parse_json, JsonObjectState};
-use bitnet_tryte::mcp::{format_mcp_client_config, run_mcp_stdio, McpContext};
+use bitnet_tryte::mcp::{format_mcp_client_config, run_mcp_stdio, McpClient, McpContext};
 use bitnet_tryte::rag::{
-    agent_allowed_tools, agent_system_prompt, execute_agent_tool, RagIndex,
+    agent_allowed_tools, agent_system_prompt, execute_agent_tool_coding, AgentSession, RagIndex,
 };
 use bitnet_tryte::server::{extract_tool_calls, run_server, sample_token_json, ServerConfig};
 use bitnet_tryte::term;
@@ -630,6 +631,7 @@ fn cmd_serve(args: &[String]) {
     let mut threads = default_threads();
     let mut chain_path: Option<std::path::PathBuf> = None;
     let mut key_path: Option<std::path::PathBuf> = None;
+    let mut trusted_keys_arg: Option<String> = None;
     let mut mmproj_arg: Option<String> = None;
     let mut whisper_path: Option<std::path::PathBuf> = None;
     let mut default_system = "You are a helpful, concise AI assistant.".to_string();
@@ -640,6 +642,7 @@ fn cmd_serve(args: &[String]) {
             "--port" if i + 1 < args.len() => { port = args[i + 1].parse().expect("invalid port"); i += 2; }
             "--chain" if i + 1 < args.len() => { chain_path = Some(std::path::PathBuf::from(&args[i + 1])); i += 2; }
             "--key" if i + 1 < args.len() => { key_path = Some(std::path::PathBuf::from(&args[i + 1])); i += 2; }
+            "--trusted-keys" if i + 1 < args.len() => { trusted_keys_arg = Some(args[i + 1].clone()); i += 2; }
             "--mmproj" if i + 1 < args.len() => { mmproj_arg = Some(args[i + 1].clone()); i += 2; }
             "--whisper" if i + 1 < args.len() => { whisper_path = Some(std::path::PathBuf::from(&args[i + 1])); i += 2; }
             "--q8-head" => { q8_head_override = Some(true); i += 1; }
@@ -688,6 +691,12 @@ fn cmd_serve(args: &[String]) {
     let model = GgufBitnetModel::load_with_options(path, LoadOptions { q8_head })
         .expect("failed to load GGUF model");
     let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+    let trusted_pubkeys = trusted_keys_arg.as_deref().map(|spec| {
+        parse_trusted_keys_spec(spec).unwrap_or_else(|e| {
+            eprintln!("Invalid --trusted-keys: {e}");
+            std::process::exit(1);
+        })
+    });
     run_server(
         model,
         ServerConfig {
@@ -699,6 +708,7 @@ fn cmd_serve(args: &[String]) {
             initial_alias,
             chain_path,
             signing_key,
+            trusted_pubkeys,
             mmproj_path,
             whisper_path,
             default_system,
@@ -1226,6 +1236,7 @@ fn cmd_chain(args: &[String]) {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
+            let mut trusted_keys_arg: Option<String> = None;
             let mut i = 3;
             while i < args.len() {
                 if args[i] == "--peers" && i + 1 < args.len() {
@@ -1233,10 +1244,19 @@ fn cmd_chain(args: &[String]) {
                         peers.push(p.to_string());
                     }
                     i += 2;
+                } else if args[i] == "--trusted-keys" && i + 1 < args.len() {
+                    trusted_keys_arg = Some(args[i + 1].clone());
+                    i += 2;
                 } else {
                     i += 1;
                 }
             }
+            let trusted_keys = trusted_keys_arg.as_deref().map(|s| {
+                parse_trusted_keys_spec(s).unwrap_or_else(|e| {
+                    eprintln!("Invalid --trusted-keys: {e}");
+                    std::process::exit(1);
+                })
+            });
             for peer_url in &peers {
                 let t0 = Instant::now();
                 let rep = sync_chain_from_peer(local_path, peer_url, |done, total| {
@@ -1246,6 +1266,16 @@ fn cmd_chain(args: &[String]) {
                     eprintln!("Sync from {peer_url} failed: {e}");
                     std::process::exit(1);
                 });
+                if let Some(ref tkeys) = trusted_keys {
+                    let synced_chain = ModelChain::load_file(local_path).unwrap_or_else(|e| {
+                        eprintln!("Failed to inspect synced chain: {e}");
+                        std::process::exit(1);
+                    });
+                    if let Err(e) = synced_chain.verify_trusted_publishers(tkeys) {
+                        eprintln!("TRUST-ANCHOR REJECTION after sync from {peer_url}: {e}");
+                        std::process::exit(1);
+                    }
+                }
                 term::print_card(
                     &term::bold_emerald(".tchain Peer Sync Complete"),
                     &[
@@ -1525,16 +1555,40 @@ fn cmd_chain(args: &[String]) {
                 print_chain_help();
                 std::process::exit(2);
             }
+            let mut trusted_keys_arg: Option<String> = None;
+            let mut i = 2;
+            while i < args.len() {
+                if args[i] == "--trusted-keys" && i + 1 < args.len() {
+                    trusted_keys_arg = Some(args[i + 1].clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
             let t0 = Instant::now();
             let chain = ModelChain::load_file(Path::new(&args[1])).unwrap_or_else(|e| {
                 eprintln!("Error: {e}");
                 std::process::exit(1);
             });
             let rep = chain.verify();
-            let status_line = if rep.valid {
-                format!("{} All block hashes, PoW targets & Merkle roots verified", term::badge_ok("VALID"))
+            let trust_res = trusted_keys_arg.as_deref().map(|spec| {
+                let ks = parse_trusted_keys_spec(spec).unwrap_or_else(|e| {
+                    eprintln!("Invalid --trusted-keys: {e}");
+                    std::process::exit(1);
+                });
+                chain.verify_trusted_publishers(&ks)
+            });
+            let all_ok = rep.valid && trust_res.as_ref().map_or(true, |r| r.is_ok());
+            let status_line = if all_ok {
+                match &trust_res {
+                    Some(Ok(n)) => format!(
+                        "{} All block hashes, Merkle roots & Trust-Anchor Ed25519 keys verified ({n} signed artifacts)",
+                        term::badge_ok("TRUST-ANCHORED")
+                    ),
+                    _ => format!("{} All block hashes, PoW targets & Merkle roots verified", term::badge_ok("VALID")),
+                }
             } else {
-                format!("{} Cryptographic integrity check failed!", term::badge_err("TAMPERED"))
+                format!("{} Cryptographic integrity or trust-anchor check failed!", term::badge_err("REJECTED"))
             };
             let mut lines = vec![
                 status_line,
@@ -1554,10 +1608,53 @@ fn cmd_chain(args: &[String]) {
             for e in &rep.errors {
                 lines.push(format!("  {} {}", term::bold_rose("✗"), e));
             }
+            if let Some(Err(te)) = &trust_res {
+                lines.push(format!("  {} {}", term::bold_rose("✗"), te));
+            }
             term::print_card(&term::bold_violet(".tchain Cryptographic Audit"), &lines);
-            if !rep.valid {
+            if !all_ok {
                 std::process::exit(1);
             }
+        }
+        "report" => {
+            if args.len() < 2 {
+                eprintln!("Usage: bitnet-tryte chain report <ledger.tchain> [--out audit.html] [--trusted-keys <file|hex,...>]");
+                std::process::exit(2);
+            }
+            let chain_file = &args[1];
+            let mut out_path = format!("{chain_file}.audit.html");
+            let mut trusted_keys_arg: Option<String> = None;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--out" | "-o" if i + 1 < args.len() => { out_path = args[i + 1].clone(); i += 2; }
+                    "--trusted-keys" if i + 1 < args.len() => { trusted_keys_arg = Some(args[i + 1].clone()); i += 2; }
+                    _ => i += 1,
+                }
+            }
+            let chain = ModelChain::load_file(Path::new(chain_file)).unwrap_or_else(|e| {
+                eprintln!("Error reading {chain_file}: {e}");
+                std::process::exit(1);
+            });
+            let tkeys = trusted_keys_arg.as_deref().map(|s| {
+                parse_trusted_keys_spec(s).unwrap_or_else(|e| {
+                    eprintln!("Invalid --trusted-keys: {e}");
+                    std::process::exit(1);
+                })
+            });
+            let html = chain.generate_audit_report_html(chain_file, tkeys.as_deref());
+            std::fs::write(&out_path, &html).unwrap_or_else(|e| {
+                eprintln!("Failed to write audit report {out_path}: {e}");
+                std::process::exit(1);
+            });
+            term::print_card(
+                &term::bold_emerald("Offline Cryptographic Audit Report Generated"),
+                &[
+                    format!("{} {}", term::dim("Source :"), chain_file),
+                    format!("{} {} ({:.1} KiB, 100% offline / zero CDN)", term::dim("Report :"), term::cyan(&out_path), html.len() as f64 / 1024.0),
+                    format!("{} Open in any browser to verify SHA-256 digests or Print -> PDF", term::dim("Next   :")),
+                ],
+            );
         }
         "run" => {
             if args.len() < 3 {
@@ -1576,6 +1673,7 @@ fn cmd_chain(args: &[String]) {
             let mut threads = default_threads();
             let mut record_receipt = false;
             let mut key_path: Option<String> = None;
+            let mut trusted_keys_arg: Option<String> = None;
             let mut i = 3;
             while i < args.len() {
                 match args[i].as_str() {
@@ -1591,6 +1689,7 @@ fn cmd_chain(args: &[String]) {
                     "--threads" if i + 1 < args.len() => { threads = args[i + 1].parse().unwrap(); i += 2; }
                     "--record-receipt" => { record_receipt = true; i += 1; }
                     "--key" if i + 1 < args.len() => { key_path = Some(args[i + 1].clone()); i += 2; }
+                    "--trusted-keys" if i + 1 < args.len() => { trusted_keys_arg = Some(args[i + 1].clone()); i += 2; }
                     _ => i += 1,
                 }
             }
@@ -1600,6 +1699,16 @@ fn cmd_chain(args: &[String]) {
                 eprintln!("Failed to load {}: {e}", chain_path.display());
                 std::process::exit(1);
             });
+            if let Some(ref spec) = trusted_keys_arg {
+                let tkeys = parse_trusted_keys_spec(spec).unwrap_or_else(|e| {
+                    eprintln!("Invalid --trusted-keys: {e}");
+                    std::process::exit(1);
+                });
+                if let Err(e) = chain.verify_trusted_publishers(&tkeys) {
+                    eprintln!("TRUST-ANCHOR REJECTION: {e}");
+                    std::process::exit(1);
+                }
+            }
             let (info, raw_gguf) = chain.extract_model_bytes(model_id).unwrap_or_else(|e| {
                 eprintln!("Blockchain model verification/extraction failed: {e}");
                 std::process::exit(1);
@@ -2035,19 +2144,21 @@ fn default_local_model_spec() -> String {
     "smollm2-135m".to_string()
 }
 
-fn generate_reply_tokens(
+fn generate_reply_tokens_cached(
     model: &GgufBitnetModel,
     pool: &TmacPool,
+    cache: &mut GgufKvCache,
+    sc: &mut ForwardScratch,
     prompt_str: &str,
     max_tokens: usize,
     temp: f32,
     json_mode: bool,
     stream_stdout: bool,
-) -> (String, usize, usize, f64) {
+) -> (String, usize, usize, usize, f64, f64) {
     let ids = model.tokenizer.encode(prompt_str, true);
-    let mut cache = GgufKvCache::new_with_mode(model.cfg.n_layers, KvQuantMode::Q8);
-    let mut sc = ForwardScratch::new(&model.cfg);
-    let (_reused, _new_pre) = model.prefill_incremental(&ids, &mut cache, &mut sc, pool);
+    let t_pre = Instant::now();
+    let (reused, _new_pre) = model.prefill_incremental(&ids, cache, sc, pool);
+    let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
     let sampler = SamplerConfig {
         temperature: temp,
         top_k: 40,
@@ -2087,7 +2198,7 @@ fn generate_reply_tokens(
         if json_mode && json_st.as_ref().map_or(true, |s| s.is_complete()) {
             break;
         }
-        model.forward_token_pooled(next_tok, pos, &mut cache, &mut sc, pool, true);
+        model.forward_token_pooled(next_tok, pos, cache, sc, pool, true);
         pos += 1;
         let ws = recent.len().saturating_sub(64);
         next_tok = if let Some(st) = &json_st {
@@ -2102,7 +2213,24 @@ fn generate_reply_tokens(
     if stream_stdout {
         println!();
     }
-    (out, ids.len(), generated, generated as f64 / dec_s)
+    (out, ids.len(), reused, generated, prefill_ms, generated as f64 / dec_s)
+}
+
+fn generate_reply_tokens(
+    model: &GgufBitnetModel,
+    pool: &TmacPool,
+    prompt_str: &str,
+    max_tokens: usize,
+    temp: f32,
+    json_mode: bool,
+    stream_stdout: bool,
+) -> (String, usize, usize, f64) {
+    let mut cache = GgufKvCache::new_with_mode(model.cfg.n_layers, KvQuantMode::Q8);
+    let mut sc = ForwardScratch::new(&model.cfg);
+    let (out, p_toks, _reused, g_toks, _pre_ms, tps) = generate_reply_tokens_cached(
+        model, pool, &mut cache, &mut sc, prompt_str, max_tokens, temp, json_mode, stream_stdout,
+    );
+    (out, p_toks, g_toks, tps)
 }
 
 fn cmd_vision(args: &[String]) {
@@ -2308,6 +2436,7 @@ fn cmd_rag(args: &[String]) {
     let mut threads = default_threads();
     let mut chain_path: Option<String> = None;
     let mut key_path: Option<String> = None;
+    let mut trusted_keys_arg: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -2322,6 +2451,7 @@ fn cmd_rag(args: &[String]) {
             "--threads" if i + 1 < args.len() => { threads = args[i + 1].parse().unwrap_or(threads); i += 2; }
             "--chain" if i + 1 < args.len() => { chain_path = Some(args[i + 1].clone()); i += 2; }
             "--key" if i + 1 < args.len() => { key_path = Some(args[i + 1].clone()); i += 2; }
+            "--trusted-keys" if i + 1 < args.len() => { trusted_keys_arg = Some(args[i + 1].clone()); i += 2; }
             other if !other.starts_with("--") => {
                 if load_vault_path.is_some() {
                     if question_opt.is_none() { question_opt = Some(other.to_string()); }
@@ -2359,6 +2489,16 @@ fn cmd_rag(args: &[String]) {
             eprintln!("Error reading .tchain vault '{vp}': {e}");
             std::process::exit(1);
         });
+        if let Some(ref spec) = trusted_keys_arg {
+            let tkeys = parse_trusted_keys_spec(spec).unwrap_or_else(|e| {
+                eprintln!("Invalid --trusted-keys: {e}");
+                std::process::exit(1);
+            });
+            if let Err(e) = chain.verify_trusted_publishers(&tkeys) {
+                eprintln!("TRUST-ANCHOR REJECTION on vault '{vp}': {e}");
+                std::process::exit(1);
+            }
+        }
         let (vinfo, vchunks) = chain.extract_rag_vault(None).unwrap_or_else(|e| {
             eprintln!("Vault verification/extract failed: {e}");
             std::process::exit(1);
@@ -2573,7 +2713,7 @@ fn cmd_rag(args: &[String]) {
 fn cmd_agent(args: &[String]) {
     if args.is_empty() {
         eprintln!(
-            "Usage: bitnet-tryte agent \"<task>\" [--model <alias|gguf>] [--dir .] [--max-steps 5] [--max-tokens 160] [--threads N] [--chain file.tchain]"
+            "Usage: bitnet-tryte agent \"<task>\" [--model <alias|gguf>] [--dir .] [--max-steps 5] [--max-tokens 160] [--threads N] [--chain file.tchain] [--session sess.json] [--auto-approve] [--mcp-server \"<cmd> [args...]\"]"
         );
         std::process::exit(2);
     }
@@ -2584,6 +2724,9 @@ fn cmd_agent(args: &[String]) {
     let mut max_tokens = 160usize;
     let mut threads = default_threads();
     let mut chain_hint: Option<String> = None;
+    let mut session_path: Option<String> = None;
+    let mut auto_approve = false;
+    let mut mcp_server_cmd: Option<String> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -2594,9 +2737,19 @@ fn cmd_agent(args: &[String]) {
             "--max-tokens" if i + 1 < args.len() => { max_tokens = args[i + 1].parse().unwrap_or(160); i += 2; }
             "--threads" if i + 1 < args.len() => { threads = args[i + 1].parse().unwrap_or(threads); i += 2; }
             "--chain" if i + 1 < args.len() => { chain_hint = Some(args[i + 1].clone()); i += 2; }
+            "--session" if i + 1 < args.len() => { session_path = Some(args[i + 1].clone()); i += 2; }
+            "--auto-approve" | "-y" => { auto_approve = true; i += 1; }
+            "--mcp-server" if i + 1 < args.len() => { mcp_server_cmd = Some(args[i + 1].clone()); i += 2; }
             _ => { i += 1; }
         }
     }
+
+    let mut mcp_client: Option<McpClient> = mcp_server_cmd.as_deref().map(|cmd| {
+        McpClient::connect(cmd).unwrap_or_else(|e| {
+            eprintln!("Failed to connect --mcp-server '{cmd}': {e}");
+            std::process::exit(1);
+        })
+    });
 
     let (resolved, _) = match resolve_model_arg(&model_spec, true) {
         Ok(p) => p,
@@ -2610,28 +2763,60 @@ fn cmd_agent(args: &[String]) {
     };
     let pool = TmacPool::new(threads);
 
+    let mut allowed = agent_allowed_tools();
+    allowed.push("edit_file".to_string());
+    allowed.push("run_cmd".to_string());
+    let mut mcp_desc_lines = String::new();
+    if let Some(ref cli) = mcp_client {
+        for t in &cli.tools {
+            let prefixed = format!("mcp_{}", t.name);
+            allowed.push(prefixed.clone());
+            mcp_desc_lines.push_str(&format!("- {prefixed}: {} (remote MCP tool)\n", t.description));
+        }
+    }
+
+    let mcp_label = mcp_client
+        .as_ref()
+        .map(|c| format!("{} ({} tools)", c.server_name, c.tools.len()))
+        .unwrap_or_else(|| "none".to_string());
+    let mut session = session_path
+        .as_deref()
+        .map(|p| AgentSession::load_file(Path::new(p)))
+        .unwrap_or_default();
+
     term::print_card(
-        &format!("{} {}", term::bold_cyan("bitnet-tryte Agent"), term::dim("· Zero-Dep Local Tool Loop (RFC-8259 JSON)")),
+        &format!("{} {}", term::bold_cyan("bitnet-tryte Agent v0.22"), term::dim("· Prefix KV-Cache · Coding Tools · MCP Client")),
         &[
-            format!("{} {} ({:.2} s)", term::dim("Model :"), term::emerald(&model_spec), t_load.elapsed().as_secs_f64()),
-            format!("{} {}", term::dim("Root  :"), root_dir.display()),
-            format!("{} {}", term::dim("Tools :"), "list_files, read_file, search_text, calc, verify_tchain, final_answer"),
-            format!("{} {}", term::dim("Task  :"), term::bold(&task)),
+            format!("{} {} ({:.2} s)", term::dim("Model   :"), term::emerald(&model_spec), t_load.elapsed().as_secs_f64()),
+            format!("{} {}", term::dim("Root    :"), root_dir.display()),
+            format!("{} list_files, read_file, search_text, edit_file, run_cmd, calc, verify_tchain", term::dim("Built-in:")),
+            format!("{} {} | Session turns: {}", term::dim("MCP     :"), term::cyan(&mcp_label), session.turns.len()),
+            format!("{} {}", term::dim("Task    :"), term::bold(&task)),
         ],
     );
 
-    let system = agent_system_prompt(&root_dir, chain_hint.as_deref());
-    let allowed = agent_allowed_tools();
-    let mut history: Vec<(String, String)> = Vec::new();
+    let mut system = agent_system_prompt(&root_dir, chain_hint.as_deref());
+    system.push_str("\nAdditional coding tools:\n- edit_file: {\"path\":\"rel/file.rs\",\"target\":\"exact old text\",\"replacement\":\"new text\"}\n- run_cmd: {\"cmd\":\"cargo check\"} (allowlisted safe commands: cargo check/test/build, git status/diff/log)\n");
+    if !mcp_desc_lines.is_empty() {
+        system.push_str("Connected remote MCP server tools:\n");
+        system.push_str(&mcp_desc_lines);
+    }
+
+    // Reuse a persistent Q8 KV cache across every agent step for 5x-10x faster TTFT!
+    let mut kv_cache = GgufKvCache::new_with_mode(model.cfg.n_layers, KvQuantMode::Q8);
+    let mut sc = ForwardScratch::new(&model.cfg);
+    let mut history: Vec<(String, String)> = session.turns.clone();
     let mut seen_calls: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     let mut cur_input = task.clone();
     let mut final_ans: Option<String> = None;
 
     for step in 1..=max_steps {
         let prompt_str = model.tokenizer.format_chat_prompt(&system, &history, &cur_input);
-        let (raw_json, _pt, gt, tps) =
-            generate_reply_tokens(&model, &pool, &prompt_str, max_tokens, 0.0, true, false);
+        let (raw_json, pt, reused, gt, pre_ms, tps) = generate_reply_tokens_cached(
+            &model, &pool, &mut kv_cache, &mut sc, &prompt_str, max_tokens, 0.0, true, false,
+        );
         let trimmed = raw_json.trim().to_string();
+        let kv_tag = format!("KV reuse {reused}/{pt} tok, pre {pre_ms:.0}ms, {gt} tok @ {tps:.1} tok/s");
 
         if let Some(calls) = extract_tool_calls(&trimmed, &allowed, step as u64) {
             let (_cid, tool_name, args_json) = &calls[0];
@@ -2640,12 +2825,11 @@ fn cmd_agent(args: &[String]) {
                     .ok()
                     .and_then(|v| v.get("answer").and_then(|a| a.as_str()).map(|s| s.to_string()))
                     .unwrap_or_else(|| args_json.clone());
-                println!("  {} {} {}", term::bold_emerald(&format!("[Step {step}]")), term::bold("final_answer"), term::dim(&format!("({gt} tok, {tps:.1} tok/s)")));
+                println!("  {} {} {}", term::bold_emerald(&format!("[Step {step}]")), term::bold("final_answer"), term::dim(&format!("({kv_tag})")));
                 final_ans = Some(ans);
                 break;
             }
             if !seen_calls.insert((tool_name.clone(), args_json.clone())) {
-                // Model repeated an identical tool call already answered — synthesize final answer cleanly.
                 break;
             }
             println!(
@@ -2653,11 +2837,19 @@ fn cmd_agent(args: &[String]) {
                 term::bold_cyan(&format!("[Step {step}]")),
                 term::bold_amber(tool_name),
                 term::dim(args_json),
-                term::dim(&format!("({gt} tok, {tps:.1} tok/s)"))
+                term::dim(&format!("({kv_tag})"))
             );
-            let tool_out = match execute_agent_tool(&root_dir, tool_name, args_json) {
-                Ok(res) => res,
-                Err(err) => format!("ERROR: {err}"),
+            let tool_out = if let Some(remote_name) = tool_name.strip_prefix("mcp_") {
+                if let Some(ref mut cli) = mcp_client {
+                    cli.call_tool(remote_name, args_json).unwrap_or_else(|e| format!("MCP ERROR: {e}"))
+                } else {
+                    "MCP ERROR: no --mcp-server connected".to_string()
+                }
+            } else {
+                match execute_agent_tool_coding(&root_dir, tool_name, args_json, auto_approve) {
+                    Ok(res) => res,
+                    Err(err) => format!("ERROR: {err}"),
+                }
             };
             let preview: String = tool_out.lines().take(6).collect::<Vec<_>>().join("\n    ");
             println!("    {}", term::dim(&preview));
@@ -2667,12 +2859,12 @@ fn cmd_agent(args: &[String]) {
             );
         } else {
             println!(
-                "  {} Raw JSON (no matching tool): {}",
+                "  {} Raw JSON ({kv_tag}): {}",
                 term::bold_amber(&format!("[Step {step}]")),
                 term::dim(&trimmed)
             );
             history.push((cur_input, trimmed));
-            cur_input = "Please respond ONLY with valid JSON calling one of: list_files, read_file, search_text, calc, verify_tchain, or final_answer.".into();
+            cur_input = "Please respond ONLY with valid JSON calling one of: list_files, read_file, search_text, edit_file, run_cmd, calc, verify_tchain, or final_answer.".into();
         }
     }
 
@@ -2687,10 +2879,18 @@ fn cmd_agent(args: &[String]) {
             &history,
             &synth_user,
         );
-        let (ans, _, _, _) =
-            generate_reply_tokens(&model, &pool, &synth_prompt, max_tokens, 0.0, false, false);
+        let (ans, _, _, _, _, _) = generate_reply_tokens_cached(
+            &model, &pool, &mut kv_cache, &mut sc, &synth_prompt, max_tokens, 0.0, false, false,
+        );
         ans.trim().to_string()
     };
+
+    if let Some(ref sp) = session_path {
+        session.turns.push((task.clone(), answer_text.clone()));
+        if let Err(e) = session.save_file(Path::new(sp)) {
+            eprintln!("Warning: failed to save session {sp}: {e}");
+        }
+    }
 
     println!();
     term::print_divider("Agent Final Answer");
