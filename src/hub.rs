@@ -7,6 +7,7 @@
 //! bitnet-tryte serve smollm2-135m
 //! ```
 
+use crate::term;
 use std::env;
 use std::fs;
 use std::io;
@@ -208,26 +209,49 @@ pub fn resolve_model_arg(arg: &str, auto_pull: bool) -> io::Result<(PathBuf, Opt
     ))
 }
 
-/// Print the formatted preset catalog table showing cached/local status.
+/// Print the formatted preset catalog table showing cached/local status with PowerShell styling.
 pub fn print_presets_table() {
-    println!("=== bitnet-tryte Model Presets (cache: {}) ===", cache_dir().display());
-    println!(
-        "  {:<14} | {:<18} | {:>7} | {:<10} | {}",
-        "Preset", "Format", "Size", "Status", "Model"
-    );
-    println!("  {}", "-".repeat(96));
-    for p in PRESETS {
-        let status = if find_local_preset(p).is_some() { "CACHED" } else { "available" };
-        println!(
-            "  {:<14} | {:<18} | {:>4} MB | {:<10} | {}",
-            p.alias, p.quant_summary, p.size_mb, status, p.display_name
-        );
+    let cache = cache_dir().display().to_string();
+    let max_mb = PRESETS.iter().map(|p| p.size_mb).max().unwrap_or(1708) as f64;
+    let mut lines = Vec::new();
+    lines.push(format!("{} {}", term::dim("Cache:"), term::cyan(&term::truncate_plain(&cache, 74))));
+    lines.push(String::new());
+    lines.push(format!(
+        "  {} {} {} {} {}",
+        term::bold(&format!("{:<16}", "Preset")),
+        term::bold(&format!("{:<13}", "Quant")),
+        term::bold(&format!("{:>14}", "Size")),
+        term::bold(&format!("{:<10}", "Status")),
+        term::bold("Model"),
+    ));
+    lines.push(term::dim(&format!("  {}", "─".repeat(84))));
+    for (idx, p) in PRESETS.iter().enumerate() {
+        let cached = find_local_preset(p).is_some();
+        let status = if cached {
+            term::bold_emerald("● CACHED  ")
+        } else {
+            term::dim("○ cloud   ")
+        };
+        let bar = term::bar_meter((p.size_mb as f64) / max_mb, 6);
+        let name = term::truncate_plain(p.display_name, 26);
+        lines.push(format!(
+            "  {} {} {:>4} MB {} {} {}",
+            term::bold_cyan(&format!("{:<16}", format!("{}. {}", idx + 1, p.alias))),
+            term::dim(&format!("{:<13}", term::truncate_plain(p.quant_summary, 13))),
+            p.size_mb,
+            bar,
+            status,
+            name,
+        ));
     }
+    term::print_card(
+        &format!("{} {}", term::bold_cyan("bitnet-tryte"), term::bold("Model Presets")),
+        &lines,
+    );
     println!();
-    println!("Quick commands:");
-    println!("  bitnet-tryte pull smollm2-135m      # Download ~105 MB checkpoint once");
-    println!("  bitnet-tryte run bitnet-2b          # Auto-pull + interactive chat");
-    println!("  bitnet-tryte serve llama-3.2-1b     # Auto-pull + OpenAI API & Web UI at http://127.0.0.1:8080/");
+    println!("  {} {}", term::bold_emerald("Quick start:"), term::cyan("bitnet-tryte ui") + &term::dim("  (interactive PowerShell control center)"));
+    println!("               {}", term::cyan("bitnet-tryte run gemma-3-1b") + &term::dim(" | ") + &term::cyan("bitnet-tryte run bitnet-2b"));
+    println!("               {}", term::cyan("bitnet-tryte chain embed models.tchain smollm2-135m"));
 }
 
 #[cfg(test)]

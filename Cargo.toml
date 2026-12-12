@@ -1,6 +1,6 @@
 [package]
 name = "bitnet-tryte"
-version = "0.10.0"
+version = "0.10.1"
 edition = "2021"
 description = "Zero-dependency pure-Rust 1.58-bit BitNet, Gemma 2/3 & universal GGUF (I2_S/TQ1_0/Q4_K/Q5_K/Q6_K/Q5_0/Q4_0/Q8_0) LLM engine with .tchain SHA-256/Merkle model blockchain, WebGPU WGSL, WASM simd128, NEON/AVX2, and OpenAI HTTP/SSE server"
 license = "MIT"

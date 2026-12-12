@@ -9,15 +9,19 @@
 //! - `run-demo [--steps N]`            — Run built-in 1.58-bit Causal Transformer parity demo
 
 use bitnet_tryte::chain::{
-    hex_encode, ModelChain, DEFAULT_CHUNK_BYTES, DEFAULT_DIFFICULTY,
+    hex_encode, BlockKind, ModelChain, DEFAULT_CHUNK_BYTES, DEFAULT_DIFFICULTY,
 };
 use bitnet_tryte::gguf::GgufFile;
 use bitnet_tryte::gguf_model::{
     build_demo_bitnet_gguf_bytes, export_demo_bitnet_gguf, sample_token, ForwardScratch,
     GgufBitnetModel, GgufKvCache, KvQuantMode, LoadOptions, SamplerConfig,
 };
-use bitnet_tryte::hub::{print_presets_table, pull_preset, resolve_model_arg};
-use bitnet_tryte::server::{run_server, ServerConfig};
+use bitnet_tryte::hub::{
+    find_local_preset, print_presets_table, pull_preset, resolve_model_arg, PRESETS,
+};
+use bitnet_tryte::json::JsonObjectState;
+use bitnet_tryte::server::{run_server, sample_token_json, ServerConfig};
+use bitnet_tryte::term;
 use bitnet_tryte::kernel::{
     gemm_ws_batched, gemv_f32_dense, gemv_i8_dense, gemv_packed_byte5, gemv_zero_skip,
 };
@@ -40,28 +44,34 @@ fn default_threads() -> usize {
 }
 
 fn print_help() {
-    println!(
-        "bitnet-tryte v{} — Zero-Dependency Pure-Rust 1.58-Bit BitNet Inference Engine",
-        env!("CARGO_PKG_VERSION")
+    let ver = format!("v{}", env!("CARGO_PKG_VERSION"));
+    term::print_card(
+        &format!("{} {} {}", term::bold_cyan("bitnet-tryte"), term::bold(&ver), term::dim("· Zero-Dep Pure-Rust LLM + .tchain Engine")),
+        &[
+            format!("{} {}", term::dim("SIMD Engine :"), term::emerald(TmacMatrix::simd_backend_name())),
+            format!("{} {} {} {}", term::dim("Stack       :"), term::bold("0 external crates"), term::dim("·"), term::cyan("https://blobicue.github.io/bitnet-tryte/")),
+            format!("{} {}", term::dim("Interactive :"), term::bold_amber("bitnet-tryte ui") + &term::dim("  (launch PowerShell control center)")),
+        ],
     );
-    println!("SIMD Backend: {}", TmacMatrix::simd_backend_name());
-    println!("Repo / DOI  : https://github.com/Blobicue/bitnet-tryte (DOI: 10.5281/zenodo.25087354)");
     println!();
-    println!("USAGE:");
-    println!("  bitnet-tryte models                                  List built-in model presets & cache status");
-    println!("  bitnet-tryte pull <preset>                           Download a preset GGUF (bitnet-2b, gemma-3-1b, gemma-2-2b, llama-3.2-1b, qwen2.5-0.5b, smollm2-135m)");
-    println!("  bitnet-tryte run <preset|model.gguf> [--prompt TEXT] Auto-pull preset & chat (or single-shot --prompt)");
-    println!("  bitnet-tryte serve <preset|model.gguf> [--host 127.0.0.1] [--port 8080] [--q8-head] [--q8-kv] [--threads T] [--system TEXT]");
-    println!("  bitnet-tryte chain <init|embed|list|inspect|verify|run> <chain.tchain> [...]  Embed, Merkle-verify & run models directly from a .tchain blockchain");
-    println!("  bitnet-tryte chat <preset|model.gguf> [--q8-head] [--q8-kv] [--system TEXT] [--temp F] [--top-k K] [--top-p P] [--max-tokens N] [--threads T]");
-    println!("  bitnet-tryte run-gguf <preset|model.gguf> [--prompt TEXT] [--chat] [--q8-head] [--q8-kv] [--steps N] [--temp F] [--threads T]");
-    println!("  bitnet-tryte gguf-inspect <preset|model.gguf>");
-    println!("  bitnet-tryte gguf-export <out.gguf>");
-    println!("  bitnet-tryte bench [--rows N] [--cols M] [--iters K] [--threads T]");
-    println!("  bitnet-tryte verify-trytevm");
-    println!("  bitnet-tryte quantize <rows> <cols> <out.tryt> [--tryte6|--byte5]");
-    println!("  bitnet-tryte inspect <file.tryt>");
-    println!("  bitnet-tryte run-demo [--steps N]");
+    term::print_divider("Models & Interactive Chat");
+    println!("  {}  {}", term::bold_cyan("ui / menu              "), "Interactive PowerShell control center (chat, server, .tchain, bench)");
+    println!("  {}  {}", term::bold_cyan("models                 "), "List built-in model presets & local cache status");
+    println!("  {}  {}", term::bold_cyan("pull <preset>          "), "Download a preset (bitnet-2b, gemma-3-1b, gemma-2-2b, llama-3.2-1b, qwen2.5-0.5b, smollm2-135m)");
+    println!("  {}  {}", term::bold_cyan("run <preset|file.gguf> "), "Auto-pull & launch styled chat REPL (or pass --prompt TEXT for single-shot)");
+    println!("  {}  {}", term::bold_cyan("serve <preset|gguf>    "), "OpenAI HTTP/SSE API + offline Web Chat UI at http://127.0.0.1:8080/");
+    println!();
+    term::print_divider("Model Blockchain (.tchain)");
+    println!("  {}  {}", term::bold_violet("chain init <f.tchain>  "), "Create a SHA-256/Merkle .tchain ledger [--difficulty 8] [--with-demo]");
+    println!("  {}  {}", term::bold_violet("chain embed <f> <m>    "), "Embed a model inline (<=4MB) or Merkle-sharded [--name ID] [--chunk-mb 4]");
+    println!("  {}  {}", term::bold_violet("chain list|inspect <f> "), "List embedded models/receipts or inspect the linked block ledger");
+    println!("  {}  {}", term::bold_violet("chain verify <f>       "), "Full SHA-256, PoW & Merkle root cryptographic tamper audit");
+    println!("  {}  {}", term::bold_violet("chain run <f> <id>     "), "Verify & run an on-chain model [--prompt TEXT] [--chat] [--record-receipt]");
+    println!();
+    term::print_divider("Low-Level & Benchmarks");
+    println!("  {}  {}", term::dim("bench / verify-trytevm "), "Run T-MAC SIMD benchmark or Set CR/CM hardware parity audit");
+    println!("  {}  {}", term::dim("gguf-inspect / export  "), "Inspect any GGUF header/tensors or export a demo TQ1_0 checkpoint");
+    println!("  {}  {}", term::dim("quantize / inspect     "), "Quantize synthetic weights to .tryt (--byte5|--tryte6) or verify checksums");
 }
 
 fn cmd_verify_trytevm() {
@@ -336,26 +346,67 @@ fn cmd_chat(args: &[String]) {
     let mut history: Vec<(String, String)> = Vec::new();
     let mut total_gen_tokens = 0usize;
     let mut total_gen_s = 0.0f64;
+    let mut json_mode = false;
+    let display_label = preset.map(|p| p.alias).unwrap_or(model.cfg.arch.as_str());
 
-    println!("=== bitnet-tryte v{} Interactive Chat ===", env!("CARGO_PKG_VERSION"));
-    println!(
-        "  Model   : {} ({} layers, d={}, vocab={}) loaded in {:.1} ms ({:.1} MB T-MAC + {:.1} MB {} embd)",
-        model.cfg.arch,
-        model.cfg.n_layers,
-        model.cfg.d_model,
-        model.cfg.vocab_size,
-        load_ms,
-        model.tmac_weight_bytes() as f64 / (1024.0 * 1024.0),
-        model.embedding_bytes() as f64 / (1024.0 * 1024.0),
-        model.head_mode_name(),
-    );
-    println!("  Backend : {} ({threads} threads) | temp={:.2}, top_k={}, top_p={:.2}", TmacMatrix::simd_backend_name(), sampler.temperature, sampler.top_k, sampler.top_p);
-    println!("  Commands: /reset (clear KV cache), /stats (session tok/s), /quit (exit)\n");
+    let draw_header = |sys: &str, s: &SamplerConfig, max_t: usize, j_mode: bool| {
+        let ram_mb = (model.tmac_weight_bytes() + model.embedding_bytes()) as f64 / (1024.0 * 1024.0);
+        let j_pill = if j_mode { term::badge_warn("JSON") } else { term::dim("text") };
+        term::print_card(
+            &format!(
+                "{} {} · {}",
+                term::bold_cyan("bitnet-tryte"),
+                term::dim(&format!("v{}", env!("CARGO_PKG_VERSION"))),
+                term::bold_emerald(display_label)
+            ),
+            &[
+                format!(
+                    "{} {} ({}L, d={}, vocab={}) · {:.1} MB RAM · loaded {:.0} ms",
+                    term::dim("Model   :"),
+                    term::bold(&model.cfg.arch),
+                    model.cfg.n_layers,
+                    model.cfg.d_model,
+                    model.cfg.vocab_size,
+                    ram_mb,
+                    load_ms
+                ),
+                format!(
+                    "{} {} ({threads}T) · Head {} · KV {}",
+                    term::dim("Engine  :"),
+                    term::cyan(TmacMatrix::simd_backend_name()),
+                    model.head_mode_name(),
+                    kv_mode.as_str(),
+                ),
+                format!(
+                    "{} temp={:.2} · top_k={} · top_p={:.2} · max={} · mode={}",
+                    term::dim("Sampler :"),
+                    s.temperature,
+                    s.top_k,
+                    s.top_p,
+                    max_t,
+                    j_pill,
+                ),
+                format!("{} {}", term::dim("System  :"), term::dim(&term::truncate_plain(sys, 72))),
+                format!(
+                    "{} {}  {}  {}  {}  {}  {}",
+                    term::dim("Slash   :"),
+                    term::cyan("/help"),
+                    term::cyan("/temp"),
+                    term::cyan("/json"),
+                    term::cyan("/save"),
+                    term::cyan("/reset"),
+                    term::cyan("/quit"),
+                ),
+            ],
+        );
+        println!();
+    };
+    draw_header(&system, &sampler, max_tokens, json_mode);
 
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     loop {
-        print!("You> ");
+        print!("{} ", term::bold_cyan("You ›"));
         let _ = stdout.flush();
         let mut line = String::new();
         match stdin.lock().read_line(&mut line) {
@@ -363,22 +414,126 @@ fn cmd_chat(args: &[String]) {
             Ok(_) => {}
             Err(_) => break,
         }
-        let user_msg = line.trim();
+        let user_msg = line.trim().trim_start_matches('\u{FEFF}').trim();
         if user_msg.is_empty() {
             continue;
         }
         if user_msg == "/quit" || user_msg == "/exit" {
+            let avg = if total_gen_s > 0.0 { total_gen_tokens as f64 / total_gen_s } else { 0.0 };
+            println!(
+                "{}",
+                term::dim(&format!(
+                    "Session ended · {} turns · {} tokens · avg {:.1} tok/s",
+                    history.len(),
+                    total_gen_tokens,
+                    avg
+                ))
+            );
             break;
+        }
+        if user_msg == "/help" {
+            term::print_card(
+                &term::bold_cyan("In-Chat PowerShell Commands"),
+                &[
+                    format!("  {}  Set sampling temperature (e.g. /temp 0 or /temp 0.7)", term::cyan("/temp <F>      ")),
+                    format!("  {}  Set max generated tokens per turn (e.g. /max 512)", term::cyan("/max <N>       ")),
+                    format!("  {}  Toggle RFC-8259 constrained JSON object mode", term::cyan("/json [on|off] ")),
+                    format!("  {}  Update system prompt (resets KV cache)", term::cyan("/system <TEXT> ")),
+                    format!("  {}  Export full transcript to Markdown file", term::cyan("/save <file.md>")),
+                    format!("  {}  Show built-in model presets & cache status", term::cyan("/models        ")),
+                    format!("  {}  Show session throughput & KV memory telemetry", term::cyan("/stats         ")),
+                    format!("  {}  Clear conversation history & KV cache", term::cyan("/reset         ")),
+                    format!("  {}  Clear terminal screen & redraw header card", term::cyan("/clear         ")),
+                    format!("  {}  Exit chat session", term::cyan("/quit          ")),
+                ],
+            );
+            println!();
+            continue;
+        }
+        if user_msg == "/models" {
+            print_presets_table();
+            println!();
+            continue;
+        }
+        if user_msg == "/clear" {
+            term::clear_screen();
+            draw_header(&system, &sampler, max_tokens, json_mode);
+            continue;
         }
         if user_msg == "/reset" {
             history.clear();
             cache.clear();
-            println!("[Cleared conversation history & KV cache]\n");
+            println!("  {} Cleared conversation history & KV cache.\n", term::emerald("✓"));
             continue;
         }
         if user_msg == "/stats" {
             let avg = if total_gen_s > 0.0 { total_gen_tokens as f64 / total_gen_s } else { 0.0 };
-            println!("[Session: {} turns, {} tokens generated, avg {:.2} tok/s, KV len {}]\n", history.len(), total_gen_tokens, avg, cache.seq_len());
+            term::print_card(
+                &term::bold_emerald("Session Telemetry"),
+                &[
+                    format!("  Turns      : {} · Generated: {} tok · Avg: {:.2} tok/s", history.len(), total_gen_tokens, avg),
+                    format!("  KV Cache   : {} tokens ({:.1} KB, {})", cache.seq_len(), cache.byte_size() as f64 / 1024.0, kv_mode.as_str()),
+                    format!("  Sampler    : temp={:.2} · top_k={} · top_p={:.2} · max={} · json={}", sampler.temperature, sampler.top_k, sampler.top_p, max_tokens, json_mode),
+                ],
+            );
+            println!();
+            continue;
+        }
+        if let Some(arg) = user_msg.strip_prefix("/temp") {
+            if let Ok(v) = arg.trim().parse::<f32>() {
+                sampler.temperature = v.clamp(0.0, 2.0);
+                println!("  {} temperature = {:.2}\n", term::emerald("✓"), sampler.temperature);
+            } else {
+                println!("  {} Usage: /temp 0.0 .. 2.0 (current: {:.2})\n", term::amber("!"), sampler.temperature);
+            }
+            continue;
+        }
+        if let Some(arg) = user_msg.strip_prefix("/max") {
+            if let Ok(v) = arg.trim().parse::<usize>() {
+                max_tokens = v.clamp(8, 4096);
+                println!("  {} max_tokens = {}\n", term::emerald("✓"), max_tokens);
+            } else {
+                println!("  {} Usage: /max 16 .. 4096 (current: {})\n", term::amber("!"), max_tokens);
+            }
+            continue;
+        }
+        if let Some(arg) = user_msg.strip_prefix("/json") {
+            let a = arg.trim().to_ascii_lowercase();
+            json_mode = match a.as_str() {
+                "on" | "1" | "true" => true,
+                "off" | "0" | "false" => false,
+                "" => !json_mode,
+                _ => !json_mode,
+            };
+            println!(
+                "  {} RFC-8259 JSON object mode: {}\n",
+                term::emerald("✓"),
+                if json_mode { term::bold_amber("ON") } else { term::dim("OFF") }
+            );
+            continue;
+        }
+        if let Some(arg) = user_msg.strip_prefix("/system") {
+            let ns = arg.trim();
+            if ns.is_empty() {
+                println!("  {} Current system: {:?}\n", term::cyan("i"), system);
+            } else {
+                system = ns.to_string();
+                history.clear();
+                cache.clear();
+                println!("  {} Updated system prompt & reset KV cache.\n", term::emerald("✓"));
+            }
+            continue;
+        }
+        if let Some(arg) = user_msg.strip_prefix("/save") {
+            let fname = if arg.trim().is_empty() { "chat_transcript.md" } else { arg.trim() };
+            let mut md = format!("# bitnet-tryte Chat Transcript ({display_label})\n\n- System: `{system}`\n\n");
+            for (idx, (u, a)) in history.iter().enumerate() {
+                md.push_str(&format!("## Turn {}\n\n**You:** {u}\n\n**Assistant:** {a}\n\n", idx + 1));
+            }
+            match std::fs::write(fname, md) {
+                Ok(()) => println!("  {} Saved {} turns -> {}\n", term::emerald("✓"), history.len(), term::cyan(fname)),
+                Err(e) => println!("  {} Failed to save {}: {e}\n", term::rose("✗"), fname),
+            }
             continue;
         }
 
@@ -389,10 +544,18 @@ fn cmd_chat(args: &[String]) {
         let t_pre = Instant::now();
         let (reused, new_pre) = model.prefill_incremental(&prompt_ids, &mut cache, &mut sc, &pool);
         let pre_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+        let pre_tps = new_pre as f64 / (pre_ms / 1000.0).max(1e-9);
         let mut pos = prompt_ids.len();
-        let mut next_tok = sample_token(&sc.logits, &recent, &sampler, &mut rng);
+        let mut json_st = if json_mode { Some(JsonObjectState::new()) } else { None };
+        let mut next_tok = if let Some(st) = &json_st {
+            let (tok, nst) = sample_token_json(&sc.logits, &recent, &sampler, &mut rng, &model, st);
+            json_st = nst;
+            tok
+        } else {
+            sample_token(&sc.logits, &recent, &sampler, &mut rng)
+        };
 
-        print!("BitNet> ");
+        print!("{} ", term::bold_emerald(&format!("{display_label} ›")));
         let _ = stdout.flush();
         let t_dec = Instant::now();
         let mut reply = String::new();
@@ -410,16 +573,31 @@ fn cmd_chat(args: &[String]) {
             if step + 1 >= max_tokens {
                 break;
             }
+            if json_mode && json_st.as_ref().map_or(true, |s| s.is_complete()) {
+                break;
+            }
             model.forward_token_pooled(next_tok, pos, &mut cache, &mut sc, &pool, true);
             pos += 1;
             let ws = recent.len().saturating_sub(64);
-            next_tok = sample_token(&sc.logits, &recent[ws..], &sampler, &mut rng);
+            next_tok = if let Some(st) = &json_st {
+                let (tok, nst) = sample_token_json(&sc.logits, &recent[ws..], &sampler, &mut rng, &model, st);
+                json_st = nst;
+                tok
+            } else {
+                sample_token(&sc.logits, &recent[ws..], &sampler, &mut rng)
+            };
         }
         let dec_s = t_dec.elapsed().as_secs_f64();
         total_gen_tokens += gen_count;
         total_gen_s += dec_s;
         let tps = if gen_count > 1 { (gen_count - 1) as f64 / dec_s.max(1e-9) } else { gen_count as f64 / dec_s.max(1e-9) };
-        println!("\n  [kv reused {reused} tok | new prefill {new_pre} tok in {pre_ms:.0} ms | decode {gen_count} tok @ {tps:.2} tok/s]\n");
+        println!(
+            "\n  {}\n",
+            term::dim(&format!(
+                "⚡ {tps:.1} tok/s decode ({gen_count} tok) · {pre_tps:.0} tok/s prefill ({reused} reused + {new_pre} new in {pre_ms:.0} ms) · KV {:.1} KB",
+                cache.byte_size() as f64 / 1024.0
+            ))
+        );
         history.push((user_msg.to_string(), reply.trim().to_string()));
     }
 }
@@ -874,17 +1052,22 @@ fn cmd_chain(args: &[String]) {
             };
 
             let t0 = Instant::now();
-            let info = chain.embed_model_bytes(&model_id, &raw_bytes, chunk_bytes).unwrap_or_else(|e| {
-                eprintln!("Embed failed: {e}");
-                std::process::exit(1);
-            });
+            let info = chain
+                .embed_model_bytes_with_progress(&model_id, &raw_bytes, chunk_bytes, |done, total| {
+                    term::print_inline_progress("Mining shards", done, total);
+                })
+                .unwrap_or_else(|e| {
+                    eprintln!("Embed failed: {e}");
+                    std::process::exit(1);
+                });
             chain.save_file(chain_path).unwrap_or_else(|e| {
                 eprintln!("Failed to save {}: {e}", chain_path.display());
                 std::process::exit(1);
             });
             println!(
-                "Embedded '{}' into {} ({:.2} MB, mode={}, arch={}, shards={}, manifest_blk=#{}, merkle={}.., total_blocks={} in {:.2} s)",
-                info.model_id,
+                "  {} Embedded '{}' -> {} ({:.2} MB, mode={}, arch={}, shards={}, blk=#{}, merkle={}.., {:.2} s)",
+                term::badge_ok("EMBEDDED"),
+                term::bold_cyan(&info.model_id),
                 chain_path.display(),
                 info.total_bytes as f64 / (1024.0 * 1024.0),
                 info.storage_mode,
@@ -892,7 +1075,6 @@ fn cmd_chain(args: &[String]) {
                 info.shard_count,
                 info.manifest_height,
                 &info.merkle_root[..16],
-                chain.blocks.len(),
                 t0.elapsed().as_secs_f64(),
             );
         }
@@ -907,48 +1089,62 @@ fn cmd_chain(args: &[String]) {
             });
             let models = chain.list_models();
             let receipts = chain.list_receipts();
-            println!(
-                "=== .tchain Models: {} ({} blocks, tip={}..) ===",
-                args[1],
-                chain.blocks.len(),
-                &hex_encode(&chain.tip_hash())[..16]
-            );
+            let mut lines = vec![
+                format!(
+                    "{} {} · {} blocks · tip {}",
+                    term::dim("File :"),
+                    term::cyan(&term::truncate_plain(&args[1], 44)),
+                    chain.blocks.len(),
+                    term::amber(&format!("{}..", &hex_encode(&chain.tip_hash())[..16])),
+                ),
+                String::new(),
+            ];
             if models.is_empty() {
-                println!("  (no embedded models yet — use `bitnet-tryte chain embed`)");
+                lines.push(term::dim("  (no embedded models yet — run `bitnet-tryte chain embed`)"));
             } else {
-                println!(
-                    "  {:<20} | {:<8} | {:<8} | {:>9} | {:>6} | {}",
-                    "Model ID", "Arch", "Storage", "Size", "Shards", "Merkle Root"
-                );
-                println!("  {}", "-".repeat(92));
+                lines.push(format!(
+                    "  {} {} {} {} {} {}",
+                    term::bold(&format!("{:<18}", "Model ID")),
+                    term::bold(&format!("{:<7}", "Arch")),
+                    term::bold(&format!("{:<8}", "Storage")),
+                    term::bold(&format!("{:>9}", "Size")),
+                    term::bold(&format!("{:>6}", "Shards")),
+                    term::bold("Merkle Root"),
+                ));
+                lines.push(term::dim(&format!("  {}", "─".repeat(80))));
                 for m in &models {
-                    println!(
-                        "  {:<20} | {:<8} | {:<8} | {:>6.2} MB | {:>6} | {}..",
-                        m.model_id,
+                    let st_badge = if m.storage_mode == "inline" {
+                        term::emerald(&format!("{:<8}", "inline"))
+                    } else {
+                        term::cyan(&format!("{:<8}", "sharded"))
+                    };
+                    lines.push(format!(
+                        "  {} {:<7} {} {:>6.2} MB {:>6} {}",
+                        term::bold_cyan(&format!("{:<18}", term::truncate_plain(&m.model_id, 18))),
                         m.arch,
-                        m.storage_mode,
+                        st_badge,
                         m.total_bytes as f64 / (1024.0 * 1024.0),
                         m.shard_count,
-                        &m.merkle_root[..24],
-                    );
+                        term::dim(&format!("{}..", &m.merkle_root[..20])),
+                    ));
                 }
             }
             if !receipts.is_empty() {
-                println!("\n=== Verifiable Inference Receipts ({}) ===", receipts.len());
+                lines.push(String::new());
+                lines.push(term::bold_emerald(&format!("Verifiable Inference Receipts ({}):", receipts.len())));
                 for rc in &receipts {
-                    println!(
-                        "  blk #{:<4} | {:<18} | tok={}+{} | seed={} temp={:.2} | out_sha={}.. | {:?}",
-                        rc.block_height,
-                        rc.model_id,
+                    lines.push(format!(
+                        "  {} {} · tok={}+{} · out={}.. · {:?}",
+                        term::amber(&format!("#{}", rc.block_height)),
+                        term::cyan(&rc.model_id),
                         rc.prompt_tokens,
                         rc.generated_tokens,
-                        rc.seed,
-                        rc.temp,
                         &rc.output_sha256[..12],
-                        rc.output_preview,
-                    );
+                        term::truncate_plain(&rc.output_preview, 32),
+                    ));
                 }
             }
+            term::print_card(&term::bold_violet(".tchain Model Ledger"), &lines);
         }
         "inspect" => {
             if args.len() < 2 {
@@ -959,17 +1155,28 @@ fn cmd_chain(args: &[String]) {
                 eprintln!("Error: {e}");
                 std::process::exit(1);
             });
-            println!("=== .tchain Ledger: {} ({} blocks) ===", args[1], chain.blocks.len());
-            for blk in &chain.blocks {
+            term::print_divider(&format!(".tchain Block Graph: {} ({} blocks)", args[1], chain.blocks.len()));
+            for (idx, blk) in chain.blocks.iter().enumerate() {
+                let kind_styled = match blk.kind {
+                    BlockKind::Genesis => term::bold_violet(&format!("{:<14}", blk.kind.name())),
+                    BlockKind::ModelInline => term::bold_emerald(&format!("{:<14}", blk.kind.name())),
+                    BlockKind::ModelShard => term::cyan(&format!("{:<14}", blk.kind.name())),
+                    BlockKind::ModelManifest => term::bold_amber(&format!("{:<14}", blk.kind.name())),
+                    BlockKind::InferenceReceipt => term::bold_emerald(&format!("{:<14}", blk.kind.name())),
+                };
                 println!(
-                    "  #{:<4} {:<14} | hash={}.. | prev={}.. | nonce={:<6} | payload={:>9} B",
-                    blk.height,
-                    blk.kind.name(),
-                    &hex_encode(&blk.block_hash)[..14],
-                    &hex_encode(&blk.prev_hash)[..14],
-                    blk.nonce,
+                    "  {} {} {} {}{} · {} · {:>9} B",
+                    term::dim("●"),
+                    term::bold(&format!("#{:<4}", blk.height)),
+                    kind_styled,
+                    term::dim("hash="),
+                    term::cyan(&format!("{}..", &hex_encode(&blk.block_hash)[..14])),
+                    term::dim(&format!("prev={}..", &hex_encode(&blk.prev_hash)[..10])),
                     blk.payload.len(),
                 );
+                if idx + 1 < chain.blocks.len() {
+                    println!("  {}", term::dim("│"));
+                }
             }
         }
         "verify" => {
@@ -983,18 +1190,29 @@ fn cmd_chain(args: &[String]) {
                 std::process::exit(1);
             });
             let rep = chain.verify();
-            println!(
-                "=== .tchain Cryptographic Audit: {} ({:.1} ms) ===",
-                args[1],
-                t0.elapsed().as_secs_f64() * 1000.0
-            );
-            println!("  Status       : {}", if rep.valid { "VALID (ALL HASHES & MERKLE ROOTS VERIFIED)" } else { "INVALID / TAMPERED" });
-            println!("  Blocks       : {} | Models: {} ({:.2} MB) | Receipts: {}", rep.block_count, rep.model_count, rep.total_model_bytes as f64 / (1024.0 * 1024.0), rep.receipt_count);
-            println!("  Chain Tip    : {}", rep.tip_hash);
+            let status_line = if rep.valid {
+                format!("{} All block hashes, PoW targets & Merkle roots verified", term::badge_ok("VALID"))
+            } else {
+                format!("{} Cryptographic integrity check failed!", term::badge_err("TAMPERED"))
+            };
+            let mut lines = vec![
+                status_line,
+                format!(
+                    "{} {} · {} models ({:.2} MB) · {} receipts · {:.1} ms",
+                    term::dim("Blocks :"),
+                    rep.block_count,
+                    rep.model_count,
+                    rep.total_model_bytes as f64 / (1024.0 * 1024.0),
+                    rep.receipt_count,
+                    t0.elapsed().as_secs_f64() * 1000.0,
+                ),
+                format!("{} {}", term::dim("Tip    :"), term::cyan(&rep.tip_hash)),
+            ];
+            for e in &rep.errors {
+                lines.push(format!("  {} {}", term::bold_rose("✗"), e));
+            }
+            term::print_card(&term::bold_violet(".tchain Cryptographic Audit"), &lines);
             if !rep.valid {
-                for e in &rep.errors {
-                    eprintln!("  [ERROR] {e}");
-                }
                 std::process::exit(1);
             }
         }
@@ -1145,13 +1363,182 @@ fn cmd_chain(args: &[String]) {
     }
 }
 
+fn prompt_line(prompt: &str) -> Option<String> {
+    print!("{prompt}");
+    let _ = io::stdout().flush();
+    let mut s = String::new();
+    match io::stdin().lock().read_line(&mut s) {
+        Ok(0) => None,
+        Ok(_) => Some(s.trim().trim_start_matches('\u{FEFF}').trim().to_string()),
+        Err(_) => None,
+    }
+}
+
+fn cmd_ui_chain_studio() {
+    let mut chain_file = "models.tchain".to_string();
+    loop {
+        println!();
+        let exists = Path::new(&chain_file).is_file();
+        let status = if exists {
+            term::bold_emerald("● exists")
+        } else {
+            term::dim("○ not created yet")
+        };
+        term::print_card(
+            &format!("{} {}", term::bold_violet(".tchain"), term::bold("Model Blockchain Studio")),
+            &[
+                format!("{} {}  ({})", term::dim("Active File :"), term::cyan(&chain_file), status),
+                String::new(),
+                format!("  {}  Create/reset .tchain with built-in inline BitNet demo", term::bold_cyan("[1] Init   ")),
+                format!("  {}  Embed a preset or local .gguf into .tchain (Merkle-sharded)", term::bold_cyan("[2] Embed  ")),
+                format!("  {}  List embedded models & verifiable inference receipts", term::bold_cyan("[3] List   ")),
+                format!("  {}  Inspect colorized linked block graph", term::bold_cyan("[4] Inspect")),
+                format!("  {}  Run full SHA-256 + PoW + Merkle cryptographic audit", term::bold_cyan("[5] Verify ")),
+                format!("  {}  Verify & run an on-chain model (mines INFER_RECEIPT!)", term::bold_cyan("[6] Run    ")),
+                format!("  {}  Switch active .tchain file path", term::bold_amber("[F] File   ")),
+                format!("  {}  Back to main dashboard", term::dim("[B] Back   ")),
+            ],
+        );
+        let Some(choice) = prompt_line(&format!("{} ", term::bold_violet("Chain ›"))) else { return };
+        match choice.to_ascii_lowercase().as_str() {
+            "1" | "init" => {
+                cmd_chain(&["init".into(), chain_file.clone(), "--with-demo".into()]);
+            }
+            "2" | "embed" => {
+                print_presets_table();
+                if let Some(m) = prompt_line(&format!("{} ", term::bold_cyan("Preset alias or .gguf path ›"))) {
+                    if !m.is_empty() {
+                        let mb = prompt_line(&format!("{} ", term::dim("Shard size in MB [4] ›")))
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "4".to_string());
+                        cmd_chain(&["embed".into(), chain_file.clone(), m, "--chunk-mb".into(), mb]);
+                    }
+                }
+            }
+            "3" | "list" => cmd_chain(&["list".into(), chain_file.clone()]),
+            "4" | "inspect" => cmd_chain(&["inspect".into(), chain_file.clone()]),
+            "5" | "verify" => cmd_chain(&["verify".into(), chain_file.clone()]),
+            "6" | "run" => {
+                if exists {
+                    cmd_chain(&["list".into(), chain_file.clone()]);
+                }
+                if let Some(id) = prompt_line(&format!("{} ", term::bold_cyan("On-chain model_id ›"))) {
+                    if !id.is_empty() {
+                        let pr = prompt_line(&format!("{} ", term::bold_cyan("Prompt ›")))
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "Explain balanced ternary computing in one sentence.".to_string());
+                        cmd_chain(&[
+                            "run".into(),
+                            chain_file.clone(),
+                            id,
+                            "--chat".into(),
+                            "--prompt".into(),
+                            pr,
+                            "--record-receipt".into(),
+                        ]);
+                    }
+                }
+            }
+            "f" | "file" => {
+                if let Some(nf) = prompt_line(&format!("{} ", term::bold_cyan("New .tchain path ›"))) {
+                    if !nf.is_empty() {
+                        chain_file = nf;
+                    }
+                }
+            }
+            "b" | "back" | "q" | "quit" | "" => return,
+            _ => println!("  {} Unknown selection.\n", term::amber("!")),
+        }
+    }
+}
+
+/// Interactive PowerShell Terminal Control Center (`bitnet-tryte ui`).
+fn cmd_ui() {
+    loop {
+        term::clear_screen();
+        let mut lines = vec![
+            format!(
+                "{} {} · {} · {} threads",
+                term::dim("Engine :"),
+                term::emerald(TmacMatrix::simd_backend_name()),
+                term::bold("0 crates"),
+                default_threads()
+            ),
+            String::new(),
+            term::bold("  Chat with a Model Preset (auto-pulls if not cached):"),
+        ];
+        for (idx, p) in PRESETS.iter().enumerate() {
+            let cached = find_local_preset(p).is_some();
+            let badge = if cached { term::bold_emerald("● CACHED") } else { term::dim("○ cloud ") };
+            lines.push(format!(
+                "  {} {:<14} {} {:>4} MB  {}",
+                term::bold_cyan(&format!("[{}]", idx + 1)),
+                term::bold(p.alias),
+                badge,
+                p.size_mb,
+                term::dim(&term::truncate_plain(p.display_name, 42)),
+            ));
+        }
+        lines.push(String::new());
+        lines.push(term::bold("  Tools & Infrastructure:"));
+        lines.push(format!("  {}  Open .tchain Model Blockchain Studio (embed, verify, run with receipts)", term::bold_violet("[C] Blockchain")));
+        lines.push(format!("  {}  Start OpenAI HTTP/SSE Server + Offline Web UI (http://127.0.0.1:8080/)", term::bold_emerald("[S] Web Server")));
+        lines.push(format!("  {}  Run Live T-MAC SIMD Benchmark (1T & {}T)", term::bold_amber("[B] Benchmark "), default_threads()));
+        lines.push(format!("  {}  Run Tryte-VM Set CR/CM Hardware Parity Audit", term::cyan("[P] Parity    ")));
+        lines.push(format!("  {}  Quit", term::dim("[Q] Quit      ")));
+
+        term::print_card(
+            &format!(
+                "{} {} {}",
+                term::bold_cyan("bitnet-tryte"),
+                term::bold(&format!("v{}", env!("CARGO_PKG_VERSION"))),
+                term::dim("· PowerShell Control Center")
+            ),
+            &lines,
+        );
+        let Some(choice) = prompt_line(&format!("\n{} ", term::bold_cyan("Select [1-6 / C / S / B / P / Q] ›"))) else {
+            break;
+        };
+        let c = choice.trim().to_ascii_lowercase();
+        if let Ok(num) = c.parse::<usize>() {
+            if num >= 1 && num <= PRESETS.len() {
+                let alias = PRESETS[num - 1].alias.to_string();
+                cmd_chat(&[alias]);
+                let _ = prompt_line(&term::dim("\nPress Enter to return to dashboard..."));
+                continue;
+            }
+        }
+        match c.as_str() {
+            "c" | "chain" => cmd_ui_chain_studio(),
+            "s" | "serve" => {
+                if let Some(m) = prompt_line(&format!("{} ", term::bold_cyan("Preset or .gguf to serve [smollm2-135m] ›"))) {
+                    let target = if m.is_empty() { "smollm2-135m".to_string() } else { m };
+                    cmd_serve(&[target]);
+                }
+            }
+            "b" | "bench" => {
+                cmd_bench(&[]);
+                let _ = prompt_line(&term::dim("\nPress Enter to return to dashboard..."));
+            }
+            "p" | "parity" => {
+                cmd_verify_trytevm();
+                let _ = prompt_line(&term::dim("\nPress Enter to return to dashboard..."));
+            }
+            "q" | "quit" | "exit" => break,
+            _ => {}
+        }
+    }
+}
+
 fn main() {
+    term::init();
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
         print_help();
         return;
     }
     match args[0].as_str() {
+        "ui" | "menu" | "dashboard" => cmd_ui(),
         "models" | "list" => print_presets_table(),
         "pull" => {
             if args.len() < 2 {

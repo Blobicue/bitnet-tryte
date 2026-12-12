@@ -12,7 +12,9 @@ A **zero-dependency pure-Rust** (`0` external crates!) 1.58-bit balanced-ternary
 > **Chat on your browser GPU & explore the `.tchain` Model Blockchain (zero servers, zero install, zero crates):** [**`https://blobicue.github.io/bitnet-tryte/`**](https://blobicue.github.io/bitnet-tryte/)
 > Click one button to load **`SmolLM2-135M-Instruct-Q4_K_M` (`105 MB`, `78.3 tok/s` on WebGPU WGSL / `31.5 tok/s` in WASM `simd128`)** or **`Qwen2.5-0.5B-Instruct-Q4_K_M` (`491 MB`)**, mine & tamper-test a live **`.tchain` SHA-256 + Merkle model blockchain** in Tab 4, or load an on-chain model straight into WebGPU chat!
 
-## Highlights (`v0.10.0`)
+## Highlights (`v0.10.1`)
+- **Zero-Dep PowerShell / Terminal Control Center (`bitnet-tryte ui` & `src/term.rs`)**:
+  - Native Windows VT100 TrueColor + UTF-8 console init (`kernel32.dll` FFI, `0` crates) with pixel-aligned rounded Unicode cards, interactive **`bitnet-tryte ui`** launcher (1-key chat across all 6 presets, `.tchain` Blockchain Studio, Local Web Server, Benchmarks), live shard-mining progress bars, colorized `.tchain` block graphs, and in-chat slash commands (`/help`, `/temp`, `/max`, `/json on|off`, `/system`, `/save <file.md>`, `/stats`, `/reset`, `/clear`).
 - **Built-In Pure-Rust Model Blockchain (`.tchain` — `src/chain.rs`, `0` Crates!)**:
   - FIPS 180-4 **SHA-256** + **domain-separated Binary Merkle Trees** + Proof-of-Work block headers (`bitnet-tryte chain init|embed|list|inspect|verify|run`) + interactive **Tab 4 Browser Explorer**.
   - **Hybrid storage by size**: compact 1.58-bit models & LoRAs embed directly inside a single `MODEL_INLINE` block; full quantized LLMs (`SmolLM2-135M` 100.6 MB -> `26` shards, `Gemma-3-1B` 768.7 MB -> `49` shards) split across Merkle-linked `MODEL_SHARD` blocks sealed by a `MODEL_MANIFEST` block.
@@ -46,6 +48,9 @@ Measured in `--release` on a 12-core **Snapdragon X Elite (`aarch64-pc-windows-m
 # Install directly from crates.io (0 external dependencies!):
 cargo install bitnet-tryte
 
+# Interactive PowerShell / Terminal Control Center (1-key chat, server, .tchain Studio, bench):
+bitnet-tryte ui
+
 # List built-in model presets & run Microsoft BitNet-2B or Google Gemma-3-1B in ONE command:
 bitnet-tryte models
 bitnet-tryte run bitnet-2b
@@ -61,7 +66,7 @@ bitnet-tryte chain run models.tchain gemma-3-1b --chat --prompt "Hello!" --recor
 # Or launch the OpenAI HTTP/SSE server + embedded Web Chat Workbench at http://127.0.0.1:8080/
 bitnet-tryte serve bitnet-2b --q8-kv
 
-# Or build & test from source (26 unit tests, 0 crates):
+# Or build & test from source (27 unit tests, 0 crates):
 git clone https://github.com/Blobicue/bitnet-tryte && cd bitnet-tryte
 cargo test
 cargo build --release
@@ -80,7 +85,7 @@ If you use `bitnet-tryte` in research or software, please cite the archived Zeno
   author       = {Cruise, Owen},
   title        = {{bitnet-tryte: Zero-Dependency Pure-Rust 1.58-Bit BitNet \& Universal GGUF Inference Engine}},
   year         = {2026},
-  version      = {0.10.0},
+  version      = {0.10.1},
   publisher    = {Zenodo},
   doi          = {10.5281/zenodo.25087354},
   url          = {https://doi.org/10.5281/zenodo.25087354}

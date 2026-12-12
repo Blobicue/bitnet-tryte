@@ -655,6 +655,17 @@ impl ModelChain {
         raw_bytes: &[u8],
         chunk_size: usize,
     ) -> io::Result<EmbeddedModelInfo> {
+        self.embed_model_bytes_with_progress(model_id, raw_bytes, chunk_size, |_, _| {})
+    }
+
+    /// Same as `embed_model_bytes`, invoking `on_shard(done, total)` after each mined shard.
+    pub fn embed_model_bytes_with_progress<F: FnMut(usize, usize)>(
+        &mut self,
+        model_id: &str,
+        raw_bytes: &[u8],
+        chunk_size: usize,
+        mut on_shard: F,
+    ) -> io::Result<EmbeddedModelInfo> {
         if model_id.trim().is_empty() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "model_id cannot be empty"));
         }
@@ -680,6 +691,7 @@ impl ModelChain {
             let h = self.next_height();
             let blk = ChainBlock::mine(h, now_unix(), self.tip_hash(), BlockKind::ModelInline, self.default_difficulty, payload);
             self.blocks.push(blk);
+            on_shard(1, 1);
             Ok(EmbeddedModelInfo {
                 model_id: model_id.to_string(),
                 arch,
@@ -709,6 +721,7 @@ impl ModelChain {
                 let blk = ChainBlock::mine(h, now_unix(), self.tip_hash(), BlockKind::ModelShard, self.default_difficulty, payload);
                 shard_heights.push(h);
                 self.blocks.push(blk);
+                on_shard(idx + 1, total_shards);
             }
             let root = merkle_root(&shard_raw_hashes);
             let root_hex = hex_encode(&root);

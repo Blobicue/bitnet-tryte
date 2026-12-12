@@ -270,7 +270,7 @@ fn parse_sampler_and_limits(body: &JsonValue) -> (SamplerConfig, usize, bool, Ve
 
 /// Sample the next token constrained to valid RFC-8259 JSON object continuations (`response_format`).
 /// Scans the top-128 logits first (~0.15 ms) and only falls back to a full-vocab scan when needed.
-fn sample_token_json(
+pub fn sample_token_json(
     logits: &[f32],
     recent_ids: &[u32],
     sampler: &SamplerConfig,

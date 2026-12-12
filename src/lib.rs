@@ -13,6 +13,8 @@ pub mod kernel;
 pub mod quantize;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod server;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod term;
 pub mod ternary;
 pub mod tmac;
 pub mod tokenizer;
