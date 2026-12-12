@@ -99,12 +99,19 @@ impl BpeTokenizer {
             .get("<|eot_id|>")
             .copied()
             .or_else(|| token_to_id.get("<end_of_turn>").copied())
+            .or_else(|| token_to_id.get("<|end|>").copied())
+            .or_else(|| token_to_id.get("<｜end▁of▁sentence｜>").copied())
             .or_else(|| {
                 let im_end = token_to_id.get("<|im_end|>").copied();
                 if im_end.is_some() && im_end != Some(eos_id) {
                     im_end
                 } else {
-                    token_to_id.get("<|endoftext|>").copied().filter(|&id| id != eos_id).or(im_end)
+                    token_to_id
+                        .get("<|end_of_text|>")
+                        .or_else(|| token_to_id.get("<|endoftext|>"))
+                        .copied()
+                        .filter(|&id| id != eos_id)
+                        .or(im_end)
                 }
             });
         let has_gemma_turns = token_to_id.contains_key("<start_of_turn>")
@@ -127,15 +134,16 @@ impl BpeTokenizer {
             .unwrap_or("gpt2");
         let is_gpt2_style = model_kind == "gpt2" || (!merge_ranks.is_empty() && model_kind != "llama");
 
-        // Collect special control tokens (`<|...|>`, Gemma `<start_of_turn>`/`<end_of_turn>`, `<bos>`/`<eos>`)
+        // Collect special control tokens (`<|...|>`, `<｜...｜>`, Gemma, Mistral `[INST]`, `<s>`/`</s>`)
         let mut special_tokens: Vec<(String, u32)> = Vec::new();
         for (i, tok) in vocab.iter().enumerate() {
             let is_pipe_special = tok.len() >= 5 && tok.starts_with("<|") && tok.ends_with("|>");
-            let is_gemma_special = matches!(
+            let is_deepseek_special = tok.starts_with("<｜") && tok.ends_with("｜>");
+            let is_known_special = matches!(
                 tok.as_str(),
-                "<start_of_turn>" | "<end_of_turn>" | "<bos>" | "<eos>" | "<s>" | "</s>"
+                "<start_of_turn>" | "<end_of_turn>" | "<bos>" | "<eos>" | "<s>" | "</s>" | "[INST]" | "[/INST]"
             );
-            if is_pipe_special || is_gemma_special {
+            if is_pipe_special || is_deepseek_special || is_known_special {
                 special_tokens.push((tok.clone(), i as u32));
             }
         }
@@ -240,6 +248,17 @@ impl BpeTokenizer {
             && self.token_to_id.contains_key("<|im_end|>");
         let has_gemma_turns = self.token_to_id.contains_key("<start_of_turn>")
             && self.token_to_id.contains_key("<end_of_turn>");
+        let has_granite_roles = self.token_to_id.contains_key("<|start_of_role|>")
+            && self.token_to_id.contains_key("<|end_of_role|>");
+        let has_deepseek_turns = self.token_to_id.contains_key("<｜User｜>")
+            && self.token_to_id.contains_key("<｜Assistant｜>");
+        let has_phi3_turns = self.token_to_id.contains_key("<|user|>")
+            && self.token_to_id.contains_key("<|assistant|>")
+            && self.token_to_id.contains_key("<|end|>");
+        let has_zephyr_turns = self.token_to_id.contains_key("<|user|>")
+            && self.token_to_id.contains_key("<|assistant|>");
+        let has_mistral_inst = self.token_to_id.contains_key("[INST]")
+            && self.token_to_id.contains_key("[/INST]");
 
         let mut s = String::new();
         if has_llama3_headers {
@@ -279,6 +298,52 @@ impl BpeTokenizer {
             }
             s.push_str(user_msg);
             s.push_str("<end_of_turn>\n<start_of_turn>model\n");
+        } else if has_granite_roles {
+            if !system.is_empty() {
+                s.push_str("<|start_of_role|>system<|end_of_role|>");
+                s.push_str(system);
+                s.push_str("<|end_of_text|>\n");
+            }
+            for (u, a) in history {
+                s.push_str("<|start_of_role|>user<|end_of_role|>");
+                s.push_str(u);
+                s.push_str("<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>");
+                s.push_str(a);
+                s.push_str("<|end_of_text|>\n");
+            }
+            s.push_str("<|start_of_role|>user<|end_of_role|>");
+            s.push_str(user_msg);
+            s.push_str("<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>");
+        } else if has_deepseek_turns {
+            if !system.is_empty() {
+                s.push_str(system);
+            }
+            for (u, a) in history {
+                s.push_str("<｜User｜>");
+                s.push_str(u);
+                s.push_str("<｜Assistant｜>");
+                s.push_str(a);
+                s.push_str("<｜end▁of▁sentence｜>");
+            }
+            s.push_str("<｜User｜>");
+            s.push_str(user_msg);
+            s.push_str("<｜Assistant｜>");
+        } else if has_phi3_turns {
+            if !system.is_empty() && self.token_to_id.contains_key("<|system|>") {
+                s.push_str("<|system|>\n");
+                s.push_str(system);
+                s.push_str("<|end|>\n");
+            }
+            for (u, a) in history {
+                s.push_str("<|user|>\n");
+                s.push_str(u);
+                s.push_str("<|end|>\n<|assistant|>\n");
+                s.push_str(a);
+                s.push_str("<|end|>\n");
+            }
+            s.push_str("<|user|>\n");
+            s.push_str(user_msg);
+            s.push_str("<|end|>\n<|assistant|>\n");
         } else if has_chatml_headers {
             if !system.is_empty() {
                 s.push_str("<|im_start|>system\n");
@@ -295,6 +360,43 @@ impl BpeTokenizer {
             s.push_str("<|im_start|>user\n");
             s.push_str(user_msg);
             s.push_str("<|im_end|>\n<|im_start|>assistant\n");
+        } else if has_zephyr_turns {
+            if !system.is_empty() && self.token_to_id.contains_key("<|system|>") {
+                s.push_str("<|system|>\n");
+                s.push_str(system);
+                s.push_str("</s>\n");
+            }
+            for (u, a) in history {
+                s.push_str("<|user|>\n");
+                s.push_str(u);
+                s.push_str("</s>\n<|assistant|>\n");
+                s.push_str(a);
+                s.push_str("</s>\n");
+            }
+            s.push_str("<|user|>\n");
+            s.push_str(user_msg);
+            s.push_str("</s>\n<|assistant|>\n");
+        } else if has_mistral_inst {
+            let mut sys_pending = !system.is_empty();
+            for (u, a) in history {
+                s.push_str("[INST] ");
+                if sys_pending {
+                    s.push_str(system);
+                    s.push_str("\n\n");
+                    sys_pending = false;
+                }
+                s.push_str(u);
+                s.push_str(" [/INST] ");
+                s.push_str(a);
+                s.push_str("</s> ");
+            }
+            s.push_str("[INST] ");
+            if sys_pending {
+                s.push_str(system);
+                s.push_str("\n\n");
+            }
+            s.push_str(user_msg);
+            s.push_str(" [/INST]");
         } else {
             if !system.is_empty() {
                 s.push_str(system);
@@ -489,7 +591,7 @@ impl BpeTokenizer {
         let mut is_first_chunk = true;
         while !rest.is_empty() {
             let mut earliest: Option<(usize, usize, u32)> = None;
-            if !self.special_tokens.is_empty() && rest.contains('<') {
+            if !self.special_tokens.is_empty() && (rest.contains('<') || rest.contains('[')) {
                 for (st, id) in &self.special_tokens {
                     if let Some(pos) = rest.find(st.as_str()) {
                         if earliest.map_or(true, |(ep, _, _)| pos < ep) {
@@ -541,7 +643,8 @@ impl BpeTokenizer {
             return String::new();
         };
         if (tok.starts_with("<|") && tok.ends_with("|>"))
-            || matches!(tok.as_str(), "<start_of_turn>" | "<end_of_turn>" | "<bos>" | "<eos>")
+            || (tok.starts_with("<｜") && tok.ends_with("｜>"))
+            || matches!(tok.as_str(), "<start_of_turn>" | "<end_of_turn>" | "<bos>" | "<eos>" | "<s>" | "</s>")
         {
             return String::new();
         }

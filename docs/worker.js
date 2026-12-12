@@ -9,17 +9,68 @@ const PRESETS = {
     sizeMB: 105.5,
     url: 'https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q4_K_M.gguf',
   },
+  'gemma-3-270m': {
+    name: 'Google Gemma-3-270M-IT (Q4_K_M, GeGLU + QK-Norm)',
+    sizeMB: 241.4,
+    url: 'https://huggingface.co/bartowski/google_gemma-3-270m-it-GGUF/resolve/main/google_gemma-3-270m-it-Q4_K_M.gguf',
+  },
+  'smollm2-360m': {
+    name: 'SmolLM2-360M-Instruct (Q4_K_M)',
+    sizeMB: 258.1,
+    url: 'https://huggingface.co/bartowski/SmolLM2-360M-Instruct-GGUF/resolve/main/SmolLM2-360M-Instruct-Q4_K_M.gguf',
+  },
+  'danube3-500m': {
+    name: 'H2O-Danube3-500M-Chat (Q4_K_M, Llama)',
+    sizeMB: 303.2,
+    url: 'https://huggingface.co/bartowski/h2o-danube3-500m-chat-GGUF/resolve/main/h2o-danube3-500m-chat-Q4_K_M.gguf',
+  },
+  'tinyllama-q2k': {
+    name: 'TinyLlama-1.1B-Chat (Q2_K, 1.1B)',
+    sizeMB: 460.7,
+    url: 'https://huggingface.co/TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF/resolve/main/tinyllama-1.1b-chat-v1.0.Q2_K.gguf',
+  },
   'qwen3-06b': {
-    name: 'Qwen3-0.6B (Q4_K_M, QK-Norm)',
+    name: 'Alibaba Qwen3-0.6B (Q4_K_M, Thinking + QK-Norm)',
     sizeMB: 462.0,
     url: 'https://huggingface.co/bartowski/Qwen_Qwen3-0.6B-GGUF/resolve/main/Qwen_Qwen3-0.6B-Q4_K_M.gguf',
+  },
+  'qwen25-coder-05b': {
+    name: 'Qwen2.5-Coder-0.5B-Instruct (Q4_K_M, Coding)',
+    sizeMB: 468.6,
+    url: 'https://huggingface.co/Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF/resolve/main/qwen2.5-coder-0.5b-instruct-q4_k_m.gguf',
   },
   'qwen25-05b': {
     name: 'Qwen2.5-0.5B-Instruct (Q4_K_M)',
     sizeMB: 491.4,
     url: 'https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf',
   },
+  'llama-32-1b-q2k': {
+    name: 'Meta Llama-3.2-1B-Instruct (Q2_K, 1.24B)',
+    sizeMB: 554.0,
+    url: 'https://huggingface.co/unsloth/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q2_K.gguf',
+  },
 };
+
+function parseHfSpecJs(spec) {
+  const s = (spec || '').trim();
+  if (/^hf:/i.test(s)) {
+    const rest = s.slice(3);
+    const colon = rest.indexOf(':');
+    if (colon <= 0) throw new Error('Use hf:<owner>/<repo>:<file.gguf>');
+    const repo = rest.slice(0, colon).replace(/^\/+|\/+$/g, '');
+    const file = rest.slice(colon + 1).replace(/^\/+/, '');
+    if (!repo.includes('/') || !file) throw new Error('Use hf:<owner>/<repo>:<file.gguf>');
+    return {
+      url: `https://huggingface.co/${repo}/resolve/main/${file}`,
+      label: file.split('/').pop() || file,
+    };
+  }
+  if (/^https?:\/\//i.test(s)) {
+    const clean = s.split('?')[0];
+    return { url: s, label: clean.split('/').pop() || 'custom.gguf' };
+  }
+  throw new Error('Enter hf:<owner>/<repo>:<file.gguf> or a direct https://huggingface.co/.../*.gguf URL');
+}
 
 const DB_NAME = 'bitnet-tryte-gguf-v1';
 const STORE_NAME = 'models';
@@ -284,6 +335,45 @@ async function loadPreset(id, enginePref) {
     type: 'loaded',
     id,
     label: preset.name,
+    model: res,
+    loadMs,
+    fromCache,
+    cachedKeys,
+    ...backendInfo,
+  });
+}
+
+async function loadHfUrl(spec, enginePref) {
+  const { url, label } = parseHfSpecJs(spec);
+  abortRequested = true;
+  await initWasm();
+  unloadAll();
+
+  const cacheKey = 'hf:' + label;
+  let bytes = await idbGet(cacheKey);
+  let fromCache = true;
+  if (!bytes) {
+    fromCache = false;
+    self.postMessage({ type: 'progress', stage: 'downloading', loaded: 0, total: 250 * 1048576, pct: 0 });
+    bytes = await fetchWithProgress(url, 250 * 1048576);
+    self.postMessage({ type: 'progress', stage: 'caching', loaded: bytes.byteLength, total: bytes.byteLength, pct: 100 });
+    await idbPut(cacheKey, bytes);
+  }
+  self.postMessage({ type: 'progress', stage: 'compiling', loaded: bytes.byteLength, total: bytes.byteLength, pct: 100 });
+  const t0 = performance.now();
+  const loadIntoWasm = () => {
+    withWasmBytes(bytes, (p, n) => wasm.wasm_load_gguf_bytes(p, n));
+    return readResultJson();
+  };
+  const res = loadIntoWasm();
+  if (res.error) throw new Error(res.error);
+  const backendInfo = await maybePromoteToWebGpu(enginePref || 'auto', loadIntoWasm);
+  const loadMs = performance.now() - t0;
+  const cachedKeys = await idbKeys();
+  self.postMessage({
+    type: 'loaded',
+    id: cacheKey,
+    label,
     model: res,
     loadMs,
     fromCache,
@@ -569,6 +659,8 @@ self.onmessage = async (ev) => {
       await initWasm();
     } else if (msg.type === 'load_preset') {
       await loadPreset(msg.id, msg.engine);
+    } else if (msg.type === 'load_hf_url') {
+      await loadHfUrl(msg.spec, msg.engine);
     } else if (msg.type === 'load_demo') {
       await loadDemo(msg.engine);
     } else if (msg.type === 'load_file') {

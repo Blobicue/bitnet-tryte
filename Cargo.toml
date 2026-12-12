@@ -1,8 +1,8 @@
 [package]
 name = "bitnet-tryte"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2021"
-description = "Zero-dependency pure-Rust 1.58-bit BitNet, Gemma 2/3, Qwen3, Phi-3/4 & universal GGUF (I2_S/TQ1_0/Q3_K/Q4_K/Q5_K/Q6_K/Q5_0/Q4_0/Q8_0) LLM engine with Ed25519-signed P2P .tchain model blockchain, WebGPU WGSL, WASM simd128, NEON/AVX2, and OpenAI HTTP/SSE server"
+description = "Zero-dependency pure-Rust 1.58-bit BitNet & 34-model HuggingFace GGUF Hub (Gemma 2/3, Qwen3, Phi-3/4, Granite, DeepSeek-R1, Falcon3, Llama-3, Mistral; I2_S/TQ1_0/Q2_K..Q6_K/Q4_0..Q8_0) with Ed25519 P2P .tchain blockchain, WebGPU WGSL, WASM simd128, and NEON/AVX2"
 license = "MIT"
 repository = "https://github.com/Blobicue/bitnet-tryte"
 readme = "README.md"

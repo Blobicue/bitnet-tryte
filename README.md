@@ -7,26 +7,25 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Dependencies: 0](https://img.shields.io/badge/crates.io%20deps-0-brightgreen.svg)](Cargo.toml)
 
-A **zero-dependency pure-Rust** (`0` external crates!) 1.58-bit balanced-ternary (`{-1, 0, +1}`), **Google Gemma 2/3**, **Alibaba Qwen3**, **Microsoft Phi-3/3.5/4**, & universal **GGUF (`I2_S`, `TQ1_0`, `TQ2_0`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q5_0`, `Q4_0`, `Q8_0`, `F16`, `BF16`, `F32`)** LLM inference engine with a built-in **Ed25519-Signed P2P `.tchain` Model Blockchain**, **OpenAI-compatible HTTP/SSE server**, **interactive PowerShell Control Center**, and **full-model browser WebGPU WGSL + WASM `simd128` Web Worker** engine!
+A **zero-dependency pure-Rust** (`0` external crates!) 1.58-bit balanced-ternary (`{-1, 0, +1}`) & **34-Model HuggingFace GGUF Hub** (`I2_S`, `TQ1_0`, `TQ2_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q5_0`, `Q4_0`, `Q8_0`, `F16`, `BF16`, `F32`) supporting **BitNet-2B, Google Gemma 2/3, Alibaba Qwen2.5/Coder/Math & Qwen3, DeepSeek-R1, Microsoft Phi-3.5/4, IBM Granite-3.3, TII Falcon3, H2O-Danube3, Meta Llama-3.1/3.2, Mistral-7B, TinyLlama, & SmolLM2** — with an **Ed25519-Signed P2P `.tchain` Model Blockchain**, **OpenAI HTTP/SSE server**, **interactive PowerShell Control Center**, and **full-model browser WebGPU WGSL + WASM `simd128` Web Worker** engine!
 
-> **Chat on your browser GPU & sync Ed25519 `.tchain` blockchains (zero servers, zero install, zero crates):** [**`https://blobicue.github.io/bitnet-tryte/`**](https://blobicue.github.io/bitnet-tryte/)
-> Click one button to load **`SmolLM2-135M-Instruct` (`105 MB`, `78.3 tok/s` WebGPU WGSL)**, **`Qwen3-0.6B` (`462 MB`, QK-Norm)**, or **`Qwen2.5-0.5B` (`491 MB`)**, mine or **P2P-sync an Ed25519-signed `.tchain` blockchain** in Tab 4, or load an on-chain model straight into WebGPU chat!
+> **Run 9 HuggingFace models (or paste ANY `hf:owner/repo:file.gguf` URL) on your browser GPU (zero servers, zero install, zero crates):** [**`https://blobicue.github.io/bitnet-tryte/`**](https://blobicue.github.io/bitnet-tryte/)
+> Click one button to load **`SmolLM2-135M`** (`105 MB`, `78.3 tok/s` WebGPU), **`Google Gemma-3-270M-IT`** (`241 MB`, **`45.2 tok/s` WebGPU**, 262k vocab!), **`SmolLM2-360M`**, **`H2O-Danube3-500M`**, **`TinyLlama-1.1B Q2_K`**, **`Qwen3-0.6B`**, **`Qwen2.5-Coder-0.5B`**, **`Qwen2.5-0.5B`**, or **`Llama-3.2-1B Q2_K`** — or mine & P2P-sync Ed25519-signed `.tchain` blockchains in Tab 4!
 
-## Highlights (`v0.11.0`)
+## Highlights (`v0.12.0`)
+- **34-Model Verified HuggingFace GGUF Hub + Universal `hf:owner/repo:file.gguf` Pull (`src/hub.rs`, `docs/index.html`)**:
+  - **34 verified live HuggingFace presets** organized into 6 categories (`bitnet-tryte models [browser|coding|reasoning|gemma|qwen|llama|phi]`): **1.58-Bit Ternary** (`bitnet-2b`), **9 Browser & Edge models (< 560 MB)** (`smollm2-135m`, `gemma-3-270m`, `smollm2-360m`, `danube3-500m`, `tinyllama-q2k`, `qwen3-0.6b`, `qwen2.5-coder-0.5b`, `qwen2.5-0.5b`, `llama-3.2-1b-q2k`), **Compact Chat** (`tinyllama-1.1b`, `gemma-3-1b`, `llama-3.2-1b`, `smollm2-1.7b`, `falcon3-1b`, `qwen2.5-1.5b`), **Reasoning & Math** (`qwen2.5-math-1.5b`, `deepseek-r1-1.5b`, `qwen3-1.7b`, `qwen3-4b`, `deepseek-r1-7b`), **Coding** (`qwen2.5-coder-1.5b/3b/7b`), and **Mid / Pro 2B–8B** (`granite-3.3-2b`, `gemma-2-2b`, `falcon3-3b`, `llama-3.2-3b`, `qwen2.5-3b`, `gemma-3-4b`, `phi-4-mini`, `phi-3.5-mini`, `mistral-7b`, `llama-3.1-8b`).
+  - **Pull ANY HuggingFace GGUF directly** in both CLI (`bitnet-tryte run hf:<owner>/<repo>:<file.gguf>`) and **Browser Tab 1** (`Pull HF` box) — zero crates, cached in `~/.cache/bitnet-tryte/models/` or browser IndexedDB, and embeddable straight into `.tchain` blockchains (`bitnet-tryte chain embed models.tchain <preset|hf:...>`).
+- **Broader Architecture & Quantization Engine (`Q2_K`, `Q3_K`, IBM Granite, Phi-4 Partial RoPE, 8 Chat Templates)**:
+  - Native **`GGML_TYPE_Q2_K`** (`84 B / 256 weights`, `2.625 bpw`, unlocking `TinyLlama-1.1B` & `Llama-3.2-1B` inside browser tabs!) and **`GGML_TYPE_Q3_K`** (`110 B / 256 weights`).
+  - **Microsoft Phi-3.5 / Phi-4-Mini** zero-copy fused `attn_qkv`/`ffn_up` slicing + partial RoPE (`rope.dimension_count`) + LongRoPE `rope_factors_short.weight` + NeoX RoPE; **IBM Granite-3.3** `embedding_scale`/`attention.scale`/`residual_scale`/`logit_scale`.
+  - **8 native auto-detected chat templates**: Llama-3, Gemma 2/3, IBM Granite, DeepSeek-R1, Phi-3/4, ChatML (Qwen/SmolLM2), TinyLlama/Zephyr, and Mistral `[INST]`.
+- **8-Shader Full-Model Browser WebGPU WGSL Engine (`docs/webgpu_llm.js`)**:
+  - Full Gemma 2/3, Qwen3, Granite, Phi, Llama, & BitNet parity (`WGSL_HEAD_RMSNORM`, `embed_scale`, `GeGLU`, `post_attn_norm`/`post_ffn_norm`, dual local/global RoPE + Sliding Window Attention, residual/logit scaling, softcapping) — verified live running **Google `Gemma-3-270M-IT` (`262k` vocab)** at **`45.2 tok/s`** with bit-exact greedy parity vs native Rust!
 - **Pure-Rust RFC 8032 Ed25519 Signing + P2P `.tchain` Sync (`src/ed25519.rs` & `src/chain_net.rs`, `0` Crates!)**:
-  - Built-in FIPS 180-4 **SHA-512** + **RFC 8032 Ed25519** (`bitnet-tryte chain keygen publisher.tkey`, verified against RFC 8032 Section 7.1 Vectors 1–3) signs `MODEL_INLINE`, `MODEL_MANIFEST`, and `INFER_RECEIPT` blocks (`--key publisher.tkey`) and verifies every signature automatically in `chain verify` and Browser Tab 4.
-  - Zero-dependency CORS-enabled HTTP/1.1 P2P sync node (`bitnet-tryte chain serve models.tchain --port 8090`, serving `/chain/info`, `/chain/block/<h>`, `/chain/proof/<model>/<idx>`, `/chain/raw`) + incremental pull-and-verify client (`bitnet-tryte chain sync local.tchain http://127.0.0.1:8090`) and live **Tab 4 Browser Peer Sync**.
-- **Broader Model Families (`Q3_K`, Microsoft Phi-3/3.5/4, Alibaba Qwen3) + Full Browser WebGPU WGSL Parity**:
-  - Native **`GGML_TYPE_Q3_K`** (`110 B / 256 weights`, `3.44 bpw`), **Microsoft Phi-3 / Phi-3.5 / Phi-4** zero-copy row-slicing for fused `attn_qkv.weight` & `ffn_up.weight`, plus new **`qwen3-0.6b`** (`208.0 tok/s` prefill, **`73.10 tok/s`** decode!) and **`phi-3.5-mini`** presets (`8` presets total).
-  - Upgraded **`docs/webgpu_llm.js`** to 8 compact WGSL shaders (adding `WGSL_HEAD_RMSNORM`, `embed_scale`, `GeGLU`, `post_attn_norm`/`post_ffn_norm`, dual local/global RoPE + Sliding Window Attention, and attention/final logit softcapping) for full Gemma 2/3 & Qwen3 browser WebGPU parity!
-- **Zero-Dep PowerShell / Terminal Control Center (`bitnet-tryte ui` & `src/term.rs`)**:
-  - Native Windows VT100 TrueColor + UTF-8 console init (`kernel32.dll` FFI, `0` crates) with pixel-aligned rounded Unicode cards, interactive **`bitnet-tryte ui`** launcher (1-key chat across all 8 presets, `.tchain` Studio with Keygen/Serve/Sync, Local Web Server, Benchmarks), live shard-mining progress bars, and in-chat slash commands (`/help`, `/temp`, `/max`, `/json on|off`, `/system`, `/save <file.md>`, `/stats`, `/reset`, `/clear`).
-- **Built-In Hybrid Model Blockchain (`.tchain` — `src/chain.rs`, `0` Crates!)**:
-  - FIPS 180-4 **SHA-256** + **domain-separated Binary Merkle Trees** + Proof-of-Work block headers (`chain init|embed|list|inspect|verify|run|keygen|serve|sync`). Compact 1.58-bit models embed inline (`MODEL_INLINE`); full LLMs (`SmolLM2-135M`, `Gemma-3-1B`, `Qwen3-0.6B`, `Phi-3.5-mini`, `BitNet-2B`) split across Merkle-linked `MODEL_SHARD` blocks + verifiable `INFER_RECEIPT` blocks.
-- **Zero external dependencies**: Pure Rust stdlib (`edition = 2021`). Live on [**crates.io**](https://crates.io/crates/bitnet-tryte) (`cargo install bitnet-tryte`) — `31/31` unit tests, `0` warnings (`-D warnings`), `0` crates.
-- **Ollama-Style One-Command Presets (`models`, `pull`, `run`, `serve`) & RFC-8259 Constrained JSON Mode**:
-  - Presets: `bitnet-2b`, `gemma-3-1b`, `gemma-2-2b`, `qwen3-0.6b`, `phi-3.5-mini`, `llama-3.2-1b`, `qwen2.5-0.5b`, `smollm2-135m`, plus `response_format: { "type": "json_object" }` and embedded offline Web Chat UI (`127.0.0.1:8080`).
-- **Triple-Arch K-Quant SIMD (`ARM64 NEON`, `x86_64 AVX2`, `WASM simd128`) + Lock-Free Spin-Then-Park Pool (`62.6–67.6 tok/s` on `BitNet-2B`!)** + **5-Platform Prebuilt Binaries** + **Tryte-VM Hardware Parity**.
+  - FIPS 180-4 **SHA-256 / SHA-512**, **RFC 8032 Ed25519** (`chain keygen`), **domain-separated Binary Merkle Trees**, signed models & receipts (`--key`), CORS HTTP/1.1 P2P sync node (`chain serve`), incremental pull client (`chain sync`), and live **Tab 4 Browser Peer Sync**.
+- **Zero-Dep PowerShell / Terminal Control Center (`bitnet-tryte ui`) + OpenAI HTTP/SSE Server + RFC-8259 JSON Mode**:
+  - Live on [**crates.io**](https://crates.io/crates/bitnet-tryte) (`cargo install bitnet-tryte`) — `31/31` unit tests, `0` warnings (`-D warnings`), `0` crates, 5-platform prebuilt binaries, and Tryte-VM Hardware Parity.
 
 ## Measured End-to-End Real-Checkpoint Benchmarks
 Measured in `--release` on a 12-core **Snapdragon X Elite (`aarch64-pc-windows-msvc`, default `8`-thread Spin-Then-Park `TmacPool`)** + browser **WebGPU WGSL (Adreno-7xx)** & single-threaded **WASM `simd128` (V8)**:
@@ -39,6 +38,10 @@ Measured in `--release` on a 12-core **Snapdragon X Elite (`aarch64-pc-windows-m
 | **`Alibaba Qwen3-0.6B`** (`q_dim=2048` + QK-Norm, 152k vocab) | `Q4_K` + `Q6_K` | `530.0 MB` | **`208.0 tok/s`** | **`73.10 tok/s`** |
 | **`Llama-3.2-1B-Instruct`** (`F16`, 1.24B) | `Q4_K` + `Q6_K` | `1,058.1 MB` | **`145.6 tok/s`** | **`53.66–63.49 tok/s`** |
 | **`Qwen2.5-0.5B-Instruct`** (`Q8` head, 630M) | `Q5_0` + `Q4_K` + `Q6_K` + `Q8_0` | `641.3 MB` | **`230.5 tok/s`** | **`90.66 tok/s`** |
+| **`Google Gemma-3-270M-IT`** (native CPU, 262k vocab) | `Q5_0` + `Q4_K` + `Q8_0` | `235.0 MB` | **`422.3 tok/s`** | **`115.02 tok/s`** |
+| **`Google Gemma-3-270M-IT`** (**Browser WebGPU WGSL**, 262k vocab) | `Q8_32` GPU (`gemma3`) | **`361.9 MB` VRAM** | `< 0.1 s` | **`45.2 tok/s`** |
+| **`H2O.ai Danube3-500M-Chat`** (500M, Llama arch) | `Q4_K` + `Q6_K` | `369.7 MB` | **`286.6 tok/s`** | **`99.05 tok/s`** |
+| **`TinyLlama-1.1B-Chat`** (1.1B, `Q2_K` + `Q3_K`) | `Q2_K` + `Q3_K` + `Q6_K` | `563.2 MB` | **`27.1 tok/s`** | **`24.65 tok/s`** |
 | **`SmolLM2-135M-Instruct`** (native & **`.tchain` 26-shard**, 135M) | `Q5_0` + `Q4_K` + `Q6_K` + `Q8_0` | `124.1 MB` | **`429.5–614.0 tok/s`** | **`216.4–247.3 tok/s`** |
 | **`SmolLM2-135M-Instruct`** (**Browser WebGPU WGSL**) | `Q8_32` GPU (from `Q4_K_M`) | **`189.9 MB` VRAM** | `< 0.1 s` | **`78.3 tok/s`** |
 | **`SmolLM2-135M-Instruct`** (**Browser WASM `simd128` 1T**) | `Q5_0` + `Q4_K` + `Q6_K` + `Q8_0` | **`98.8 MB` RAM** | **`22.1 tok/s`** | **`31.5 tok/s`** |
@@ -51,10 +54,13 @@ cargo install bitnet-tryte
 # Interactive PowerShell / Terminal Control Center (1-key chat, server, .tchain Studio, bench):
 bitnet-tryte ui
 
-# List built-in model presets & run Microsoft BitNet-2B or Google Gemma-3-1B in ONE command:
+# Browse all 34 verified HuggingFace presets (filter by browser/coding/reasoning/gemma):
 bitnet-tryte models
-bitnet-tryte run bitnet-2b
-bitnet-tryte run gemma-3-1b
+bitnet-tryte models browser
+bitnet-tryte run gemma-3-270m
+bitnet-tryte run deepseek-r1-1.5b
+# Or pull & run ANY HuggingFace GGUF directly:
+bitnet-tryte run hf:bartowski/SmolLM2-360M-Instruct-GGUF:SmolLM2-360M-Instruct-Q4_K_M.gguf
 
 # Embed & Ed25519-sign models in a .tchain blockchain, serve over P2P HTTP, and sync:
 bitnet-tryte chain keygen publisher.tkey
@@ -88,7 +94,7 @@ If you use `bitnet-tryte` in research or software, please cite the archived Zeno
   author       = {Cruise, Owen},
   title        = {{bitnet-tryte: Zero-Dependency Pure-Rust 1.58-Bit BitNet \& Universal GGUF Inference Engine}},
   year         = {2026},
-  version      = {0.11.0},
+  version      = {0.12.0},
   publisher    = {Zenodo},
   doi          = {10.5281/zenodo.25087354},
   url          = {https://doi.org/10.5281/zenodo.25087354}

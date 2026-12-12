@@ -146,8 +146,8 @@
       <div class="brand">
         <div class="logo">{-1}</div>
         <div>
-          <h1>bitnet-tryte <span id="ver" style="color:var(--cyan);font-family:var(--mono);font-size:15px;">v0.11.0</span></h1>
-          <div class="subtitle">Zero-Dependency Pure-Rust 1.58-Bit BitNet, Gemma 2/3, Qwen3, Phi-3/4 &amp; Universal GGUF &middot; WebGPU WGSL + Ed25519 P2P <code>.tchain</code></div>
+          <h1>bitnet-tryte <span id="ver" style="color:var(--cyan);font-family:var(--mono);font-size:15px;">v0.12.0</span></h1>
+          <div class="subtitle">Zero-Dependency Pure-Rust 1.58-Bit BitNet &amp; 34-Model HuggingFace GGUF Hub (Gemma 2/3, Qwen3, Phi-3/4, Granite, DeepSeek-R1, Falcon3, Llama-3, Mistral)</div>
         </div>
       </div>
       <div class="links">
@@ -180,9 +180,19 @@
         </p>
         <div class="row">
           <select id="preset-select" style="flex:1;min-width:200px;">
-            <option value="smollm2-135m">SmolLM2-135M-Instruct Q4_K_M (105 MB — Fast)</option>
-            <option value="qwen3-06b">Qwen3-0.6B Q4_K_M (462 MB — QK-Norm)</option>
-            <option value="qwen25-05b">Qwen2.5-0.5B-Instruct Q4_K_M (491 MB — Smart)</option>
+            <optgroup label="Ultra-Fast Tiny (105–303 MB)">
+              <option value="smollm2-135m">SmolLM2-135M-Instruct Q4_K_M (105 MB — Ultra-Fast)</option>
+              <option value="gemma-3-270m">Google Gemma-3-270M-IT Q4_K_M (241 MB — GeGLU + QK-Norm)</option>
+              <option value="smollm2-360m">SmolLM2-360M-Instruct Q4_K_M (258 MB — Fast Chat)</option>
+              <option value="danube3-500m">H2O-Danube3-500M-Chat Q4_K_M (303 MB — Llama Arch)</option>
+            </optgroup>
+            <optgroup label="Reasoning, Coding &amp; 1B Class (461–554 MB)">
+              <option value="tinyllama-q2k">TinyLlama-1.1B-Chat Q2_K (461 MB — 1.1B in Browser)</option>
+              <option value="qwen3-06b">Alibaba Qwen3-0.6B Q4_K_M (462 MB — Thinking + QK-Norm)</option>
+              <option value="qwen25-coder-05b">Qwen2.5-Coder-0.5B-Instruct Q4_K_M (469 MB — Coding)</option>
+              <option value="qwen25-05b">Qwen2.5-0.5B-Instruct Q4_K_M (491 MB — Smart Chat)</option>
+              <option value="llama-32-1b-q2k">Meta Llama-3.2-1B-Instruct Q2_K (554 MB — 1.24B Llama-3)</option>
+            </optgroup>
           </select>
         </div>
         <div class="row">
@@ -196,6 +206,22 @@
           <button class="btn primary" id="btn-load-preset" disabled style="flex:1;">Load Model into Browser</button>
           <button class="btn" id="btn-load-demo" disabled title="Instant 400 KB built-in TQ1_0 demo">Demo</button>
         </div>
+        <div class="row" style="margin-bottom:8px;">
+          <input id="hf-url-input" type="text" placeholder="Any HF GGUF: hf:owner/repo:file.gguf or https://..." style="flex:1;min-width:160px;font-size:11.5px;" />
+          <button class="btn" id="btn-load-hf" disabled style="padding:7px 10px;font-size:12px;">Pull HF</button>
+        </div>
+        <details style="margin:6px 0 10px;font-size:11.5px;color:var(--muted);">
+          <summary style="cursor:pointer;color:var(--cyan);font-family:var(--mono);">All 34 CLI &amp; .tchain HuggingFace Presets (click to view)</summary>
+          <div style="margin-top:6px;padding:8px 10px;background:var(--bg);border:1px solid var(--border);border-radius:8px;font-family:var(--mono);line-height:1.55;">
+            <div><b style="color:var(--emerald);">1.58b Ternary:</b> <code>bitnet-2b</code></div>
+            <div><b style="color:var(--cyan);">Browser/Edge:</b> <code>smollm2-135m</code>, <code>gemma-3-270m</code>, <code>smollm2-360m</code>, <code>danube3-500m</code>, <code>tinyllama-q2k</code>, <code>qwen3-0.6b</code>, <code>qwen2.5-coder-0.5b</code>, <code>qwen2.5-0.5b</code>, <code>llama-3.2-1b-q2k</code></div>
+            <div><b style="color:var(--text);">Compact Chat:</b> <code>tinyllama-1.1b</code>, <code>gemma-3-1b</code>, <code>llama-3.2-1b</code>, <code>smollm2-1.7b</code>, <code>falcon3-1b</code>, <code>qwen2.5-1.5b</code></div>
+            <div><b style="color:var(--amber);">Reasoning/Math:</b> <code>qwen2.5-math-1.5b</code>, <code>deepseek-r1-1.5b</code>, <code>qwen3-1.7b</code>, <code>qwen3-4b</code>, <code>deepseek-r1-7b</code></div>
+            <div><b style="color:var(--emerald);">Coding:</b> <code>qwen2.5-coder-1.5b</code>, <code>qwen2.5-coder-3b</code>, <code>qwen2.5-coder-7b</code></div>
+            <div><b style="color:var(--text);">Mid / Pro (2B–8B):</b> <code>granite-3.3-2b</code>, <code>gemma-2-2b</code>, <code>falcon3-3b</code>, <code>llama-3.2-3b</code>, <code>qwen2.5-3b</code>, <code>gemma-3-4b</code>, <code>phi-4-mini</code>, <code>phi-3.5-mini</code>, <code>mistral-7b</code>, <code>llama-3.1-8b</code></div>
+            <div style="margin-top:4px;color:var(--muted);">Run any via CLI: <code>bitnet-tryte run &lt;preset&gt;</code> or embed: <code>bitnet-tryte chain embed models.tchain &lt;preset&gt;</code></div>
+          </div>
+        </details>
         <div class="prog-wrap" id="prog-wrap">
           <div class="prog-label"><span id="prog-stage">Downloading...</span><span id="prog-pct">0%</span></div>
           <div class="prog-track"><div class="prog-fill" id="prog-fill"></div></div>
@@ -416,6 +442,7 @@
         updateCacheLabel(m.cachedKeys);
         $('btn-load-preset').disabled = false;
         $('btn-load-demo').disabled = false;
+        $('btn-load-hf').disabled = false;
         if (m.webgpu && m.webgpu.available) {
           $('gpu-status').textContent = `Full-Model WGSL Ready (${m.webgpu.adapterName || 'GPU'})`;
         }
@@ -443,6 +470,7 @@
         $('prog-wrap').style.display = 'none';
         $('btn-load-preset').disabled = false;
         $('btn-load-demo').disabled = false;
+        $('btn-load-hf').disabled = false;
         modelLoaded = true;
         activeModelIsDemo = (m.id === 'demo-tq1');
         chatHistory = [];
@@ -500,6 +528,7 @@
         $('prog-wrap').style.display = 'none';
         $('btn-load-preset').disabled = false;
         $('btn-load-demo').disabled = false;
+        $('btn-load-hf').disabled = false;
         $('btn-chat-send').disabled = !modelLoaded;
         $('btn-chat-stop').style.display = 'none';
         appendMsg('sys', 'Error: ' + m.error);
@@ -511,13 +540,25 @@
   $('btn-load-preset').addEventListener('click', () => {
     $('btn-load-preset').disabled = true;
     $('btn-load-demo').disabled = true;
+    $('btn-load-hf').disabled = true;
     $('btn-chat-send').disabled = true;
     worker.postMessage({ type: 'load_preset', id: $('preset-select').value, engine: $('engine-select').value });
+  });
+
+  $('btn-load-hf').addEventListener('click', () => {
+    const spec = ($('hf-url-input').value || '').trim();
+    if (!spec) return;
+    $('btn-load-preset').disabled = true;
+    $('btn-load-demo').disabled = true;
+    $('btn-load-hf').disabled = true;
+    $('btn-chat-send').disabled = true;
+    worker.postMessage({ type: 'load_hf_url', spec, engine: $('engine-select').value });
   });
 
   $('btn-load-demo').addEventListener('click', () => {
     $('btn-load-preset').disabled = true;
     $('btn-load-demo').disabled = true;
+    $('btn-load-hf').disabled = true;
     worker.postMessage({ type: 'load_demo', engine: $('engine-select').value });
   });
 

@@ -19,7 +19,8 @@ use bitnet_tryte::gguf_model::{
     GgufBitnetModel, GgufKvCache, KvQuantMode, LoadOptions, SamplerConfig,
 };
 use bitnet_tryte::hub::{
-    find_local_preset, print_presets_table, pull_preset, resolve_model_arg, PRESETS,
+    find_local_preset, find_preset, parse_hf_spec, print_presets_table,
+    print_presets_table_filtered, pull_preset, resolve_model_arg, PRESETS,
 };
 use bitnet_tryte::json::JsonObjectState;
 use bitnet_tryte::server::{run_server, sample_token_json, ServerConfig};
@@ -1623,32 +1624,46 @@ fn cmd_ui_chain_studio() {
 fn cmd_ui() {
     loop {
         term::clear_screen();
+        let featured: [&str; 8] = [
+            "bitnet-2b",
+            "gemma-3-270m",
+            "qwen3-0.6b",
+            "qwen2.5-coder-0.5b",
+            "deepseek-r1-1.5b",
+            "gemma-3-1b",
+            "phi-4-mini",
+            "smollm2-135m",
+        ];
         let mut lines = vec![
             format!(
-                "{} {} · {} · {} threads",
+                "{} {} · {} · {} threads · {} HF models",
                 term::dim("Engine :"),
                 term::emerald(TmacMatrix::simd_backend_name()),
                 term::bold("0 crates"),
-                default_threads()
+                default_threads(),
+                PRESETS.len()
             ),
             String::new(),
-            term::bold("  Chat with a Model Preset (auto-pulls if not cached):"),
+            term::bold("  Featured HuggingFace Models (type 1-8, any preset alias, or hf:owner/repo:file.gguf):"),
         ];
-        for (idx, p) in PRESETS.iter().enumerate() {
-            let cached = find_local_preset(p).is_some();
-            let badge = if cached { term::bold_emerald("● CACHED") } else { term::dim("○ cloud ") };
-            lines.push(format!(
-                "  {} {:<14} {} {:>4} MB  {}",
-                term::bold_cyan(&format!("[{}]", idx + 1)),
-                term::bold(p.alias),
-                badge,
-                p.size_mb,
-                term::dim(&term::truncate_plain(p.display_name, 42)),
-            ));
+        for (idx, alias) in featured.iter().enumerate() {
+            if let Some(p) = find_preset(alias) {
+                let cached = find_local_preset(p).is_some();
+                let badge = if cached { term::bold_emerald("● LOCAL ") } else { term::dim("○ hf    ") };
+                lines.push(format!(
+                    "  {} {:<18} {} {:>4} MB  {}",
+                    term::bold_cyan(&format!("[{}]", idx + 1)),
+                    term::bold(p.alias),
+                    badge,
+                    p.size_mb,
+                    term::dim(&term::truncate_plain(p.display_name, 38)),
+                ));
+            }
         }
         lines.push(String::new());
-        lines.push(term::bold("  Tools & Infrastructure:"));
-        lines.push(format!("  {}  Open .tchain Model Blockchain Studio (embed, verify, run with receipts)", term::bold_violet("[C] Blockchain")));
+        lines.push(term::bold("  Hub, Blockchain & Tools:"));
+        lines.push(format!("  {}  Browse all {} HuggingFace presets (filter by browser/coding/reasoning)", term::bold_cyan("[M] Model Hub "), PRESETS.len()));
+        lines.push(format!("  {}  Open .tchain Model Blockchain Studio (embed, Ed25519 sign, serve, sync)", term::bold_violet("[C] Blockchain")));
         lines.push(format!("  {}  Start OpenAI HTTP/SSE Server + Offline Web UI (http://127.0.0.1:8080/)", term::bold_emerald("[S] Web Server")));
         lines.push(format!("  {}  Run Live T-MAC SIMD Benchmark (1T & {}T)", term::bold_amber("[B] Benchmark "), default_threads()));
         lines.push(format!("  {}  Run Tryte-VM Set CR/CM Hardware Parity Audit", term::cyan("[P] Parity    ")));
@@ -1663,19 +1678,42 @@ fn cmd_ui() {
             ),
             &lines,
         );
-        let Some(choice) = prompt_line(&format!("\n{} ", term::bold_cyan("Select [1-6 / C / S / B / P / Q] ›"))) else {
+        let Some(choice) = prompt_line(&format!("\n{} ", term::bold_cyan("Select [1-8 / M / C / S / B / P / Q or alias/hf:...] ›"))) else {
             break;
         };
-        let c = choice.trim().to_ascii_lowercase();
+        let raw_choice = choice.trim();
+        let c = raw_choice.to_ascii_lowercase();
         if let Ok(num) = c.parse::<usize>() {
-            if num >= 1 && num <= PRESETS.len() {
-                let alias = PRESETS[num - 1].alias.to_string();
-                cmd_chat(&[alias]);
+            if num >= 1 && num <= featured.len() {
+                cmd_chat(&[featured[num - 1].to_string()]);
                 let _ = prompt_line(&term::dim("\nPress Enter to return to dashboard..."));
                 continue;
             }
         }
+        if find_preset(raw_choice).is_some() || parse_hf_spec(raw_choice).is_some() {
+            cmd_chat(&[raw_choice.to_string()]);
+            let _ = prompt_line(&term::dim("\nPress Enter to return to dashboard..."));
+            continue;
+        }
         match c.as_str() {
+            "m" | "models" | "hub" => {
+                let filt = prompt_line(&format!("{} ", term::bold_cyan("Filter [Enter=all / browser / coding / reasoning / gemma / qwen / llama / phi] ›")));
+                print_presets_table_filtered(filt.as_deref());
+                if let Some(pick) = prompt_line(&format!("\n{} ", term::bold_cyan("Enter preset # (1-34), alias, hf:..., or Enter to go back ›"))) {
+                    let p_trim = pick.trim();
+                    if !p_trim.is_empty() {
+                        let target = if let Ok(n) = p_trim.parse::<usize>() {
+                            PRESETS.get(n.saturating_sub(1)).map(|p| p.alias.to_string())
+                        } else {
+                            Some(p_trim.to_string())
+                        };
+                        if let Some(t) = target {
+                            cmd_chat(&[t]);
+                            let _ = prompt_line(&term::dim("\nPress Enter to return to dashboard..."));
+                        }
+                    }
+                }
+            }
             "c" | "chain" => cmd_ui_chain_studio(),
             "s" | "serve" => {
                 if let Some(m) = prompt_line(&format!("{} ", term::bold_cyan("Preset or .gguf to serve [smollm2-135m] ›"))) {
@@ -1706,7 +1744,7 @@ fn main() {
     }
     match args[0].as_str() {
         "ui" | "menu" | "dashboard" => cmd_ui(),
-        "models" | "list" => print_presets_table(),
+        "models" | "list" => print_presets_table_filtered(args.get(1).map(|s| s.as_str())),
         "pull" => {
             if args.len() < 2 {
                 eprintln!("Usage: bitnet-tryte pull <preset>");

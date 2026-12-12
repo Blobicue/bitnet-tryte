@@ -426,7 +426,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   const WGSL_VEC_ADD = /* wgsl */ `
 struct AddCfg {
   n: u32,
-  _p0: u32,
+  scale: f32,
   _p1: u32,
   _p2: u32,
 };
@@ -438,7 +438,7 @@ struct AddCfg {
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let i = gid.x;
   if (i >= cfg.n) { return; }
-  x_buf[i] = x_buf[i] + y_buf[i];
+  x_buf[i] = x_buf[i] + y_buf[i] * cfg.scale;
 }
 `;
 
@@ -804,7 +804,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       const attnCfgGlobalBuf = mkAttnCfg(0);
       const attnCfgLocalBuf = sliding_window > 0 ? mkAttnCfg(sliding_window) : attnCfgGlobalBuf;
       const actCfgBuf = this._makeUniformU32([d_ff, act_mode, 0, 0]);
-      const addCfgBuf = this._makeUniformU32([d_model, 0, 0, 0]);
+      const residual_scale = meta.residual_scale || 1.0;
+      const addCfgBuf = this._makeUniformMixed({ u0: d_model, f1: residual_scale });
 
       this.ffnActBg = d.createBindGroup({
         layout: this.pipelines.ffnAct.getBindGroupLayout(0),
@@ -1157,6 +1158,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       const mapped = new Float32Array(this.logitsReadBuf.getMappedRange());
       const copy = new Float32Array(mapped);
       this.logitsReadBuf.unmap();
+      const logitScale = this.meta && this.meta.logit_scale ? this.meta.logit_scale : 1.0;
+      if (logitScale > 0 && logitScale !== 1.0) {
+        const inv = 1.0 / logitScale;
+        for (let i = 0; i < copy.length; i++) {
+          copy[i] *= inv;
+        }
+      }
       const cap = this.meta && this.meta.final_logit_softcap ? this.meta.final_logit_softcap : 0;
       if (cap > 0) {
         for (let i = 0; i < copy.length; i++) {

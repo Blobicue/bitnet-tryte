@@ -642,8 +642,9 @@ pub extern "C" fn wasm_gpu_model_meta() -> usize {
             FfnActivation::SiLU => "silu",
         };
         let has_local_rope = m.rope_local.is_some();
+        let rot_dim = m.rope.inv_freqs().len() * 2;
         set_result(format!(
-            "{{\"arch\":{},\"name\":{},\"n_layers\":{},\"d_model\":{},\"n_heads\":{},\"n_kv_heads\":{},\"head_dim\":{},\"q_dim\":{},\"d_ff\":{},\"vocab_size\":{},\"rms_eps\":{:.10e},\"use_relu2\":{},\"ffn_act\":{},\"neox_rope\":{},\"embed_scale\":{:.8},\"attn_scale\":{:.10e},\"attn_logit_softcap\":{:.6},\"final_logit_softcap\":{:.6},\"sliding_window\":{},\"has_local_rope\":{has_local_rope},\"has_untied_lm_head\":{has_untied},\"has_attn_sub_norm\":{has_attn_sub},\"has_ffn_sub_norm\":{has_ffn_sub},\"has_qkv_bias\":{has_qkv_bias}}}",
+            "{{\"arch\":{},\"name\":{},\"n_layers\":{},\"d_model\":{},\"n_heads\":{},\"n_kv_heads\":{},\"head_dim\":{},\"rot_dim\":{rot_dim},\"q_dim\":{},\"d_ff\":{},\"vocab_size\":{},\"rms_eps\":{:.10e},\"use_relu2\":{},\"ffn_act\":{},\"neox_rope\":{},\"embed_scale\":{:.8},\"attn_scale\":{:.10e},\"attn_logit_softcap\":{:.6},\"final_logit_softcap\":{:.6},\"residual_scale\":{:.8},\"logit_scale\":{:.8},\"sliding_window\":{},\"has_local_rope\":{has_local_rope},\"has_untied_lm_head\":{has_untied},\"has_attn_sub_norm\":{has_attn_sub},\"has_ffn_sub_norm\":{has_ffn_sub},\"has_qkv_bias\":{has_qkv_bias}}}",
             json_escape(&c.arch),
             json_escape(&m.model_name),
             c.n_layers,
@@ -662,6 +663,8 @@ pub extern "C" fn wasm_gpu_model_meta() -> usize {
             c.attn_scale,
             c.attn_logit_softcap,
             c.final_logit_softcap,
+            c.residual_scale,
+            c.logit_scale,
             c.sliding_window,
         ))
     })

@@ -23,6 +23,7 @@ pub enum GgmlType {
     Q4_0 = 2,
     Q5_0 = 6,
     Q8_0 = 8,
+    Q2_K = 10,
     Q3_K = 11,
     Q4_K = 12,
     Q5_K = 13,
@@ -42,6 +43,7 @@ impl GgmlType {
             2 => Self::Q4_0,
             6 => Self::Q5_0,
             8 => Self::Q8_0,
+            10 => Self::Q2_K,
             11 => Self::Q3_K,
             12 => Self::Q4_K,
             13 => Self::Q5_K,
@@ -61,6 +63,7 @@ impl GgmlType {
             Self::Q4_0 => 2,
             Self::Q5_0 => 6,
             Self::Q8_0 => 8,
+            Self::Q2_K => 10,
             Self::Q3_K => 11,
             Self::Q4_K => 12,
             Self::Q5_K => 13,
@@ -80,6 +83,7 @@ impl GgmlType {
             Self::Q4_0 => "Q4_0",
             Self::Q5_0 => "Q5_0",
             Self::Q8_0 => "Q8_0",
+            Self::Q2_K => "Q2_K",
             Self::Q3_K => "Q3_K",
             Self::Q4_K => "Q4_K",
             Self::Q5_K => "Q5_K",
@@ -100,6 +104,7 @@ impl GgmlType {
             Self::Q4_0 => Some((32, 18)),
             Self::Q5_0 => Some((32, 22)),
             Self::Q8_0 => Some((32, 34)),
+            Self::Q2_K => Some((256, 84)),
             Self::Q3_K => Some((256, 110)),
             Self::Q4_K => Some((256, 144)),
             Self::Q5_K => Some((256, 176)),
@@ -936,6 +941,117 @@ pub fn dequantize_q5_k(bytes: &[u8], n_elements: usize) -> Vec<f32> {
     out
 }
 
+/// Encode a `256`-multiple `f32` slice into `llama.cpp`-exact `GGML_TYPE_Q2_K` bytes
+/// (`84 bytes / 256 weights = 2.625 bpw`).
+pub fn quantize_row_q2_k(src: &[f32]) -> Vec<u8> {
+    assert_eq!(src.len() % QK_K, 0, "Q2_K requires length multiple of 256");
+    let nb = src.len() / QK_K;
+    let mut out = Vec::with_capacity(nb * 84);
+    for b in 0..nb {
+        let blk = &src[b * QK_K..(b + 1) * QK_K];
+        let mut sub_s = [0.0f32; 16];
+        let mut sub_m = [0.0f32; 16];
+        let mut max_s = 0.0f32;
+        let mut max_m = 0.0f32;
+        for ib in 0..16 {
+            let mut mn = f32::INFINITY;
+            let mut mx = f32::NEG_INFINITY;
+            for i in 0..16 {
+                let v = blk[ib * 16 + i];
+                mn = mn.min(v);
+                mx = mx.max(v);
+            }
+            let min_neg = (-mn).max(0.0);
+            let scale = (mx + min_neg) / 3.0;
+            sub_s[ib] = scale;
+            sub_m[ib] = min_neg;
+            max_s = max_s.max(scale);
+            max_m = max_m.max(min_neg);
+        }
+        let d = max_s / 15.0;
+        let dmin = max_m / 15.0;
+        let d_f16 = f32_to_f16(d);
+        let dmin_f16 = f32_to_f16(dmin);
+        let d_eff = f16_to_f32(d_f16);
+        let dm_eff = f16_to_f32(dmin_f16);
+        let inv_d = if d_eff > 0.0 { 1.0 / d_eff } else { 0.0 };
+        let inv_dm = if dm_eff > 0.0 { 1.0 / dm_eff } else { 0.0 };
+
+        let mut scales = [0u8; 16];
+        let mut q_all = [0u8; 256];
+        for ib in 0..16 {
+            let sc = (sub_s[ib] * inv_d).round().clamp(0.0, 15.0) as u8;
+            let m = (sub_m[ib] * inv_dm).round().clamp(0.0, 15.0) as u8;
+            scales[ib] = (sc & 0x0F) | ((m & 0x0F) << 4);
+            let dl = d_eff * (sc as f32);
+            let ml = dm_eff * (m as f32);
+            let inv_dl = if dl > 0.0 { 1.0 / dl } else { 0.0 };
+            for i in 0..16 {
+                q_all[ib * 16 + i] = ((blk[ib * 16 + i] + ml) * inv_dl).round().clamp(0.0, 3.0) as u8;
+            }
+        }
+
+        let mut qs = [0u8; 64];
+        for half in 0..2 {
+            let q = &mut qs[half * 32..(half + 1) * 32];
+            for j in 0..4 {
+                let shift = j * 2;
+                let base0 = half * 128 + j * 32;
+                for l in 0..16 {
+                    q[l] |= (q_all[base0 + l] & 3) << shift;
+                    q[l + 16] |= (q_all[base0 + 16 + l] & 3) << shift;
+                }
+            }
+        }
+        out.extend_from_slice(&scales);
+        out.extend_from_slice(&qs);
+        out.extend_from_slice(&d_f16.to_le_bytes());
+        out.extend_from_slice(&dmin_f16.to_le_bytes());
+    }
+    out
+}
+
+/// Dequantize `llama.cpp`-exact `GGML_TYPE_Q2_K` bytes (`84 B / 256 weights`) into `Vec<f32>`.
+pub fn dequantize_q2_k(bytes: &[u8], n_elements: usize) -> Vec<f32> {
+    assert_eq!(n_elements % QK_K, 0);
+    let nb = n_elements / QK_K;
+    assert_eq!(bytes.len(), nb * 84);
+    let mut out = vec![0.0f32; n_elements];
+    for b in 0..nb {
+        let raw = &bytes[b * 84..(b + 1) * 84];
+        let scales = &raw[0..16];
+        let qs = &raw[16..80];
+        let d = f16_to_f32(u16::from_le_bytes([raw[80], raw[81]]));
+        let dmin = f16_to_f32(u16::from_le_bytes([raw[82], raw[83]]));
+        let dst = &mut out[b * QK_K..(b + 1) * QK_K];
+        let mut is = 0usize;
+        let mut pos = 0usize;
+        for half in 0..2 {
+            let q = &qs[half * 32..(half + 1) * 32];
+            for j in 0..4 {
+                let shift = j * 2;
+                let sc0 = scales[is];
+                is += 1;
+                let dl0 = d * ((sc0 & 0x0F) as f32);
+                let ml0 = dmin * ((sc0 >> 4) as f32);
+                for l in 0..16 {
+                    dst[pos] = dl0 * (((q[l] >> shift) & 3) as f32) - ml0;
+                    pos += 1;
+                }
+                let sc1 = scales[is];
+                is += 1;
+                let dl1 = d * ((sc1 & 0x0F) as f32);
+                let ml1 = dmin * ((sc1 >> 4) as f32);
+                for l in 0..16 {
+                    dst[pos] = dl1 * (((q[l + 16] >> shift) & 3) as f32) - ml1;
+                    pos += 1;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Dequantize `llama.cpp`-exact `GGML_TYPE_Q4_K` bytes (`144 B / 256 weights`) into `Vec<f32>`.
 pub fn dequantize_q4_k(bytes: &[u8], n_elements: usize) -> Vec<f32> {
     assert_eq!(n_elements % QK_K, 0);
@@ -1389,6 +1505,7 @@ impl GgufFile {
             GgmlType::Q4_0 => Ok(dequantize_q4_0(raw, n)),
             GgmlType::Q5_0 => Ok(dequantize_q5_0(raw, n)),
             GgmlType::Q8_0 => Ok(dequantize_q8_0(raw, n)),
+            GgmlType::Q2_K => Ok(dequantize_q2_k(raw, n)),
             GgmlType::Q3_K => Ok(dequantize_q3_k(raw, n)),
             GgmlType::Q4_K => Ok(dequantize_q4_k(raw, n)),
             GgmlType::Q5_K => Ok(dequantize_q5_k(raw, n)),

@@ -92,6 +92,8 @@ pub struct GgufModelConfig {
     pub attn_logit_softcap: f32,
     pub final_logit_softcap: f32,
     pub sliding_window: usize,
+    pub residual_scale: f32,
+    pub logit_scale: f32,
 }
 
 pub struct GgufLayer {
@@ -128,11 +130,12 @@ pub struct RopeCache {
 }
 
 impl RopeCache {
-    pub fn new(head_dim: usize, theta: f32, rope_freqs: Option<&[f32]>, max_pos: usize) -> Self {
-        let half = head_dim / 2;
+    pub fn new(head_dim: usize, rot_dim: usize, theta: f32, rope_freqs: Option<&[f32]>, max_pos: usize) -> Self {
+        let rdim = rot_dim.min(head_dim);
+        let half = rdim / 2;
         let mut inv_freqs = Vec::with_capacity(half);
         for i in 0..half {
-            let base = 1.0f32 / theta.powf((2 * i) as f32 / (head_dim as f32));
+            let base = 1.0f32 / theta.powf((2 * i) as f32 / (rdim as f32));
             let scale = rope_freqs.and_then(|f| f.get(i).copied()).unwrap_or(1.0);
             inv_freqs.push(base / scale);
         }
@@ -900,22 +903,41 @@ impl GgufBitnetModel {
         } else {
             FfnActivation::SiLU
         };
-        let neox_rope = is_bitnet || arch == "qwen2" || arch == "qwen2moe" || arch == "qwen3" || is_gemma;
-        let embed_scale = if is_gemma { (d_model as f32).sqrt() } else { 1.0 };
+        let neox_rope = is_bitnet
+            || arch == "qwen2"
+            || arch == "qwen2moe"
+            || arch == "qwen3"
+            || arch == "phi3"
+            || arch == "phi2"
+            || is_gemma;
+        let embed_scale = if is_gemma {
+            (d_model as f32).sqrt()
+        } else {
+            get_f32("embedding_scale", 1.0)
+        };
+        let explicit_attn_scale = get_f32("attention.scale", 0.0);
         let pre_attn_scalar = get_f32("attention.query_pre_attn_scalar", 0.0);
-        let attn_scale = if pre_attn_scalar > 0.0 {
+        let attn_scale = if explicit_attn_scale > 0.0 {
+            explicit_attn_scale
+        } else if pre_attn_scalar > 0.0 {
             1.0 / pre_attn_scalar.sqrt()
         } else {
             1.0 / (head_dim as f32).sqrt()
         };
         let attn_logit_softcap = get_f32("attn_logit_softcapping", 0.0);
         let final_logit_softcap = get_f32("final_logit_softcapping", 0.0);
+        let residual_scale = get_f32("residual_scale", 1.0);
+        let logit_scale = get_f32("logit_scale", 1.0);
         let sliding_window = get_u32("attention.sliding_window").unwrap_or(0);
-        let rope_freqs = gguf.read_tensor_f32("rope_freqs.weight").ok();
-        let rope = RopeCache::new(head_dim, rope_theta, rope_freqs.as_deref(), 4096);
+        let rot_dim = get_u32("rope.dimension_count").unwrap_or(head_dim).min(head_dim);
+        let rope_freqs = gguf
+            .read_tensor_f32("rope_freqs.weight")
+            .or_else(|_| gguf.read_tensor_f32("rope_factors_short.weight"))
+            .ok();
+        let rope = RopeCache::new(head_dim, rot_dim, rope_theta, rope_freqs.as_deref(), 4096);
         let rope_local = if arch == "gemma3" || gguf.metadata.contains_key(&format!("{arch}.rope.freq_base_local")) {
             let local_theta = get_f32("rope.freq_base_local", 10_000.0);
-            Some(RopeCache::new(head_dim, local_theta, None, 4096))
+            Some(RopeCache::new(head_dim, rot_dim, local_theta, None, 4096))
         } else {
             None
         };
@@ -1066,6 +1088,8 @@ impl GgufBitnetModel {
                 attn_logit_softcap,
                 final_logit_softcap,
                 sliding_window,
+                residual_scale,
+                logit_scale,
             },
             model_name,
             tokenizer,
@@ -1333,12 +1357,14 @@ impl GgufBitnetModel {
                         &mut xn[b * d..(b + 1) * d],
                     );
                 }
+                let rs = self.cfg.residual_scale;
                 for i in 0..batch * d {
-                    x[i] += xn[i];
+                    x[i] += xn[i] * rs;
                 }
             } else {
+                let rs = self.cfg.residual_scale;
                 for i in 0..batch * d {
-                    x[i] += proj[i];
+                    x[i] += proj[i] * rs;
                 }
             }
 
@@ -1384,12 +1410,14 @@ impl GgufBitnetModel {
                         &mut xn[b * d..(b + 1) * d],
                     );
                 }
+                let rs = self.cfg.residual_scale;
                 for i in 0..batch * d {
-                    x[i] += xn[i];
+                    x[i] += xn[i] * rs;
                 }
             } else {
+                let rs = self.cfg.residual_scale;
                 for i in 0..batch * d {
-                    x[i] += proj[i];
+                    x[i] += proj[i] * rs;
                 }
             }
         }
@@ -1411,6 +1439,12 @@ impl GgufBitnetModel {
                 EmbeddingTable::Q8(q_emb) => {
                     pool.gemv_q8(q_emb, &sc.xn, &mut sc.logits);
                 }
+            }
+        }
+        if self.cfg.logit_scale > 0.0 && self.cfg.logit_scale != 1.0 {
+            let inv = 1.0 / self.cfg.logit_scale;
+            for l in sc.logits.iter_mut() {
+                *l *= inv;
             }
         }
         if self.cfg.final_logit_softcap > 0.0 {
@@ -1522,12 +1556,14 @@ impl GgufBitnetModel {
             }
             if let Some(post) = &blk.post_attn_norm {
                 rms_norm_weighted(&sc.proj, post, self.cfg.rms_eps, &mut sc.xn);
+                let rs = self.cfg.residual_scale;
                 for i in 0..d {
-                    sc.x[i] += sc.xn[i];
+                    sc.x[i] += sc.xn[i] * rs;
                 }
             } else {
+                let rs = self.cfg.residual_scale;
                 for i in 0..d {
-                    sc.x[i] += sc.proj[i];
+                    sc.x[i] += sc.proj[i] * rs;
                 }
             }
 
@@ -1552,12 +1588,14 @@ impl GgufBitnetModel {
             }
             if let Some(post) = &blk.post_ffn_norm {
                 rms_norm_weighted(&sc.proj, post, self.cfg.rms_eps, &mut sc.xn);
+                let rs = self.cfg.residual_scale;
                 for i in 0..d {
-                    sc.x[i] += sc.xn[i];
+                    sc.x[i] += sc.xn[i] * rs;
                 }
             } else {
+                let rs = self.cfg.residual_scale;
                 for i in 0..d {
-                    sc.x[i] += sc.proj[i];
+                    sc.x[i] += sc.proj[i] * rs;
                 }
             }
         }
@@ -1576,6 +1614,12 @@ impl GgufBitnetModel {
                 EmbeddingTable::Q8(q) => {
                     pool.gemv_q8(q, &sc.xn, &mut sc.logits);
                 }
+            }
+        }
+        if self.cfg.logit_scale > 0.0 && self.cfg.logit_scale != 1.0 {
+            let inv = 1.0 / self.cfg.logit_scale;
+            for l in sc.logits.iter_mut() {
+                *l *= inv;
             }
         }
         if self.cfg.final_logit_softcap > 0.0 {
