@@ -1125,10 +1125,10 @@ fn main(
     _uploadStagedQ8Matrix(wasm, readJsonFn, extraMeta) {
       const info = readJsonFn();
       if (info.error) throw new Error(info.error);
-      const qsPtr = wasm.wasm_gpu_u32_ptr();
-      const qsLen = wasm.wasm_gpu_u32_len();
-      const scPtr = wasm.wasm_gpu_f32_ptr();
-      const scLen = wasm.wasm_gpu_f32_len();
+      const qsPtr = wasm.wasm_gpu_u32_ptr() >>> 0;
+      const qsLen = wasm.wasm_gpu_u32_len() >>> 0;
+      const scPtr = wasm.wasm_gpu_f32_ptr() >>> 0;
+      const scLen = wasm.wasm_gpu_f32_len() >>> 0;
       const qsView = new Uint32Array(wasm.memory.buffer, qsPtr, qsLen);
       const scView = new Float32Array(wasm.memory.buffer, scPtr, scLen);
       const qsBuf = this._uploadTypedArray(qsView);
@@ -1149,7 +1149,7 @@ fn main(
 
     _uploadStagedF32Vec(wasm, len) {
       if (!len) return null;
-      const ptr = wasm.wasm_gpu_f32_ptr();
+      const ptr = wasm.wasm_gpu_f32_ptr() >>> 0;
       const view = new Float32Array(wasm.memory.buffer, ptr, len);
       return this._uploadTypedArray(view);
     }
@@ -2325,13 +2325,13 @@ fn main(
         wasm.wasm_vision_stage_layer_q8(li, slot);
         const info = readJsonFn();
         if (info.error) throw new Error(info.error);
-        const qs = new Uint32Array(wasm.memory.buffer, wasm.wasm_gpu_u32_ptr(), wasm.wasm_gpu_u32_len());
-        const sc = new Float32Array(wasm.memory.buffer, wasm.wasm_gpu_f32_ptr(), wasm.wasm_gpu_f32_len());
+        const qs = new Uint32Array(wasm.memory.buffer, wasm.wasm_gpu_u32_ptr() >>> 0, wasm.wasm_gpu_u32_len() >>> 0);
+        const sc = new Float32Array(wasm.memory.buffer, wasm.wasm_gpu_f32_ptr() >>> 0, wasm.wasm_gpu_f32_len() >>> 0);
         return { rows: info.rows, cols: info.cols, bpr: info.cols / 32, qsBuf: this._upload(qs), scBuf: this._upload(sc) };
       };
       const uploadVec = (li, kind) => {
         const len = wasm.wasm_vision_stage_layer_vec(li, kind);
-        const v = new Float32Array(wasm.memory.buffer, wasm.wasm_gpu_f32_ptr(), len);
+        const v = new Float32Array(wasm.memory.buffer, wasm.wasm_gpu_f32_ptr() >>> 0, len);
         return this._upload(v);
       };
 
@@ -2342,7 +2342,7 @@ fn main(
         this.patchMat = uploadMat(0, 6);
         this.patchB = uploadVec(0, 10);
         const posLen = wasm.wasm_vision_stage_layer_vec(0, 11);
-        const posView = new Float32Array(wasm.memory.buffer, wasm.wasm_gpu_f32_ptr(), posLen);
+        const posView = new Float32Array(wasm.memory.buffer, wasm.wasm_gpu_f32_ptr() >>> 0, posLen);
         this.posEmb = this._upload(posView, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC);
       }
 

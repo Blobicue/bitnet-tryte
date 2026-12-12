@@ -49,6 +49,9 @@ pub struct BpeTokenizer {
     pub add_bos_default: bool,
     pub add_space_prefix: bool,
     pub is_gpt2_style: bool,
+    /// True when `tokenizer.chat_template` explicitly selects ChatML (`<|im_start|>`) over Llama-3 headers
+    /// (e.g. Dolphin-3.0-Llama-3.2, Hermes-3-Llama-3.2).
+    pub prefer_chatml: bool,
     /// Recognized special/control tokens (e.g. `<|begin_of_text|>`, `<|start_header_id|>`, `<|eot_id|>`).
     pub special_tokens: Vec<(String, u32)>,
     byte_to_unicode: [char; 256],
@@ -95,26 +98,38 @@ impl BpeTokenizer {
             .get("tokenizer.ggml.eos_token_id")
             .and_then(|v| v.as_u32())
             .unwrap_or(1);
-        let eot_id = token_to_id
-            .get("<|eot_id|>")
-            .copied()
-            .or_else(|| token_to_id.get("<end_of_turn>").copied())
-            .or_else(|| token_to_id.get("[|endofturn|]").copied())
-            .or_else(|| token_to_id.get("<|end|>").copied())
-            .or_else(|| token_to_id.get("<｜end▁of▁sentence｜>").copied())
-            .or_else(|| {
-                let im_end = token_to_id.get("<|im_end|>").copied();
-                if im_end.is_some() && im_end != Some(eos_id) {
-                    im_end
-                } else {
-                    token_to_id
-                        .get("<|end_of_text|>")
-                        .or_else(|| token_to_id.get("<|endoftext|>"))
-                        .copied()
-                        .filter(|&id| id != eos_id)
-                        .or(im_end)
-                }
-            });
+        let chat_template = gguf
+            .metadata
+            .get("tokenizer.chat_template")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let prefer_chatml = chat_template.contains("<|im_start|>")
+            && token_to_id.contains_key("<|im_start|>")
+            && token_to_id.contains_key("<|im_end|>");
+        let eot_id = if prefer_chatml {
+            token_to_id.get("<|im_end|>").copied()
+        } else {
+            token_to_id
+                .get("<|eot_id|>")
+                .copied()
+                .or_else(|| token_to_id.get("<end_of_turn>").copied())
+                .or_else(|| token_to_id.get("[|endofturn|]").copied())
+                .or_else(|| token_to_id.get("<|end|>").copied())
+                .or_else(|| token_to_id.get("<｜end▁of▁sentence｜>").copied())
+                .or_else(|| {
+                    let im_end = token_to_id.get("<|im_end|>").copied();
+                    if im_end.is_some() && im_end != Some(eos_id) {
+                        im_end
+                    } else {
+                        token_to_id
+                            .get("<|end_of_text|>")
+                            .or_else(|| token_to_id.get("<|endoftext|>"))
+                            .copied()
+                            .filter(|&id| id != eos_id)
+                            .or(im_end)
+                    }
+                })
+        };
         let has_gemma_turns = token_to_id.contains_key("<start_of_turn>")
             && token_to_id.contains_key("<end_of_turn>");
         let has_chatml_only = token_to_id.contains_key("<|im_start|>")
@@ -163,6 +178,7 @@ impl BpeTokenizer {
             add_bos_default,
             add_space_prefix,
             is_gpt2_style,
+            prefer_chatml,
             special_tokens,
             byte_to_unicode,
             unicode_to_byte,
@@ -213,6 +229,7 @@ impl BpeTokenizer {
             add_bos_default: true,
             add_space_prefix: false,
             is_gpt2_style: true,
+            prefer_chatml: false,
             special_tokens: Vec::new(),
             byte_to_unicode,
             unicode_to_byte,
@@ -266,7 +283,23 @@ impl BpeTokenizer {
             && self.token_to_id.contains_key("[/INST]");
 
         let mut s = String::new();
-        if has_llama3_headers {
+        if self.prefer_chatml && has_chatml_headers {
+            if !system.is_empty() {
+                s.push_str("<|im_start|>system\n");
+                s.push_str(system);
+                s.push_str("<|im_end|>\n");
+            }
+            for (u, a) in history {
+                s.push_str("<|im_start|>user\n");
+                s.push_str(u);
+                s.push_str("<|im_end|>\n<|im_start|>assistant\n");
+                s.push_str(a);
+                s.push_str("<|im_end|>\n");
+            }
+            s.push_str("<|im_start|>user\n");
+            s.push_str(user_msg);
+            s.push_str("<|im_end|>\n<|im_start|>assistant\n");
+        } else if has_llama3_headers {
             if !system.is_empty() {
                 s.push_str("<|start_header_id|>system<|end_header_id|>\n\n");
                 s.push_str(system);
@@ -779,5 +812,21 @@ mod tests {
         assert_eq!(*ids.last().unwrap(), e_id);
         assert!(tok.is_stop_token(e_id));
         assert_eq!(tok.decode(&ids), "user");
+    }
+
+    #[test]
+    fn chatml_template_overrides_llama3_vocab_headers() {
+        let mut tok = BpeTokenizer::demo_bpe();
+        for s in ["<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>", "<|im_start|>", "<|im_end|>"] {
+            let id = tok.vocab.len() as u32;
+            tok.vocab.push(s.into());
+            tok.token_to_id.insert(s.into(), id);
+            tok.special_tokens.push((s.into(), id));
+        }
+        tok.prefer_chatml = true;
+        tok.eot_id = tok.token_to_id.get("<|im_end|>").copied();
+        let formatted = tok.format_chat_prompt("Sys", &[], "Hi");
+        assert!(formatted.starts_with("<|im_start|>system\nSys<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"));
+        assert!(!formatted.contains("<|start_header_id|>"));
     }
 }

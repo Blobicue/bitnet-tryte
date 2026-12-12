@@ -7,11 +7,23 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Dependencies: 0](https://img.shields.io/badge/crates.io%20deps-0-brightgreen.svg)](Cargo.toml)
 
-A **zero-dependency pure-Rust** (`0` external crates!) 1.58-bit balanced-ternary (`{-1, 0, +1}`), **Sparse Mixture-of-Experts (`MoE`)**, & **103-Model HuggingFace GGUF Hub across 21+ AI Labs** (`I2_S`, `TQ1_0`, `TQ2_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `Q5_1`, `Q5_0`, `Q4_1`, `Q4_0`, `Q8_0`, `F16`, `BF16`, `F32`) supporting **BitNet-2B, TII Falcon3 1.58-Bit (1B–10B), IBM Granite-MoE (`A400M`/`A800M`), AllenAI OLMo 2 & OLMoE, Alibaba Qwen3-30B-A3B & Qwen2.5/3, Mistral Mixtral-8x7B/Small-24B/Ministral/Nemo, HuggingFace SmolLM2/SmolLM3, LG EXAONE 3.5 & Deep, InternLM2.5, Google Gemma 2/3 & MedGemma, DeepSeek-R1/Coder, Microsoft Phi-3.5/4, NVIDIA Nemotron, Meta Llama-3.1/3.2/CodeLlama, Dolphin 3.0, Hermes-3, EuroLLM, Salamandra, Yi-1.5, & SOLAR** — with **Ed25519-Signed `X-Tchain-Receipt` OpenAI & Ollama APIs**, **Multi-Model `.tchain` Cartridges**, **Split-View PowerShell Control Center**, and **full-model browser WebGPU `Q4_32` + WASM `simd128`** engine!
+A **zero-dependency pure-Rust** (`0` external crates!) 1.58-bit balanced-ternary (`{-1, 0, +1}`), **Sparse Mixture-of-Experts (`MoE`)**, & **105-Model HuggingFace GGUF Hub across 21+ AI Labs** (`I2_S`, `TQ1_0`, `TQ2_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `Q5_1`, `Q5_0`, `Q4_1`, `Q4_0`, `Q8_0`, `F16`, `BF16`, `F32`) supporting **BitNet-2B, TII Falcon3 1.58-Bit (1B–10B), SmolVLM Vision (256M/500M), Whisper-Tiny Voice STT, IBM Granite-MoE (`A400M`/`A800M`), AllenAI OLMo 2 & OLMoE, Alibaba Qwen3-30B-A3B & Qwen2.5/3, Mistral Mixtral-8x7B/Small-24B/Ministral/Nemo, HuggingFace SmolLM2/SmolLM3, LG EXAONE 3.5 & Deep, InternLM2.5, Google Gemma 2/3 & MedGemma, DeepSeek-R1/Coder, Microsoft Phi-3.5/4, NVIDIA Nemotron, Meta Llama-3.1/3.2/CodeLlama, Dolphin 3.0, Hermes-3, EuroLLM, Salamandra, Yi-1.5, & SOLAR** — with **Ed25519-Signed `X-Tchain-Receipt` OpenAI & Ollama APIs**, **Multi-Model `.tchain` Cartridges**, **Split-View PowerShell Control Center**, and **full-model browser WebGPU `Q4_32` + WASM `simd128`** engine!
 
-> **Run Text + WebGPU SigLIP Vision (`SmolVLM-256M` at `63.6–72.8 tok/s` + Live Webcam) + Hands-Free Whisper Voice (`1.75× RT` WASM STT + TTS Loop), Sparse MoE (`IBM Granite-3.1-1B-A400M` at `36.3 tok/s`), PDF/Folder RAG & Ed25519 `.tchain` Vaults 100% locally in your browser (zero servers, zero install, zero crates):** [**`https://blobicue.github.io/bitnet-tryte/`**](https://blobicue.github.io/bitnet-tryte/)
+> **Run 24/24 WASM-Verified Browser Models + WebGPU SigLIP Vision (`SmolVLM-256M` at `63.6–72.8 tok/s` + Live Webcam) + Hands-Free Whisper Voice (`2.14× RT` WASM STT + TTS Loop), Sparse MoE (`IBM Granite-3.1-1B-A400M` at `36.3 tok/s`), PDF/Folder RAG & Ed25519 `.tchain` Vaults 100% locally in your browser (zero servers, zero install, zero crates):** [**`https://blobicue.github.io/bitnet-tryte/`**](https://blobicue.github.io/bitnet-tryte/)
 
-## Highlights (`v0.19.0`)
+## Highlights (`v0.20.0`)
+- **Exhaustive WASM Runtime Stress Test — `24/24` Browser Models, `17/17` GGUF Dtypes, `12/12` Architectures, & `105/105` HuggingFace Hub Presets Verified (`docs/verified_benchmarks.json`, `tests/wasm_stress_fixtures.rs`)**:
+  - **All 17 GGUF Quantization Formats (`17/17 PASS`)**: `F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `TQ1_0`, `TQ2_0`, and `I2_S` verified end-to-end inside `docs/bitnet_tryte.wasm` (header inspect, load, chat generation, L2-unit dense embedding, and `Q4_32`/`Q8_32` WebGPU staging).
+  - **All 12 Transformer Architectures + Vision + Voice (`15/15 PASS`, `32/32` total WASM fixtures)**: `bitnet`, `llama`, `qwen2`, `qwen3`, `gemma2`, `gemma3`, `phi3`, `granite` (Sparse MoE), `olmo2`, `smollm3`, `exaone`, `internlm2`, plus built-in `demo-tq1` (`1,008` ops, `27/27` Tryte-VM parity), `SmolVLM-256M` SigLIP `mmproj` (`12L`, `512×512`, `gpu_patch_conv=true`), and `Whisper-Tiny.en` WASM STT (`2.14× RT` -> `"The capital of France is Paris."`).
+  - **All 105 CLI HuggingFace Presets (`105/105 PASS`)**: Every preset URL audited live via HTTP Range + `wasm_inspect_gguf_header` inside `docs/bitnet_tryte.wasm` (`0` unsupported dtypes, `0` unsupported archs, `0` broken links).
+  - **All 24 Displayed Browser Models (`24/24 PASS`)**: Every model in the browser dropdown stress-tested end-to-end with real weights in BOTH `docs/bitnet_tryte.wasm` (`simd128` + WebGPU `Q4_32` staging) and native ARM64 NEON CLI, published live in `docs/verified_benchmarks.json` and surfaced as live verified badges & a 24-row benchmark ledger in `docs/index.html`!
+- **4 Real Runtime Bugs Caught & Fixed by the Stress Test (`50/50` unit tests, `-D warnings`)**:
+  - **Unsigned 32-Bit WASM Pointer Overflow (`>>> 0`, `docs/worker.js`, `docs/webgpu_llm.js`, `docs/index.html`)**: JS `WebAssembly` exports return signed `i32`, which turned negative once WASM linear memory crossed `2 GiB` (`0x80000000`), crashing 1B–2.4B models (`gemma-3-1b-q2k`, `gemma-3-1b`, `deepseek-r1-15b`, `bitnet-2b`). Coercing every pointer export with `>>> 0` unlocked all 1B–2.4B models in both WASM (`bitnet-2b`: **`15.91 tok/s`** single-thread WASM!) and live Chromium WebGPU `Q4_32` (**`gemma-3-1b-q2k`**: `650.6 MB` VRAM, **`21.8 tok/s`**, `0` console errors, signed `✓Ed25519` receipt!).
+  - **`1bitLLM/bitnet_b1_58-large` Per-Matrix `.scale` Tensors + `SiLU` + Standard RoPE (`src/tmac.rs`, `src/gguf_model.rs`)**: Added lossless `f32` `LinearLayer::Scaled` wrapper (CPU, batched GEMM, and WebGPU `Q4_32`/`Q8_32` export) and distinguished `1bitLLM` `bitnet` checkpoints (`SiLU` + interleaved RoPE + `.scale`) from Microsoft `bitnet-b1.58` (`ReLU²` + NeoX RoPE), turning `bitnet-large-07b` from gibberish into exact `"Paris. It is the capital of France..."` at **`80.63 tok/s`** native / **`10.05 tok/s`** WASM!
+  - **`tokenizer.chat_template` ChatML Precedence (`src/tokenizer.rs`)**: Honored `tokenizer.chat_template` when it selects `<|im_start|>`/`<|im_end|>` on Llama-3-derived fine-tunes (`Dolphin-3.0-1B`, `Hermes-3`), fixing `dolphin-30-1b-q2k` to emit exact `"The capital of France is Paris."` (`44.02 tok/s` native / `4.41 tok/s` WASM).
+  - **Linear RoPE Scaling (`rope.scale_linear` / `rope.scaling.type = "linear"`, `src/gguf_model.rs`)**: Applied linear frequency scaling in `RopeCache::new` (propagating automatically to WebGPU `inv_freqs`), fixing `deepseek-coder-13b` (`scale_linear = 4`) to emit exact `def add(a,b): return a+b` (`44.92 tok/s` native / `4.85 tok/s` WASM)!
+
+### Previous Highlights (`v0.19.0`)
 - **Full WebGPU WGSL SigLIP Vision Encoder + NEON Batched Patch Conv (`docs/webgpu_llm.js`, `src/vision.rs`, `src/wasm_api.rs`)**:
   - Added 3 dedicated vision compute shaders (`WGSL_VIS_LN`, `WGSL_VIS_GEMM_Q8`, and FlashAttention-style online-softmax `WGSL_VIS_BI_ATTN`) running **patch convolution + `pos_emb` + all 12 SigLIP ViT layers** in a single GPU submission (`95.2 MB` VRAM) — verified live in Chromium on Adreno-7xx (`0` console errors): **`3,020 ms`** full `512×512` SigLIP GPU encode (down from `4,301 ms` before GPU patch-conv and ~8–10× faster than single-threaded WASM!) + **`63.6–72.8 tok/s`** SmolVLM decode (`"House with red wall and brown roof. Sun in the upper left corner."`, signed `✓Ed25519`).
   - Native CLI `bitnet-tryte vision` also uses 8-core NEON batched `Q8` patch convolution: SigLIP encode dropped from **`4,411 ms → 2,627 ms` (`1.68×` faster)** with **`604 tok/s`** prefill and **`223.9 tok/s`** decode!
@@ -97,9 +109,46 @@ A **zero-dependency pure-Rust** (`0` external crates!) 1.58-bit balanced-ternary
 - **Zero-Dep PowerShell / Terminal Control Center (`bitnet-tryte ui`) + OpenAI HTTP/SSE Server + RFC-8259 JSON Mode**:
   - Live on [**crates.io**](https://crates.io/crates/bitnet-tryte) (`cargo install bitnet-tryte`) — `31/31` unit tests, `0` warnings (`-D warnings`), `0` crates, 5-platform prebuilt binaries, and Tryte-VM Hardware Parity.
 
-## Measured End-to-End Real-Checkpoint Benchmarks
-Measured in `--release` on a 12-core **Snapdragon X Elite (`aarch64-pc-windows-msvc`, default `8`-thread Spin-Then-Park `TmacPool`)** + browser **WebGPU WGSL (Adreno-7xx)** & single-threaded **WASM `simd128` (V8)**:
+## Verified End-to-End Benchmarks (`24/24` Browser Models + Multimodal + `1.58b` Ternary)
+Measured in `v0.20.0` on a 12-core **Snapdragon X Elite (`aarch64-pc-windows-msvc`, 8-thread NEON/dotprod `TmacPool`)**, **Node.js v24 single-thread `docs/bitnet_tryte.wasm` (`simd128`)**, and live **Chromium WebGPU `Q4_32` (Adreno-7xx)**. Machine-readable ledger: [`docs/verified_benchmarks.json`](docs/verified_benchmarks.json).
 
+### All 24 Displayed Browser Models (`24/24 PASS` in WASM `simd128` + Native NEON + WebGPU `Q4_32` Staging)
+
+| # | Browser Preset ID | Arch (`L`×`d`) | Size (MiB) | WASM `simd128` (1T) | Native NEON (8T) | WebGPU `Q4_32` | Verified Status |
+|---:|---|---|---:|---:|---:|---|---|
+| 1 | `smolvlm-256m` (+`mmproj`) | `llama` (`30×576`) | `166.9` | **`31.49 tok/s`** | **`89.14 tok/s`** | `✓` (`63.6–72.8` live) | `✓ PASS` (+Vision) |
+| 2 | `smollm2-135m` | `llama` (`30×576`) | `100.6` | **`31.78 tok/s`** | **`214.84 tok/s`** | `✓` (`66.0–78.3` live) | `✓ PASS` |
+| 3 | `gemma-3-270m` | `gemma3` (`18×640`) | `241.4` | **`22.38 tok/s`** | **`121.13 tok/s`** | `✓` (`40.7–45.2` live) | `✓ PASS` |
+| 4 | `smollm2-360m` | `llama` (`32×960`) | `258.1` | **`10.72 tok/s`** | **`115.30 tok/s`** | `✓` | `✓ PASS` |
+| 5 | `qwen3-06b-q2k` | `qwen3` (`28×1024`) | `282.5` | **`10.66 tok/s`** | **`86.52 tok/s`** | `✓` | `✓ PASS` |
+| 6 | `danube3-500m` | `llama` (`16×1536`) | `303.2` | **`12.99 tok/s`** | **`94.19 tok/s`** | `✓` | `✓ PASS` |
+| 7 | `qwen25-05b-q2k` | `qwen2` (`24×896`) | `322.9` | **`16.95 tok/s`** | **`66.50 tok/s`** | `✓` | `✓ PASS` |
+| 8 | `bitnet-large-07b` | `bitnet` (`24×1536`) | `430.0` | **`10.05 tok/s`** | **`80.63 tok/s`** | `✓` | `✓ PASS` |
+| 9 | `tinyllama-q2k` | `llama` (`22×2048`) | `460.7` | **`6.23 tok/s`** | **`55.92 tok/s`** | `✓` | `✓ PASS` |
+| 10 | `qwen3-06b` | `qwen3` (`28×1024`) | `461.8` | **`10.76 tok/s`** | **`97.60 tok/s`** | `✓` | `✓ PASS` |
+| 11 | `qwen25-coder-05b` | `qwen2` (`24×896`) | `468.6` | **`11.12 tok/s`** | **`87.42 tok/s`** | `✓` | `✓ PASS` |
+| 12 | `qwen25-05b` | `qwen2` (`24×896`) | `468.6` | **`9.83 tok/s`** | **`71.26 tok/s`** | `✓` | `✓ PASS` |
+| 13 | `granite-moe-400m` (32E/Top-8) | `granite` (`32×1024`) | `488.5` | **`11.37 tok/s`** | **`99.41 tok/s`** | `✓` (`36.3` live MoE) | `✓ PASS` |
+| 14 | `llama-32-1b-q2k` | `llama` (`16×2048`) | `554.0` | **`4.33 tok/s`** | **`51.85 tok/s`** | `✓` | `✓ PASS` |
+| 15 | `dolphin-30-1b-q2k` | `llama` (`16×2048`) | `554.0` | **`4.41 tok/s`** | **`44.02 tok/s`** | `✓` | `✓ PASS` |
+| 16 | `olmo-2-1b-q2k` | `olmo2` (`16×2048`) | `604.0` | **`3.86 tok/s`** | **`48.37 tok/s`** | `✓` | `✓ PASS` |
+| 17 | `gemma-3-1b-q2k` | `gemma3` (`26×1152`) | `657.9` | **`8.01 tok/s`** | **`48.93 tok/s`** | `✓` (`21.8` live GPU) | `✓ PASS` |
+| 18 | `gemma-3-1b` | `gemma3` (`26×1152`) | `768.7` | **`4.45 tok/s`** | **`45.70 tok/s`** | `✓` | `✓ PASS` |
+| 19 | `llama-32-1b` | `llama` (`16×2048`) | `770.3` | **`5.39 tok/s`** | **`51.67 tok/s`** | `✓` | `✓ PASS` |
+| 20 | `deepseek-coder-13b` | `llama` (`24×2048`) | `833.1` | **`4.85 tok/s`** | **`44.92 tok/s`** | `✓` | `✓ PASS` |
+| 21 | `olmo-2-1b` | `olmo2` (`16×2048`) | `892.2` | **`4.77 tok/s`** | **`49.16 tok/s`** | `✓` | `✓ PASS` |
+| 22 | `eurollm-17b` | `llama` (`24×2048`) | `996.7` | **`4.27 tok/s`** | **`43.70 tok/s`** | `✓` | `✓ PASS` |
+| 23 | `deepseek-r1-15b` | `qwen2` (`28×1536`) | `1,065.6` | **`4.37 tok/s`** | **`46.02 tok/s`** | `✓` | `✓ PASS` |
+| 24 | `bitnet-2b` (`I2_S` 1.58b) | `bitnet-b1.58` (`30×2560`) | `1,132.8` | **`15.91 tok/s`** | **`65.19 tok/s`** | `✓` | `✓ PASS` |
+
+### Additional Verified Native, Multimodal & Format Stress Audits
+- **TII `Falcon3-1B-Instruct-1.58bit` (`I2_S`, `830.0 MB` RAM)**: **`175.4 tok/s`** prefill | **`88.31 tok/s`** decode (`"The capital of France is Paris."`).
+- **OpenAI `Whisper-Tiny.en` (`Q8_0`, `41.5 MiB`)**: **`7.97× RT`** Native CLI (`327 ms`) | **`2.14× RT`** WASM `simd128` (`1,215 ms`) -> `"The capital of France is Paris."`.
+- **SmolVLM-256M SigLIP `mmproj` (`12L`, `512×512`)**: **`2,627 ms`** CLI NEON (`223.9 tok/s` decode) | **`3,020 ms`** Chromium WebGPU WGSL (`63.6–72.8 tok/s` decode).
+- **WASM Format & Architecture Stress Matrix (`32/32 PASS`)**: All **17/17 GGUF dtypes** (`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `TQ1_0`, `TQ2_0`, `I2_S`) + all **12/12 architectures** + `demo-tq1` + `mmproj` + `whisper-tiny.en`.
+- **CLI HuggingFace Hub Audit (`105/105 PASS`)**: All 105 presets live-verified via HTTP + `wasm_inspect_gguf_header` inside `docs/bitnet_tryte.wasm`.
+
+## Historical Detailed Highlights (`v0.17–v0.19`)
 | Model & Mode | Quant Dtypes | RAM / VRAM | Prefill | Decode Throughput |
 |---|---|---:|---:|---:|
 | **`BitNet-b1.58-2B-4T`** (`--q8-head`, 2.41B) | `I2_S` (1.58b) | `829.6 MB` | `146.2 tok/s` | **`62.57–67.59 tok/s`** |

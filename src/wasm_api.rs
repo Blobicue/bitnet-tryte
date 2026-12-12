@@ -277,29 +277,36 @@ fn gguf_summary_json(gguf: &GgufFile) -> String {
     let mut total_elems = 0u64;
     let mut total_bytes = 0u64;
     let mut preview = Vec::new();
+    let mut unique_dtypes: Vec<String> = Vec::new();
     for (idx, t) in gguf.tensors.iter().enumerate() {
         let el = t.n_elements() as u64;
         let bz = t.byte_size().unwrap_or(0) as u64;
         total_elems += el;
         total_bytes += bz;
+        let dt_name = format!("{:?}", t.dtype);
+        if !unique_dtypes.contains(&dt_name) {
+            unique_dtypes.push(dt_name.clone());
+        }
         if idx < 24 {
             let dims_s = t.dims.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("x");
             preview.push(format!(
                 "{{\"name\":{},\"dtype\":{},\"dims\":{},\"bytes\":{bz}}}",
                 json_escape(&t.name),
-                json_escape(&format!("{:?}", t.dtype)),
+                json_escape(&dt_name),
                 json_escape(&dims_s)
             ));
         }
     }
+    let dtypes_json: Vec<String> = unique_dtypes.iter().map(|s| json_escape(s)).collect();
     format!(
-        "{{\"version\":{},\"arch\":{},\"name\":{},\"kv_count\":{},\"vocab_size\":{},\"tensor_count\":{},\"total_elements\":{total_elems},\"total_tensor_bytes\":{total_bytes},\"tensors\":[{}]}}",
+        "{{\"version\":{},\"arch\":{},\"name\":{},\"kv_count\":{},\"vocab_size\":{},\"tensor_count\":{},\"total_elements\":{total_elems},\"total_tensor_bytes\":{total_bytes},\"dtypes\":[{}],\"tensors\":[{}]}}",
         gguf.version,
         json_escape(arch),
         json_escape(name),
         gguf.metadata.len(),
         vocab_len,
         gguf.tensors.len(),
+        dtypes_json.join(","),
         preview.join(",")
     )
 }

@@ -43,8 +43,9 @@ const PRESETS = {
     url: 'https://huggingface.co/bartowski/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/Qwen2.5-0.5B-Instruct-Q2_K.gguf',
   },
   'bitnet-large-07b': {
-    name: '1bitLLM BitNet-b1.58-Large (0.7B, Q4_K_M)',
+    name: '1bitLLM BitNet-b1.58-Large (0.7B, Q4_K_M Base Completion)',
     sizeMB: 430.0,
+    rawCompletion: true,
     url: 'https://huggingface.co/RichardErkhov/1bitLLM_-_bitnet_b1_58-large-gguf/resolve/main/bitnet_b1_58-large.Q4_K_M.gguf',
   },
   'tinyllama-q2k': {
@@ -238,14 +239,14 @@ async function idbClear() {
 }
 
 function readResultJson() {
-  const ptr = wasm.wasm_result_ptr();
-  const len = wasm.wasm_result_len();
+  const ptr = wasm.wasm_result_ptr() >>> 0;
+  const len = wasm.wasm_result_len() >>> 0;
   const bytes = new Uint8Array(wasm.memory.buffer, ptr, len);
   return JSON.parse(td.decode(bytes));
 }
 
 function withWasmBytes(uint8, fn) {
-  const ptr = wasm.wasm_alloc(uint8.length);
+  const ptr = wasm.wasm_alloc(uint8.length) >>> 0;
   new Uint8Array(wasm.memory.buffer, ptr, uint8.length).set(uint8);
   try {
     return fn(ptr, uint8.length);
@@ -556,8 +557,8 @@ async function embedActiveModelToChain(chunkKb, difficulty, lastPrompt, lastRepl
       report = readResultJson();
     }
   }
-  const ptr = wasm.wasm_chain_bytes_ptr();
-  const len = wasm.wasm_chain_bytes_len();
+  const ptr = wasm.wasm_chain_bytes_ptr() >>> 0;
+  const len = wasm.wasm_chain_bytes_len() >>> 0;
   const chainCopy = new Uint8Array(wasm.memory.buffer, ptr, len).slice();
   const ms = performance.now() - t0;
   self.postMessage(
@@ -683,7 +684,7 @@ async function startChatWebGpu(msg, payloadBytes) {
     self.postMessage({ type: 'error', error: 'Tokenizer not loaded' });
     return;
   }
-  const idPtr = wasm.wasm_gpu_u32_ptr();
+  const idPtr = wasm.wasm_gpu_u32_ptr() >>> 0;
   const promptIds = Array.from(new Uint32Array(wasm.memory.buffer, idPtr, nIds));
   const temp = Math.max(0.0, msg.temp ?? 0.2);
   const maxTokens = Math.min(512, Math.max(1, msg.maxTokens || 128));
@@ -839,7 +840,8 @@ async function startChat(msg) {
     parts.push(`${pair[0]}\x1f${pair[1]}`);
   }
   parts.push(msg.user || '');
-  const payload = msg.rawPrompt ? (msg.user || '') : parts.join('\x1e');
+  const useRaw = !!(msg.rawPrompt || (activeModelId && PRESETS[activeModelId] && PRESETS[activeModelId].rawCompletion));
+  const payload = useRaw ? (msg.user || '') : parts.join('\x1e');
   const payloadBytes = te.encode(payload);
 
   if (activeBackend === 'webgpu' && gpuEngine) {
@@ -859,7 +861,7 @@ async function embedTextBatch(reqId, texts) {
       const b = te.encode(t);
       const nIds = withWasmBytes(b, (p, n) => wasm.wasm_tok_encode_turns(p, n));
       if (!nIds) throw new Error('Tokenizer not loaded');
-      const idPtr = wasm.wasm_gpu_u32_ptr();
+      const idPtr = wasm.wasm_gpu_u32_ptr() >>> 0;
       const ids = Array.from(new Uint32Array(wasm.memory.buffer, idPtr, nIds));
       const vec = await gpuEngine.embedTokens(ids);
       dim = vec.length;
@@ -870,7 +872,7 @@ async function embedTextBatch(reqId, texts) {
       const res = readResultJson();
       if (res.error) throw new Error(res.error);
       dim = res.dim || 0;
-      const ptr = wasm.wasm_gpu_f32_ptr();
+      const ptr = wasm.wasm_gpu_f32_ptr() >>> 0;
       const view = new Float32Array(wasm.memory.buffer, ptr, dim);
       vectors.push(Array.from(view));
     }
@@ -901,12 +903,12 @@ async function startVisionChat(msg) {
       self.postMessage({ type: 'error', error: pInfo.error });
       return;
     }
-    const pPtr = wasm.wasm_gpu_f32_ptr();
+    const pPtr = wasm.wasm_gpu_f32_ptr() >>> 0;
     const flatLen = useGpuPatch ? (pInfo.n_seq * pInfo.patch_in_dim) : (pInfo.n_seq * pInfo.d_model);
     const xPatches = new Float32Array(wasm.memory.buffer, pPtr, flatLen).slice();
     const gpuFeat = await gpuVision.encodePatches(xPatches, pInfo.n_seq, useGpuPatch);
     const fBytes = gpuFeat.byteLength;
-    const dstPtr = wasm.wasm_alloc(fBytes);
+    const dstPtr = wasm.wasm_alloc(fBytes) >>> 0;
     try {
       new Float32Array(wasm.memory.buffer, dstPtr, gpuFeat.length).set(gpuFeat);
       wasm.wasm_vision_project_features(dstPtr, pInfo.n_seq, pInfo.d_model);
@@ -927,7 +929,7 @@ async function startVisionChat(msg) {
   const encMs = performance.now() - tEnc;
   const nImg = encRes.n_tokens;
   const dim = encRes.dim;
-  const fPtr = wasm.wasm_gpu_f32_ptr();
+  const fPtr = wasm.wasm_gpu_f32_ptr() >>> 0;
   const imgF32 = new Float32Array(wasm.memory.buffer, fPtr, nImg * dim).slice();
 
   const qBytes = te.encode(msg.user || 'Describe this image concisely.');
@@ -994,8 +996,8 @@ async function startVisionChat(msg) {
   } else {
     const preU32 = new Uint32Array(prefixIds);
     const sufU32 = new Uint32Array(suffixIds);
-    const pPtr = wasm.wasm_alloc(Math.max(4, preU32.byteLength));
-    const sPtr = wasm.wasm_alloc(Math.max(4, sufU32.byteLength));
+    const pPtr = wasm.wasm_alloc(Math.max(4, preU32.byteLength)) >>> 0;
+    const sPtr = wasm.wasm_alloc(Math.max(4, sufU32.byteLength)) >>> 0;
     if (preU32.byteLength) new Uint32Array(wasm.memory.buffer, pPtr, preU32.length).set(preU32);
     if (sufU32.byteLength) new Uint32Array(wasm.memory.buffer, sPtr, sufU32.length).set(sufU32);
     const tPre = performance.now();
@@ -1061,7 +1063,7 @@ async function runAgentStep(msg) {
 
   if (activeBackend === 'webgpu' && gpuEngine) {
     const nIds = withWasmBytes(payloadBytes, (p, n) => wasm.wasm_tok_encode_turns(p, n));
-    const idPtr = wasm.wasm_gpu_u32_ptr();
+    const idPtr = wasm.wasm_gpu_u32_ptr() >>> 0;
     const promptIds = Array.from(new Uint32Array(wasm.memory.buffer, idPtr, nIds));
     const pre = await gpuEngine.prefillIncremental(promptIds);
     const recent = promptIds.slice();
@@ -1144,7 +1146,7 @@ async function transcribePcm16k(pcmBuf, reqId) {
   await loadWhisper();
   const f32 = new Float32Array(pcmBuf);
   const byteLen = f32.byteLength;
-  const ptr = wasm.wasm_alloc(Math.max(4, byteLen));
+  const ptr = wasm.wasm_alloc(Math.max(4, byteLen)) >>> 0;
   const t0 = performance.now();
   try {
     if (byteLen > 0) new Float32Array(wasm.memory.buffer, ptr, f32.length).set(f32);

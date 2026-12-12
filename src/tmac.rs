@@ -3595,6 +3595,8 @@ pub enum LinearLayer {
     Q5K(Q5KMatrix),
     Q6K(Q6KMatrix),
     Q8(Q8Matrix),
+    /// Lossless `f32` per-tensor post-scale wrapper (e.g. `1bitLLM/bitnet_b1_58-large` `.scale` tensors).
+    Scaled(Box<LinearLayer>, f32),
 }
 
 impl LinearLayer {
@@ -3775,51 +3777,62 @@ impl LinearLayer {
         }
         let cols = info.dims[0] as usize;
         let rows = info.dims[1] as usize;
-        match info.dtype {
+        let mat = match info.dtype {
             GgmlType::TQ1_0 | GgmlType::TQ2_0 | GgmlType::I2_S => {
-                Ok(Self::Tmac(TmacMatrix::from_gguf_tensor(gguf, name)?))
+                Self::Tmac(TmacMatrix::from_gguf_tensor(gguf, name)?)
             }
             GgmlType::Q4_0 => {
                 let raw = gguf.tensor_bytes(info)?;
-                Ok(Self::Q4(Q4Matrix::from_q4_0_bytes(raw, rows, cols)))
+                Self::Q4(Q4Matrix::from_q4_0_bytes(raw, rows, cols))
             }
             GgmlType::Q5_0 => {
                 let raw = gguf.tensor_bytes(info)?;
-                Ok(Self::Q5(Q5Matrix::from_q5_0_bytes(raw, rows, cols)))
+                Self::Q5(Q5Matrix::from_q5_0_bytes(raw, rows, cols))
             }
             GgmlType::Q2_K => {
                 let raw = gguf.tensor_bytes(info)?;
-                Ok(Self::Q2K(Q2KMatrix::from_q2_k_bytes(raw, rows, cols)))
+                Self::Q2K(Q2KMatrix::from_q2_k_bytes(raw, rows, cols))
             }
             GgmlType::Q3_K => {
                 let raw = gguf.tensor_bytes(info)?;
-                Ok(Self::Q3K(Q3KMatrix::from_q3_k_bytes(raw, rows, cols)))
+                Self::Q3K(Q3KMatrix::from_q3_k_bytes(raw, rows, cols))
             }
             GgmlType::Q4_K => {
                 let raw = gguf.tensor_bytes(info)?;
-                Ok(Self::Q4K(Q4KMatrix::from_q4_k_bytes(raw, rows, cols)))
+                Self::Q4K(Q4KMatrix::from_q4_k_bytes(raw, rows, cols))
             }
             GgmlType::Q5_K => {
                 let raw = gguf.tensor_bytes(info)?;
-                Ok(Self::Q5K(Q5KMatrix::from_q5_k_bytes(raw, rows, cols)))
+                Self::Q5K(Q5KMatrix::from_q5_k_bytes(raw, rows, cols))
             }
             GgmlType::Q6_K => {
                 let raw = gguf.tensor_bytes(info)?;
-                Ok(Self::Q6K(Q6KMatrix::from_q6_k_bytes(raw, rows, cols)))
+                Self::Q6K(Q6KMatrix::from_q6_k_bytes(raw, rows, cols))
             }
             GgmlType::Q8_0 => {
                 let raw = gguf.tensor_bytes(info)?;
-                Ok(Self::Q8(Q8Matrix::from_q8_0_bytes(raw, rows, cols)))
+                Self::Q8(Q8Matrix::from_q8_0_bytes(raw, rows, cols))
             }
             _ => {
                 if prefer_ternary {
-                    Ok(Self::Tmac(TmacMatrix::from_gguf_tensor(gguf, name)?))
+                    Self::Tmac(TmacMatrix::from_gguf_tensor(gguf, name)?)
                 } else {
                     let w = gguf.read_tensor_f32(name)?;
-                    Ok(Self::Q8(Q8Matrix::from_f32(&w, rows, cols)))
+                    Self::Q8(Q8Matrix::from_f32(&w, rows, cols))
+                }
+            }
+        };
+        if let Some(prefix) = name.strip_suffix(".weight") {
+            let scale_name = format!("{prefix}.scale");
+            if let Ok(sc) = gguf.read_tensor_f32(&scale_name) {
+                if let Some(&s) = sc.first() {
+                    if s.is_finite() && (s - 1.0).abs() > 1e-7 {
+                        return Ok(Self::Scaled(Box::new(mat), s));
+                    }
                 }
             }
         }
+        Ok(mat)
     }
 
     pub fn packed_bytes(&self) -> usize {
@@ -3833,6 +3846,7 @@ impl LinearLayer {
             Self::Q5K(m) => m.packed_bytes(),
             Self::Q6K(m) => m.packed_bytes(),
             Self::Q8(m) => m.packed_bytes(),
+            Self::Scaled(m, _) => m.packed_bytes(),
         }
     }
 
@@ -3847,6 +3861,7 @@ impl LinearLayer {
             Self::Q5K(_) => "Q5_K SDOT",
             Self::Q6K(_) => "Q6_K SDOT",
             Self::Q8(_) => "Q8_0 SDOT",
+            Self::Scaled(m, _) => m.kind_name(),
         }
     }
 
@@ -3861,6 +3876,7 @@ impl LinearLayer {
             Self::Q5K(m) => m.rows,
             Self::Q6K(m) => m.rows,
             Self::Q8(m) => m.rows,
+            Self::Scaled(m, _) => m.rows(),
         }
     }
 
@@ -3875,6 +3891,7 @@ impl LinearLayer {
             Self::Q5K(m) => m.cols,
             Self::Q6K(m) => m.cols,
             Self::Q8(m) => m.cols,
+            Self::Scaled(m, _) => m.cols(),
         }
     }
 
@@ -3901,6 +3918,13 @@ impl LinearLayer {
         dst_scales.reserve(n_rows * bpr);
 
         match self {
+            Self::Scaled(inner, s) => {
+                let res = inner.export_q8_32_range(row_start, row_end, dst_qs, dst_scales);
+                for sc in dst_scales.iter_mut() {
+                    *sc *= *s;
+                }
+                return res;
+            }
             Self::Tmac(m) => {
                 let mut q = [0i8; 32];
                 let sbpr = cols / QK_K;
@@ -6204,6 +6228,13 @@ impl TmacPool {
             LinearLayer::Q5K(m) => self.gemv_q5k_mat(m, x, out),
             LinearLayer::Q6K(m) => self.gemv_q6k_mat(m, x, out),
             LinearLayer::Q8(m) => self.gemv_q8_mat(m, x, out),
+            LinearLayer::Scaled(m, s) => {
+                self.linear_gemv(m, x, out);
+                let sc = *s;
+                for v in out.iter_mut() {
+                    *v *= sc;
+                }
+            }
         }
     }
 
@@ -6678,6 +6709,13 @@ impl TmacPool {
             LinearLayer::Q5K(m) => self.gemm_batched_q5k(m, xs, out, batch),
             LinearLayer::Q6K(m) => self.gemm_batched_q6k(m, xs, out, batch),
             LinearLayer::Q8(m) => self.gemm_batched_q8(m, xs, out, batch),
+            LinearLayer::Scaled(m, s) => {
+                self.linear_gemm_batched(m, xs, out, batch);
+                let sc = *s;
+                for v in out.iter_mut() {
+                    *v *= sc;
+                }
+            }
         }
     }
 
@@ -7025,17 +7063,7 @@ mod tests {
         let mut scales = Vec::new();
         for (name, layer) in &layers {
             let mut y_cpu = vec![0.0f32; rows];
-            match layer {
-                LinearLayer::Tmac(m) => pool.gemv(m, &x, &mut y_cpu),
-                LinearLayer::Q4(m) => pool.gemv_q4_mat(m, &x, &mut y_cpu),
-                LinearLayer::Q5(m) => pool.gemv_q5_mat(m, &x, &mut y_cpu),
-                LinearLayer::Q2K(m) => pool.gemv_q2k_mat(m, &x, &mut y_cpu),
-                LinearLayer::Q3K(m) => pool.gemv_q3k_mat(m, &x, &mut y_cpu),
-                LinearLayer::Q4K(m) => pool.gemv_q4k_mat(m, &x, &mut y_cpu),
-                LinearLayer::Q5K(m) => pool.gemv_q5k_mat(m, &x, &mut y_cpu),
-                LinearLayer::Q6K(m) => pool.gemv_q6k_mat(m, &x, &mut y_cpu),
-                LinearLayer::Q8(m) => pool.gemv_q8_mat(m, &x, &mut y_cpu),
-            }
+            pool.linear_gemv(layer, &x, &mut y_cpu);
             let (nr, cp) = layer.export_q8_32_range(0, rows, &mut qs, &mut scales);
             assert_eq!((nr, cp), (rows, cols));
             let y_gpu = eval_q8_32(&qs, &scales, nr, cp);
@@ -7076,5 +7104,29 @@ mod tests {
         let y_g2 = eval_q8_32(&qs, &scales, nr2, cp2);
         let y_cat: Vec<f32> = y_g1.into_iter().chain(y_g2).collect();
         assert!(cos(&y_emb, &y_cat) > 0.9998, "Chunked Q8EmbeddingTable export mismatch");
+
+        // Verify LinearLayer::Scaled (1bitLLM bitnet_b1_58-large `.scale` tensors) matches exact scale across CPU, batched GEMM & GPU export!
+        let scale = 0.05217f32;
+        let base_q4k = LinearLayer::Q4K(Q4KMatrix::from_q4_k_bytes(&crate::gguf::quantize_row_q4_k(&w_f32), rows, cols));
+        let scaled = LinearLayer::Scaled(Box::new(base_q4k.clone()), scale);
+        let mut y_base = vec![0.0f32; rows];
+        let mut y_scaled = vec![0.0f32; rows];
+        pool.linear_gemv(&base_q4k, &x, &mut y_base);
+        pool.linear_gemv(&scaled, &x, &mut y_scaled);
+        for r in 0..rows {
+            assert!((y_scaled[r] - y_base[r] * scale).abs() < 1e-5, "Scaled gemv mismatch at {r}");
+        }
+        let mut y_batch = vec![0.0f32; rows * 2];
+        let xs2: Vec<f32> = x.iter().chain(x.iter()).copied().collect();
+        pool.linear_gemm_batched(&scaled, &xs2, &mut y_batch, 2);
+        for r in 0..rows {
+            assert!((y_batch[r] - y_scaled[r]).abs() < 1e-4, "Scaled batched mismatch at {r}");
+        }
+        let (nrs, cps) = scaled.export_q8_32_range(0, rows, &mut qs, &mut scales);
+        let y_gpu_s = eval_q8_32(&qs, &scales, nrs, cps);
+        assert!(cos(&y_gpu_s, &y_scaled) > 0.9995, "Scaled GPU export cosine mismatch");
+        let n_gpu: f32 = y_gpu_s.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let n_cpu: f32 = y_scaled.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!(((n_gpu / n_cpu) - 1.0).abs() < 0.01, "Scaled GPU export norm mismatch: {n_gpu} vs {n_cpu}");
     }
 }

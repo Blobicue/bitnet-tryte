@@ -196,14 +196,26 @@ pub struct RopeCache {
 }
 
 impl RopeCache {
-    pub fn new(head_dim: usize, rot_dim: usize, theta: f32, rope_freqs: Option<&[f32]>, max_pos: usize) -> Self {
+    pub fn new(
+        head_dim: usize,
+        rot_dim: usize,
+        theta: f32,
+        rope_freqs: Option<&[f32]>,
+        scale_linear: f32,
+        max_pos: usize,
+    ) -> Self {
         let rdim = rot_dim.min(head_dim);
         let half = rdim / 2;
+        let lin = if scale_linear > 0.0 && scale_linear.is_finite() {
+            scale_linear
+        } else {
+            1.0
+        };
         let mut inv_freqs = Vec::with_capacity(half);
         for i in 0..half {
             let base = 1.0f32 / theta.powf((2 * i) as f32 / (rdim as f32));
             let scale = rope_freqs.and_then(|f| f.get(i).copied()).unwrap_or(1.0);
-            inv_freqs.push(base / scale);
+            inv_freqs.push(base / (scale * lin));
         }
         let mut cos = vec![0.0f32; max_pos * half];
         let mut sin = vec![0.0f32; max_pos * half];
@@ -1078,18 +1090,22 @@ impl GgufBitnetModel {
         let q_dim = n_heads * head_dim;
         let d_ff = get_u32("feed_forward_length").unwrap_or(d_model * 2);
         let is_bitnet = arch.contains("bitnet");
+        let has_bitnet_scales = is_bitnet && gguf.tensor_info("blk.0.attn_q.scale").is_some();
+        // Microsoft `bitnet-b1.58` (2B-4T) uses ReLU^2 + NeoX RoPE; 1bitLLM `bitnet` (with per-matrix
+        // `.scale` tensors, e.g. `bitnet_b1_58-large`) uses SiLU SwiGLU + standard interleaved RoPE.
+        let is_bitnet_b158 = arch == "bitnet-b1.58" || (is_bitnet && !has_bitnet_scales);
         let is_gemma = arch == "gemma" || arch == "gemma2" || arch == "gemma3";
         let rms_eps = get_f32("attention.layer_norm_rms_epsilon", if is_gemma { 1e-6 } else { 1e-5 });
         let rope_theta = get_f32("rope.freq_base", if arch == "gemma3" { 1_000_000.0 } else if is_gemma { 10_000.0 } else { 500_000.0 });
-        let use_relu2 = is_bitnet;
-        let ffn_act = if is_bitnet {
+        let use_relu2 = is_bitnet_b158;
+        let ffn_act = if is_bitnet_b158 {
             FfnActivation::ReLU2
         } else if is_gemma {
             FfnActivation::GeGLU
         } else {
             FfnActivation::SiLU
         };
-        let neox_rope = is_bitnet
+        let neox_rope = is_bitnet_b158
             || arch == "qwen2"
             || arch == "qwen2moe"
             || arch == "qwen3"
@@ -1136,10 +1152,35 @@ impl GgufBitnetModel {
             .read_tensor_f32("rope_freqs.weight")
             .or_else(|_| gguf.read_tensor_f32("rope_factors_short.weight"))
             .ok();
-        let rope = RopeCache::new(head_dim, rot_dim, rope_theta, rope_freqs.as_deref(), 4096);
+        let rope_scale_linear = {
+            let sl = get_f32("rope.scale_linear", 0.0);
+            if sl > 0.0 {
+                sl
+            } else {
+                let st = gguf
+                    .metadata
+                    .get(&format!("{arch}.rope.scaling.type"))
+                    .or_else(|| gguf.metadata.get("llama.rope.scaling.type"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if st == "linear" {
+                    get_f32("rope.scaling.factor", 1.0)
+                } else {
+                    1.0
+                }
+            }
+        };
+        let rope = RopeCache::new(
+            head_dim,
+            rot_dim,
+            rope_theta,
+            rope_freqs.as_deref(),
+            rope_scale_linear,
+            4096,
+        );
         let rope_local = if arch == "gemma3" || gguf.metadata.contains_key(&format!("{arch}.rope.freq_base_local")) {
             let local_theta = get_f32("rope.freq_base_local", 10_000.0);
-            Some(RopeCache::new(head_dim, rot_dim, local_theta, None, 4096))
+            Some(RopeCache::new(head_dim, rot_dim, local_theta, None, 1.0, 4096))
         } else {
             None
         };
@@ -2976,5 +3017,15 @@ mod tests {
         assert!(n_tok > 0);
         let l2: f32 = emb_v.iter().map(|x| x * x).sum::<f32>().sqrt();
         assert!((l2 - 1.0).abs() < 1e-3, "embedding should be unit L2 norm, got {l2}");
+    }
+
+    #[test]
+    fn rope_linear_scaling_divides_inv_freqs() {
+        let base = RopeCache::new(64, 64, 100_000.0, None, 1.0, 16);
+        let lin4 = RopeCache::new(64, 64, 100_000.0, None, 4.0, 16);
+        assert_eq!(base.inv_freqs().len(), 32);
+        for (a, b) in base.inv_freqs().iter().zip(lin4.inv_freqs().iter()) {
+            assert!(((a / 4.0) - b).abs() < 1e-7, "expected {}/4 == {}, got {}", a, a / 4.0, b);
+        }
     }
 }

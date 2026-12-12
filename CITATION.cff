@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "If you use bitnet-tryte in research or software, please cite it as below."
 type: software
 title: "bitnet-tryte: Zero-Dependency Pure-Rust 1.58-Bit BitNet & Universal GGUF Inference Engine"
-version: 0.19.0
+version: 0.20.0
 doi: "10.5281/zenodo.25087354"
 date-released: 2026-12-12
 license: MIT
@@ -13,8 +13,9 @@ abstract: >-
   SigLIP Vision Encoder & Sparse MoE, OpenAI /v1/audio/transcriptions (Whisper-Tiny
   STT) & Hands-Free Voice Loop, Batched Q4_0/Q5_K/Q8Emb/L1-Tiled I2_S GEMM &
   Exact Speculative Decoding, Tamper-Evident Ed25519 Multimodal .tchain Provenance,
-  Zero-Dep JSON-RPC 2.0 MCP Server + Config Generator, and 105-Model HuggingFace
-  GGUF Hub across 21+ AI labs.
+  Zero-Dep JSON-RPC 2.0 MCP Server, and 105-Model HuggingFace GGUF Hub — with all
+  24 browser models, 17 GGUF dtypes, 12 architectures, and 105 hub presets
+  end-to-end verified in WebAssembly and native SIMD.
 authors:
   - family-names: "Cruise"
     given-names: "Owen"
