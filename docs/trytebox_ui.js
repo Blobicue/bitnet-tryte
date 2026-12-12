@@ -46,16 +46,21 @@ export function createTryteboxController(host) {
     return { base: PAGES_BASE, manifest: await r.json() };
   }
 
-  function makeWorkerUrl(workerScriptUrl) {
+  function makeWorkerSpec(workerScriptUrl) {
     const sameOrigin = new URL(workerScriptUrl).origin === location.origin;
-    if (sameOrigin) return workerScriptUrl;
-    // CORS-safe ES module worker bootstrap when running on localhost against GitHub Pages assets
+    // Use a blob: ES-module shim whenever cross-origin OR crossOriginIsolated (COEP: credentialless),
+    // because a Dedicated Worker outside coi-serviceworker.js's /bitnet-tryte/ scope (e.g. /trytebox/)
+    // lacks COEP headers on GitHub Pages, whereas a blob: Worker inherits the document's COEP policy.
+    if (sameOrigin && !window.crossOriginIsolated) {
+      return { url: workerScriptUrl, blobUrl: null };
+    }
     const shim = `import ${JSON.stringify(workerScriptUrl)};`;
-    return URL.createObjectURL(new Blob([shim], { type: "text/javascript" }));
+    const blobUrl = URL.createObjectURL(new Blob([shim], { type: "text/javascript" }));
+    return { url: blobUrl, blobUrl };
   }
 
   async function syncInputs() {
-    if (!client || !ready) return 0;
+    if (!client) return 0;
     const files = {};
     for (const [name, txt] of getRagDocs()) {
       const clean = String(name || "doc.txt")
@@ -73,12 +78,15 @@ export function createTryteboxController(host) {
     if (ready && client) return client;
     if (initPromise) return initPromise;
     initPromise = (async () => {
+      let blobUrl = null;
+      let nextClient = null;
       try {
         setStatus("Loading trytebox...", "var(--cyan)");
         const { base, manifest } = await resolveAssetBase();
         mod = await import(`${base}trytebox-client.js`);
-        const workerUrl = makeWorkerUrl(`${base}trytebox-worker.js`);
-        client = new mod.TryteboxClient(workerUrl, {
+        const spec = makeWorkerSpec(`${base}trytebox-worker.js`);
+        blobUrl = spec.blobUrl;
+        nextClient = new mod.TryteboxClient(spec.url, {
           onProgress: (p) => {
             if (p.stage === "tier2") {
               setStatus(
@@ -92,7 +100,7 @@ export function createTryteboxController(host) {
             }
           },
         });
-        const info = await client.init({
+        const info = await nextClient.init({
           wasmUrl: `${base}${manifest.wasm.file}`,
           wasmSha256: manifest.wasm.sha256,
           baseUrl: `${base}${manifest.base.file}`,
@@ -102,17 +110,28 @@ export function createTryteboxController(host) {
           ramMb: 128,
           deterministic: true,
         });
+        client = nextClient;
+        const mounted = await syncInputs();
         ready = true;
         enableControls(true);
-        const mounted = await syncInputs();
         setStatus(`Alpine Ready · ${info.baseEntries} entries · /inputs=${mounted}`, "var(--emerald)");
         log(`[trytebox] Booted VM #${info.vmId} (${info.baseEntries} entries, fs_root=${info.fs_root.slice(0, 12)}, /inputs=${mounted})`);
         return client;
       } catch (err) {
+        if (nextClient) {
+          try { nextClient.terminate(); } catch (_) {}
+        }
+        client = null;
+        ready = false;
+        enableControls(false);
         initPromise = null;
         setStatus(`Error: ${err.message}`, "#f87171");
         log(`[trytebox] Boot error: ${err.message}`);
         throw err;
+      } finally {
+        if (blobUrl) {
+          try { URL.revokeObjectURL(blobUrl); } catch (_) {}
+        }
       }
     })();
     return initPromise;
@@ -193,23 +212,6 @@ export function createTryteboxController(host) {
         }
       });
     }
-    const runInput = (tool) => {
-      const inp = $("tb-cmd");
-      if (!inp) return;
-      const val = inp.value;
-      inp.value = "";
-      runDrawerCommand(tool, val);
-    };
-    if ($("btn-tb-run")) $("btn-tb-run").addEventListener("click", () => runInput("shell_exec"));
-    if ($("btn-tb-py")) $("btn-tb-py").addEventListener("click", () => runInput("python_exec"));
-    if ($("tb-cmd")) {
-      $("tb-cmd").addEventListener("keydown", (e) => {
-        if (e.key === "Enter") {
-          e.preventDefault();
-          runInput("shell_exec");
-        }
-      });
-    }
   }
 
   return {
@@ -217,6 +219,7 @@ export function createTryteboxController(host) {
     ensure,
     syncInputs,
     runTool,
+    runDrawerCommand,
     rollback: async (steps = 1) => (await ensure()).rollback(steps),
     log,
     isReady: () => ready,

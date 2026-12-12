@@ -801,11 +801,18 @@ pub struct ModelChain {
 fn parse_exec_receipt_block(blk: &ChainBlock) -> Result<ExecReceiptInfo, String> {
     let s = std::str::from_utf8(&blk.payload).map_err(|e| format!("invalid UTF-8: {e}"))?;
     let val = parse_json(s).map_err(|e| e.to_string())?;
+    if val.has_duplicate_keys() {
+        return Err("duplicate JSON keys in exec receipt".into());
+    }
     let get_s = |k: &str| val.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
     let exit_f = val.get("exit_code").and_then(|v| v.as_f64()).unwrap_or(f64::NAN);
     let insns_f = val.get("instructions_used").and_then(|v| v.as_f64()).unwrap_or(f64::NAN);
     if !exit_f.is_finite()
+        || exit_f.fract() != 0.0
+        || exit_f < i32::MIN as f64
+        || exit_f > i32::MAX as f64
         || !insns_f.is_finite()
+        || insns_f.fract() != 0.0
         || insns_f < 0.0
         || insns_f > 9_007_199_254_740_991.0
     {

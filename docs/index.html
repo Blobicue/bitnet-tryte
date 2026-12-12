@@ -793,10 +793,10 @@
       const rep = readResultJson();
       const ptr = wasm.wasm_chain_bytes_ptr() >>> 0;
       const len = wasm.wasm_chain_bytes_len() >>> 0;
-      if (len > 0) {
+      if (len > 0 && rep && rep.valid) {
         activeChainBytes = new Uint8Array(wasm.memory.buffer, ptr, len).slice();
         mainChainSynced = true;
-        ['btn-chain-tamper', 'btn-chain-dl'].forEach((id) => { if ($(id)) $(id).disabled = !rep.valid; });
+        ['btn-chain-tamper', 'btn-chain-dl'].forEach((id) => { if ($(id)) $(id).disabled = false; });
         renderChainReport(rep, `trytebox Signed ExecReceipt (${tool})`);
       }
       const execRcpt = rep && rep.exec_receipts && rep.exec_receipts.length
@@ -823,9 +823,26 @@
         });
         tbUi.bindDrawerControls();
         return tbUi;
+      }).catch((err) => {
+        tbUiPromise = null;
+        if ($('tb-status')) {
+          $('tb-status').textContent = `(Load error: ${err.message})`;
+          $('tb-status').style.color = '#f87171';
+        }
+        if ($('tb-term')) $('tb-term').textContent += `\n[trytebox] Failed to load sandbox module: ${err.message}`;
+        throw err;
       });
     }
     return tbUiPromise;
+  }
+
+  function runSandboxInput(tool) {
+    const inp = $('tb-cmd');
+    if (!inp) return;
+    const val = inp.value;
+    if (!String(val || '').trim()) return;
+    inp.value = '';
+    getTryteboxUi().then((u) => u.runDrawerCommand(tool, val)).catch(() => {});
   }
 
   if ($('btn-sandbox-toggle')) {
@@ -835,6 +852,16 @@
       d.classList.toggle('open');
       if (d.classList.contains('open')) {
         getTryteboxUi().then((u) => { if (u.isReady()) u.syncInputs().catch(() => {}); }).catch(() => {});
+      }
+    });
+  }
+  if ($('btn-tb-run')) $('btn-tb-run').addEventListener('click', () => runSandboxInput('shell_exec'));
+  if ($('btn-tb-py')) $('btn-tb-py').addEventListener('click', () => runSandboxInput('python_exec'));
+  if ($('tb-cmd')) {
+    $('tb-cmd').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        runSandboxInput('shell_exec');
       }
     });
   }

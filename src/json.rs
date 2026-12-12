@@ -40,6 +40,19 @@ impl JsonValue {
     pub fn as_array(&self) -> Option<&[JsonValue]> {
         if let JsonValue::Array(a) = self { Some(a.as_slice()) } else { None }
     }
+
+    pub fn has_duplicate_keys(&self) -> bool {
+        if let JsonValue::Object(entries) = self {
+            for i in 0..entries.len() {
+                for j in (i + 1)..entries.len() {
+                    if entries[i].0 == entries[j].0 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
 }
 
 /// Escape an arbitrary UTF-8 string into a JSON string literal (including surrounding quotes).
@@ -65,14 +78,17 @@ pub fn json_escape(s: &str) -> String {
     out
 }
 
+const MAX_JSON_DEPTH: usize = 64;
+
 struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
     fn new(input: &'a str) -> Self {
-        Self { bytes: input.as_bytes(), pos: 0 }
+        Self { bytes: input.as_bytes(), pos: 0, depth: 0 }
     }
 
     fn skip_ws(&mut self) {
@@ -218,11 +234,16 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_array(&mut self) -> Result<JsonValue, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err("JSON nesting too deep".into());
+        }
+        self.depth += 1;
         self.pos += 1; // '['
         let mut items = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b']') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(JsonValue::Array(items));
         }
         loop {
@@ -232,6 +253,7 @@ impl<'a> Parser<'a> {
                 Some(b',') => self.pos += 1,
                 Some(b']') => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(JsonValue::Array(items));
                 }
                 _ => return Err(format!("expected ',' or ']' at offset {}", self.pos)),
@@ -240,11 +262,16 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_object(&mut self) -> Result<JsonValue, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err("JSON nesting too deep".into());
+        }
+        self.depth += 1;
         self.pos += 1; // '{'
         let mut entries = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(JsonValue::Object(entries));
         }
         loop {
@@ -262,6 +289,7 @@ impl<'a> Parser<'a> {
                 Some(b',') => self.pos += 1,
                 Some(b'}') => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(JsonValue::Object(entries));
                 }
                 _ => return Err(format!("expected ',' or '}}' at offset {}", self.pos)),

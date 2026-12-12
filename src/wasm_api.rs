@@ -1530,10 +1530,15 @@ pub unsafe extern "C" fn wasm_chain_append_exec_receipt(json_ptr: *const u8, jso
     if json_len == 0 || json_ptr.is_null() {
         return set_result(r#"{"valid":false,"error":"empty exec receipt json"}"#.into());
     }
-    let raw_str = String::from_utf8_lossy(std::slice::from_raw_parts(json_ptr, json_len));
-    let Ok(val) = parse_json(&raw_str) else {
+    let Ok(raw_str) = std::str::from_utf8(std::slice::from_raw_parts(json_ptr, json_len)) else {
+        return set_result(r#"{"valid":false,"error":"invalid utf-8 exec receipt json"}"#.into());
+    };
+    let Ok(val) = parse_json(raw_str) else {
         return set_result(r#"{"valid":false,"error":"invalid exec receipt json"}"#.into());
     };
+    if val.has_duplicate_keys() {
+        return set_result(r#"{"valid":false,"error":"duplicate keys in exec receipt json"}"#.into());
+    }
     let tool = val.get("tool").and_then(|v| v.as_str()).unwrap_or("");
     let cmd = val.get("command_preview").and_then(|v| v.as_str()).unwrap_or("");
     let receipt_sha = val.get("receipt_sha256").and_then(|v| v.as_str()).unwrap_or("");
@@ -1547,7 +1552,11 @@ pub unsafe extern "C" fn wasm_chain_append_exec_receipt(json_ptr: *const u8, jso
         || !is_hex64(pre_root)
         || !is_hex64(post_root)
         || !exit_f.is_finite()
+        || exit_f.fract() != 0.0
+        || exit_f < i32::MIN as f64
+        || exit_f > i32::MAX as f64
         || !insns_f.is_finite()
+        || insns_f.fract() != 0.0
         || insns_f < 0.0
         || insns_f > 9_007_199_254_740_991.0
     {
