@@ -26,6 +26,7 @@ use bitnet_tryte::hub::{
 };
 use bitnet_tryte::json::{parse_json, JsonObjectState};
 use bitnet_tryte::mcp::{format_mcp_client_config, run_mcp_stdio, McpClient, McpContext};
+use bitnet_tryte::mic::{pcm16_rms, probe_mic_devices, record_mic_wav};
 use bitnet_tryte::rag::{
     agent_allowed_tools, agent_system_prompt, execute_agent_tool_coding, AgentSession, RagIndex,
 };
@@ -33,7 +34,7 @@ use bitnet_tryte::server::{extract_tool_calls, run_server, sample_token_json, Se
 use bitnet_tryte::term;
 use bitnet_tryte::tts::{synthesize_wav, voice_names};
 use bitnet_tryte::vision::{format_smolvlm_image_prompt, ClipVisionModel, RgbImage};
-use bitnet_tryte::vulkan::{probe_vulkan, VulkanComputeContext};
+use bitnet_tryte::vulkan::{probe_vulkan, VulkanComputeContext, VulkanTransformer};
 use bitnet_tryte::whisper::{WhisperModel, WHISPER_TINY_EN_FILENAME, WHISPER_TINY_EN_URL};
 use bitnet_tryte::kernel::{
     gemm_ws_batched, gemv_f32_dense, gemv_i8_dense, gemv_packed_byte5, gemv_zero_skip,
@@ -211,6 +212,8 @@ fn cmd_run_gguf(args: &[String]) {
     let mut chat_mode = false;
     let mut q8_head = preset.map(|p| p.recommend_q8_head).unwrap_or(false);
     let mut kv_mode = KvQuantMode::F32;
+    let mut use_gpu = false;
+    let mut gpu_q8 = false;
     let mut steps = 64usize;
     let mut sampler = SamplerConfig::default();
     let mut threads = default_threads();
@@ -220,6 +223,8 @@ fn cmd_run_gguf(args: &[String]) {
             "--prompt" if i + 1 < args.len() => { prompt = args[i + 1].clone(); i += 2; }
             "--system" if i + 1 < args.len() => { system = args[i + 1].clone(); i += 2; }
             "--chat" => { chat_mode = true; i += 1; }
+            "--gpu" | "--vulkan" => { use_gpu = true; i += 1; }
+            "--gpu-q8" => { use_gpu = true; gpu_q8 = true; i += 1; }
             "--q8-head" => { q8_head = true; i += 1; }
             "--f16-head" => { q8_head = false; i += 1; }
             "--q8-kv" => { kv_mode = KvQuantMode::Q8; i += 1; }
@@ -241,13 +246,42 @@ fn cmd_run_gguf(args: &[String]) {
     let pool = TmacPool::new(threads);
     let mut sc = ForwardScratch::new(&model.cfg);
 
-    println!("=== bitnet-tryte v{} GGUF T-MAC Inference ===", env!("CARGO_PKG_VERSION"));
-    println!(
-        "  Backend  : {} ({threads} persistent threads) | Head: {} | KV: {}",
-        TmacMatrix::simd_backend_name(),
-        model.head_mode_name(),
-        kv_mode.as_str(),
-    );
+    let mut vk_opt: Option<VulkanTransformer> = if use_gpu {
+        let t_vk = Instant::now();
+        match VulkanTransformer::from_model(&model, !gpu_q8, 2048) {
+            Ok(vk) => {
+                println!("=== bitnet-tryte v{} Full-Model Vulkan SPIR-V 1.0 GPU Inference ===", env!("CARGO_PKG_VERSION"));
+                println!(
+                    "  Backend  : {} ({}, {:.1} MB VRAM, uploaded {:.0} ms · 1 vkQueueSubmit/tok)",
+                    vk.device_name(),
+                    vk.quant_label(),
+                    vk.vram_bytes() as f64 / (1024.0 * 1024.0),
+                    t_vk.elapsed().as_secs_f64() * 1000.0,
+                );
+                Some(vk)
+            }
+            Err(e) => {
+                eprintln!("  [Vulkan fallback -> CPU] {e}");
+                println!("=== bitnet-tryte v{} GGUF T-MAC Inference ===", env!("CARGO_PKG_VERSION"));
+                println!(
+                    "  Backend  : {} ({threads} persistent threads) | Head: {} | KV: {}",
+                    TmacMatrix::simd_backend_name(),
+                    model.head_mode_name(),
+                    kv_mode.as_str(),
+                );
+                None
+            }
+        }
+    } else {
+        println!("=== bitnet-tryte v{} GGUF T-MAC Inference ===", env!("CARGO_PKG_VERSION"));
+        println!(
+            "  Backend  : {} ({threads} persistent threads) | Head: {} | KV: {}",
+            TmacMatrix::simd_backend_name(),
+            model.head_mode_name(),
+            kv_mode.as_str(),
+        );
+        None
+    };
     println!(
         "  Model    : arch={}, layers={}, d={}, heads={}/{}, d_ff={}, vocab={}",
         model.cfg.arch,
@@ -278,7 +312,12 @@ fn cmd_run_gguf(args: &[String]) {
     let mut recent: Vec<u32> = prompt_ids.clone();
 
     let t_prefill = Instant::now();
-    let (_, _) = model.prefill_incremental(&prompt_ids, &mut cache, &mut sc, &pool);
+    if let Some(vk) = vk_opt.as_mut() {
+        vk.prefill_incremental(&model, &prompt_ids, &mut sc.logits)
+            .expect("Vulkan prefill failed");
+    } else {
+        let (_, _) = model.prefill_incremental(&prompt_ids, &mut cache, &mut sc, &pool);
+    }
     let mut pos = prompt_ids.len();
     let prefill_s = t_prefill.elapsed().as_secs_f64();
     let mut next_tok = sample_token(&sc.logits, &recent, &sampler, &mut rng);
@@ -299,7 +338,12 @@ fn cmd_run_gguf(args: &[String]) {
         if step + 1 >= steps {
             break;
         }
-        model.forward_token_pooled(next_tok, pos, &mut cache, &mut sc, &pool, true);
+        if let Some(vk) = vk_opt.as_mut() {
+            vk.forward_token(&model, next_tok, pos, true, &mut sc.logits)
+                .expect("Vulkan decode failed");
+        } else {
+            model.forward_token_pooled(next_tok, pos, &mut cache, &mut sc, &pool, true);
+        }
         pos += 1;
         let window_start = recent.len().saturating_sub(64);
         next_tok = sample_token(&sc.logits, &recent[window_start..], &sampler, &mut rng);
@@ -339,10 +383,14 @@ fn cmd_chat(args: &[String]) {
     let mut threads = default_threads();
     let mut q8_head = preset.map(|p| p.recommend_q8_head).unwrap_or(false);
     let mut kv_mode = KvQuantMode::F32;
+    let mut use_gpu = false;
+    let mut gpu_q8 = false;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--system" if i + 1 < args.len() => { system = args[i + 1].clone(); i += 2; }
+            "--gpu" | "--vulkan" => { use_gpu = true; i += 1; }
+            "--gpu-q8" => { use_gpu = true; gpu_q8 = true; i += 1; }
             "--q8-head" => { q8_head = true; i += 1; }
             "--f16-head" => { q8_head = false; i += 1; }
             "--q8-kv" => { kv_mode = KvQuantMode::Q8; i += 1; }
@@ -364,6 +412,27 @@ fn cmd_chat(args: &[String]) {
     let pool = TmacPool::new(threads);
     let mut sc = ForwardScratch::new(&model.cfg);
     let mut cache = GgufKvCache::new_with_mode(model.cfg.n_layers, kv_mode);
+    let mut vk_opt = if use_gpu {
+        match VulkanTransformer::from_model(&model, !gpu_q8, 2048) {
+            Ok(vk) => Some(vk),
+            Err(e) => {
+                eprintln!("  [Vulkan fallback -> CPU] {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let engine_desc = if let Some(vk) = &vk_opt {
+        format!(
+            "Vulkan GPU {} ({}, {:.1} MB VRAM)",
+            vk.device_name(),
+            vk.quant_label(),
+            vk.vram_bytes() as f64 / (1024.0 * 1024.0)
+        )
+    } else {
+        format!("{} ({threads}T) · Head {} · KV {}", TmacMatrix::simd_backend_name(), model.head_mode_name(), kv_mode.as_str())
+    };
     let mut rng = sampler.seed;
     let mut history: Vec<(String, String)> = Vec::new();
     let mut total_gen_tokens = 0usize;
@@ -393,11 +462,9 @@ fn cmd_chat(args: &[String]) {
                     load_ms
                 ),
                 format!(
-                    "{} {} ({threads}T) · Head {} · KV {}",
+                    "{} {}",
                     term::dim("Engine  :"),
-                    term::cyan(TmacMatrix::simd_backend_name()),
-                    model.head_mode_name(),
-                    kv_mode.as_str(),
+                    term::cyan(&engine_desc),
                 ),
                 format!(
                     "{} temp={:.2} · top_k={} · top_p={:.2} · max={} · mode={}",
@@ -485,6 +552,9 @@ fn cmd_chat(args: &[String]) {
         if user_msg == "/reset" {
             history.clear();
             cache.clear();
+            if let Some(vk) = vk_opt.as_mut() {
+                vk.reset_kv();
+            }
             println!("  {} Cleared conversation history & KV cache.\n", term::emerald("✓"));
             continue;
         }
@@ -542,6 +612,9 @@ fn cmd_chat(args: &[String]) {
                 system = ns.to_string();
                 history.clear();
                 cache.clear();
+                if let Some(vk) = vk_opt.as_mut() {
+                    vk.reset_kv();
+                }
                 println!("  {} Updated system prompt & reset KV cache.\n", term::emerald("✓"));
             }
             continue;
@@ -564,7 +637,12 @@ fn cmd_chat(args: &[String]) {
         let prompt_ids = model.tokenizer.encode(&formatted, true);
         let mut recent = prompt_ids.clone();
         let t_pre = Instant::now();
-        let (reused, new_pre) = model.prefill_incremental(&prompt_ids, &mut cache, &mut sc, &pool);
+        let (reused, new_pre) = if let Some(vk) = vk_opt.as_mut() {
+            vk.prefill_incremental(&model, &prompt_ids, &mut sc.logits)
+                .expect("Vulkan prefill failed")
+        } else {
+            model.prefill_incremental(&prompt_ids, &mut cache, &mut sc, &pool)
+        };
         let pre_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
         let pre_tps = new_pre as f64 / (pre_ms / 1000.0).max(1e-9);
         let mut pos = prompt_ids.len();
@@ -598,7 +676,12 @@ fn cmd_chat(args: &[String]) {
             if json_mode && json_st.as_ref().map_or(true, |s| s.is_complete()) {
                 break;
             }
-            model.forward_token_pooled(next_tok, pos, &mut cache, &mut sc, &pool, true);
+            if let Some(vk) = vk_opt.as_mut() {
+                vk.forward_token(&model, next_tok, pos, true, &mut sc.logits)
+                    .expect("Vulkan decode failed");
+            } else {
+                model.forward_token_pooled(next_tok, pos, &mut cache, &mut sc, &pool, true);
+            }
             pos += 1;
             let ws = recent.len().saturating_sub(64);
             next_tok = if let Some(st) = &json_st {
@@ -630,6 +713,8 @@ fn cmd_serve(args: &[String]) {
     let mut port: u16 = 8080;
     let mut q8_head_override: Option<bool> = None;
     let mut kv_mode = KvQuantMode::F32;
+    let mut use_gpu = false;
+    let mut gpu_q8 = false;
     let mut threads = default_threads();
     let mut chain_path: Option<std::path::PathBuf> = None;
     let mut key_path: Option<std::path::PathBuf> = None;
@@ -650,6 +735,8 @@ fn cmd_serve(args: &[String]) {
             "--q8-head" => { q8_head_override = Some(true); i += 1; }
             "--f16-head" => { q8_head_override = Some(false); i += 1; }
             "--q8-kv" => { kv_mode = KvQuantMode::Q8; i += 1; }
+            "--gpu" | "--vulkan" => { use_gpu = true; i += 1; }
+            "--gpu-q8" => { use_gpu = true; gpu_q8 = true; i += 1; }
             "--threads" if i + 1 < args.len() => { threads = args[i + 1].parse().unwrap(); i += 2; }
             "--system" if i + 1 < args.len() => { default_system = args[i + 1].clone(); i += 2; }
             other if !other.starts_with("--") && model_arg.is_none() => {
@@ -715,6 +802,8 @@ fn cmd_serve(args: &[String]) {
             whisper_path,
             default_system,
             load_ms,
+            use_gpu,
+            gpu_q8,
         },
     )
     .expect("HTTP server failed");
@@ -845,6 +934,36 @@ fn run_tmac_llm_bench(rows: usize, cols: usize, iters: usize, pool: &TmacPool) {
 }
 
 fn cmd_bench(args: &[String]) {
+    if let Some(mi) = args.iter().position(|a| a == "--model") {
+        if mi + 1 < args.len() {
+            let spec = args[mi + 1].clone();
+            let mut m_args = vec![
+                spec,
+                "--q8-head".to_string(),
+                "--chat".to_string(),
+                "--temp".to_string(),
+                "0.0".to_string(),
+                "--max-tokens".to_string(),
+                "32".to_string(),
+                "--prompt".to_string(),
+                "What is the capital of France? Answer in one short sentence.".to_string(),
+            ];
+            if args.iter().any(|a| a == "--gpu" || a == "--vulkan") {
+                m_args.push("--gpu".to_string());
+            }
+            if args.iter().any(|a| a == "--gpu-q8") {
+                m_args.push("--gpu-q8".to_string());
+            }
+            if let Some(ti) = args.iter().position(|a| a == "--threads") {
+                if ti + 1 < args.len() {
+                    m_args.push("--threads".to_string());
+                    m_args.push(args[ti + 1].clone());
+                }
+            }
+            cmd_run_gguf(&m_args);
+            return;
+        }
+    }
     let mut rows = 512usize;
     let mut cols = 512usize;
     let mut iters = 200usize;
@@ -3286,12 +3405,18 @@ fn cmd_doctor(args: &[String]) {
     let crep = ch.verify();
     let chain_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
-    // 3. Native Zero-Crate Vulkan GPU Compute Probe (v0.23.0)
+    // 3. Native Zero-Crate Vulkan GPU Compute & Microphone Probe (v0.23.0 / v0.24.0)
     let vk_info = probe_vulkan().ok();
     let vk_label = vk_info
         .as_ref()
         .map(|v| format!("{} ({}, Vulkan {}, qf={})", v.name, v.device_type, v.api_version, v.compute_queue_family))
         .unwrap_or_else(|| "CPU-only (no Vulkan compute device)".to_string());
+    let mic_devs = probe_mic_devices();
+    let mic_label = if mic_devs.is_empty() {
+        "none detected".to_string()
+    } else {
+        format!("{} ({} device(s) via winmm.dll)", mic_devs[0], mic_devs.len())
+    };
 
     // 4. Local Model Cache Inventory
     let cdir = bitnet_tryte::hub::cache_dir();
@@ -3332,6 +3457,7 @@ fn cmd_doctor(args: &[String]) {
             format!("{} {os}/{arch} · {} ({threads} persistent threads)", term::dim("Platform :"), term::cyan(backend)),
             format!("{} {}", term::dim("Vulkan   :"), if vk_info.is_some() { term::emerald(&format!("✓ {vk_label}")) } else { term::dim(&vk_label) }),
             format!("{} {} voices ({}) · 22,050 Hz PCM16 Formant TTS", term::dim("Audio TTS:"), voice_names().len(), voice_names().join(", ")),
+            format!("{} {}", term::dim("Audio Mic:"), if !mic_devs.is_empty() { term::emerald(&format!("✓ {mic_label}")) } else { term::dim(&mic_label) }),
             format!("{} {} external crates (100% pure Rust std)", term::dim("Supply   :"), term::emerald("0")),
             format!("{} {} ({} ops, {}/{} CM MLP in {:.1} ms)", term::dim("Tryte-VM :"), if tv_ok { term::emerald("✓ PASS") } else { term::rose("✗ FAIL") }, tv.core_ops, tv.cm_mlp_correct, tv.cm_mlp_total, tv_ms),
             format!("{} {} ({} blocks, Ed25519 + SHA-256 + Merkle in {:.1} ms)", term::dim(".tchain  :"), if crep.valid { term::emerald("✓ PASS") } else { term::rose("✗ FAIL") }, crep.block_count, chain_ms),
@@ -3389,6 +3515,9 @@ fn cmd_speak(args: &[String]) {
 
 fn cmd_voice(args: &[String]) {
     let mut in_wav: Option<String> = None;
+    let mut use_mic = false;
+    let mut mic_secs = 4.5f32;
+    let mut play_now = false;
     let mut out_wav = "reply.wav".to_string();
     let mut model_spec = default_local_model_spec();
     let mut voice = "nova".to_string();
@@ -3402,6 +3531,9 @@ fn cmd_voice(args: &[String]) {
     while i < args.len() {
         match args[i].as_str() {
             "--in" | "-i" if i + 1 < args.len() => { in_wav = Some(args[i + 1].clone()); i += 2; }
+            "--mic" => { use_mic = true; i += 1; }
+            "--seconds" | "--secs" if i + 1 < args.len() => { mic_secs = args[i + 1].parse().unwrap_or(4.5); i += 2; }
+            "--play" => { play_now = true; i += 1; }
             "--out" | "-o" if i + 1 < args.len() => { out_wav = args[i + 1].clone(); i += 2; }
             "--model" | "-m" if i + 1 < args.len() => { model_spec = args[i + 1].clone(); i += 2; }
             "--voice" | "-v" if i + 1 < args.len() => { voice = args[i + 1].clone(); i += 2; }
@@ -3415,14 +3547,34 @@ fn cmd_voice(args: &[String]) {
             _ => i += 1,
         }
     }
-    let Some(wav_in_path) = in_wav else {
-        eprintln!("Usage: bitnet-tryte voice <prompt.wav> [--out reply.wav] [--model smollm2-135m] [--voice nova] [--speed 1.0] [--chain out.tchain --key node.tkey]");
-        std::process::exit(2);
+    let wav_in_bytes = if use_mic {
+        println!(
+            "  {} Recording {:.1}s of 16 kHz mono audio via native OS microphone (speak now)...",
+            term::bold_cyan("🎙"),
+            mic_secs
+        );
+        let bytes = record_mic_wav(mic_secs).unwrap_or_else(|e| {
+            eprintln!("Microphone capture failed: {e}");
+            std::process::exit(1);
+        });
+        let rms = if bytes.len() > 44 { pcm16_rms(&bytes[44..]) } else { 0.0 };
+        println!(
+            "  {} Captured {:.1} KiB WAV (RMS={:.3}) — running local Whisper STT...",
+            term::emerald("✓"),
+            bytes.len() as f64 / 1024.0,
+            rms
+        );
+        bytes
+    } else {
+        let Some(wav_in_path) = in_wav else {
+            eprintln!("Usage: bitnet-tryte voice <prompt.wav | --mic [--seconds 4.5] [--play]> [--out reply.wav] [--model smollm2-135m] [--voice nova] [--chain out.tchain --key node.tkey]");
+            std::process::exit(2);
+        };
+        std::fs::read(&wav_in_path).unwrap_or_else(|e| {
+            eprintln!("Failed to read input WAV '{wav_in_path}': {e}");
+            std::process::exit(1);
+        })
     };
-    let wav_in_bytes = std::fs::read(&wav_in_path).unwrap_or_else(|e| {
-        eprintln!("Failed to read input WAV '{wav_in_path}': {e}");
-        std::process::exit(1);
-    });
     let whisper_path = match whisper_arg {
         Some(p) => std::path::PathBuf::from(p),
         None => download_cached_asset(WHISPER_TINY_EN_URL, WHISPER_TINY_EN_FILENAME, "Whisper-Tiny.en", Some(44)).unwrap_or_else(|e| {
@@ -3496,6 +3648,18 @@ fn cmd_voice(args: &[String]) {
             format!("{} {} ({:.1} KiB, {:.2} s, voice={}, {:.1} ms TTS)", term::dim("Spoken :"), term::bold(&out_wav), wav_out.len() as f64 / 1024.0, tts_st.duration_s, tts_st.voice, tts_ms),
         ],
     );
+    if play_now {
+        #[cfg(windows)]
+        {
+            let _ = std::process::Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-Command",
+                    &format!("(New-Object Media.SoundPlayer '{}').PlaySync()", out_wav.replace('\'', "''")),
+                ])
+                .status();
+        }
+    }
 }
 
 fn main() {

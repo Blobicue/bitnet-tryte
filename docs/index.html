@@ -175,8 +175,8 @@
       <div class="brand">
         <div class="logo">{-1}</div>
         <div>
-          <h1>bitnet-tryte <span id="ver" style="color:var(--cyan);font-family:var(--mono);font-size:15px;">v0.23.0</span></h1>
-          <div class="subtitle">Zero-Dependency Pure-Rust 1.58-Bit BitNet, Native Vulkan SPIR-V GPU, Streaming WebGPU 3B (Q4_32 + Q8 KV 4K), Fused Multi-Core WASM (SAB), Vision, Whisper STT + Formant TTS &amp; Trust-Anchored <code>.tchain</code></div>
+          <h1>bitnet-tryte <span id="ver" style="color:var(--cyan);font-family:var(--mono);font-size:15px;">v0.24.0</span></h1>
+          <div class="subtitle">Zero-Dependency Pure-Rust 1.58-Bit BitNet, Full-Model Vulkan SPIR-V 1.0 GPU, Streaming WebGPU 3B (Q4_32 + Q8 KV 4K), Fused Multi-Core WASM (SAB), Vision, Whisper STT + Offline WASM Formant TTS &amp; Trust-Anchored <code>.tchain</code></div>
         </div>
       </div>
       <div class="links">
@@ -1558,6 +1558,58 @@ Click "Boot VM" or run a command below. Tab 1 uploaded docs are auto-mounted rea
     return JSON.parse(td.decode(new Uint8Array(wasm.memory.buffer, ptr, len)));
   }
 
+  let activeWasmAudio = null;
+  function synthesizeOfflineWav(text, voice = 'nova', speed = 1.0) {
+    if (!wasm || !wasm.wasm_tts_synthesize) return null;
+    const clean = String(text || '').replace(/[`*_#>\[\]]/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!clean) return null;
+    const tU8 = te.encode(clean);
+    const vU8 = te.encode(voice || 'nova');
+    const tp = wasm.wasm_alloc(tU8.byteLength || 1) >>> 0;
+    const vp = wasm.wasm_alloc(vU8.byteLength || 1) >>> 0;
+    const t0 = performance.now();
+    try {
+      if (tU8.byteLength) new Uint8Array(wasm.memory.buffer, tp, tU8.byteLength).set(tU8);
+      if (vU8.byteLength) new Uint8Array(wasm.memory.buffer, vp, vU8.byteLength).set(vU8);
+      wasm.wasm_tts_synthesize(tp, tU8.byteLength, vp, vU8.byteLength, speed);
+      const ptr = wasm.wasm_tts_wav_ptr() >>> 0;
+      const len = wasm.wasm_tts_wav_len() >>> 0;
+      const bytes = new Uint8Array(wasm.memory.buffer, ptr, len).slice();
+      const ms = performance.now() - t0;
+      const blob = new Blob([bytes], { type: 'audio/wav' });
+      const url = URL.createObjectURL(blob);
+      window.__lastWasmTts = { bytes: bytes.byteLength, ms, voice, riff: td.decode(bytes.slice(0, 4)) };
+      return { bytes, blob, url, ms };
+    } finally {
+      wasm.wasm_free(tp, tU8.byteLength || 1);
+      wasm.wasm_free(vp, vU8.byteLength || 1);
+    }
+  }
+
+  function playOfflineWasmTts(text, voice = 'nova', onEnd = null) {
+    const res = synthesizeOfflineWav(text, voice, 1.0);
+    if (!res) return null;
+    try {
+      if (activeWasmAudio) {
+        activeWasmAudio.pause();
+        activeWasmAudio = null;
+      }
+      const aud = new Audio(res.url);
+      activeWasmAudio = aud;
+      aud.onended = () => {
+        URL.revokeObjectURL(res.url);
+        if (onEnd) onEnd();
+      };
+      aud.onerror = () => {
+        URL.revokeObjectURL(res.url);
+        if (onEnd) onEnd();
+      };
+      const p = aud.play();
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    } catch (_) {}
+    return res;
+  }
+
   document.querySelectorAll('.tab').forEach((btn) => {
     btn.addEventListener('click', () => {
       document.querySelectorAll('.tab').forEach((b) => b.classList.remove('active'));
@@ -1807,17 +1859,25 @@ Click "Boot VM" or run a command below. Tab 1 uploaded docs are auto-mounted rea
           chatHistory.push([lastUserPrompt, finalReply]);
           saveChatHistoryLocal();
         }
-        if (finalReply && (($('tts-mode-toggle') && $('tts-mode-toggle').checked) || ($('voice-loop-toggle') && $('voice-loop-toggle').checked)) && 'speechSynthesis' in window) {
-          try {
-            window.speechSynthesis.cancel();
-            const utt = new SpeechSynthesisUtterance(finalReply.replace(/[`*_#>\[\]]/g, ' '));
-            utt.onend = () => {
-              if ($('voice-loop-toggle') && $('voice-loop-toggle').checked && !micRecording) {
-                $('btn-voice-mic').click();
-              }
-            };
-            window.speechSynthesis.speak(utt);
-          } catch (_) {}
+        if (finalReply && (($('tts-mode-toggle') && $('tts-mode-toggle').checked) || ($('voice-loop-toggle') && $('voice-loop-toggle').checked))) {
+          const onTtsDone = () => {
+            if ($('voice-loop-toggle') && $('voice-loop-toggle').checked && !micRecording) {
+              $('btn-voice-mic').click();
+            }
+          };
+          const hasWebVoices = ('speechSynthesis' in window) && (window.speechSynthesis.getVoices().length > 0);
+          if (hasWebVoices) {
+            try {
+              window.speechSynthesis.cancel();
+              const utt = new SpeechSynthesisUtterance(finalReply.replace(/[`*_#>\[\]]/g, ' '));
+              utt.onend = onTtsDone;
+              window.speechSynthesis.speak(utt);
+            } catch (_) {
+              playOfflineWasmTts(finalReply, 'nova', onTtsDone);
+            }
+          } else {
+            playOfflineWasmTts(finalReply, 'nova', onTtsDone);
+          }
         }
         const tag = m.stopped ? ' (stopped)' : '';
         const bTag = m.backend === 'webgpu' ? 'WebGPU' : (m.backend === 'wasm-mt' ? 'Multi-Core WASM' : 'WASM');
@@ -1836,6 +1896,39 @@ Click "Boot VM" or run a command below. Tab 1 uploaded docs are auto-mounted rea
           const stats = document.createElement('span');
           stats.textContent = `${bTag} · ${m.generated} tok · ${tpsStr}`;
           foot.appendChild(stats);
+          if (wasm && wasm.wasm_tts_synthesize) {
+            const btnSpeak = document.createElement('button');
+            btnSpeak.type = 'button';
+            btnSpeak.className = 'btn btn-wav-speak';
+            btnSpeak.style.cssText = 'padding:2px 7px;font-size:11px;margin-left:6px;';
+            btnSpeak.textContent = '🔊 WAV';
+            btnSpeak.title = 'Synthesize and speak aloud 100% offline via zero-crate Rust WASM Formant TTS';
+            btnSpeak.onclick = () => {
+              const r = playOfflineWasmTts(finalReply, 'nova');
+              if (r) {
+                btnSpeak.textContent = `🔊 ${(r.bytes.byteLength / 1024).toFixed(0)} KB (${r.ms.toFixed(1)} ms)`;
+                setTimeout(() => { btnSpeak.textContent = '🔊 WAV'; }, 2400);
+              }
+            };
+            const btnDl = document.createElement('button');
+            btnDl.type = 'button';
+            btnDl.className = 'btn btn-wav-dl';
+            btnDl.style.cssText = 'padding:2px 7px;font-size:11px;margin-left:4px;';
+            btnDl.textContent = '⬇ .wav';
+            btnDl.title = 'Download offline WASM Formant TTS 22,050 Hz PCM16 WAV clip';
+            btnDl.onclick = () => {
+              const r = synthesizeOfflineWav(finalReply, 'nova', 1.0);
+              if (r) {
+                const a = document.createElement('a');
+                a.href = r.url;
+                a.download = 'bitnet-reply.wav';
+                a.click();
+                setTimeout(() => URL.revokeObjectURL(r.url), 1000);
+              }
+            };
+            foot.appendChild(btnSpeak);
+            foot.appendChild(btnDl);
+          }
           const attachSignedBadge = (rep) => {
             const rcpt = rep && rep.receipts && rep.receipts.length ? rep.receipts[rep.receipts.length - 1] : null;
             if (rcpt && rep.valid) {

@@ -1,5 +1,5 @@
 {
-  "version": "0.23.0",
+  "version": "0.24.0",
   "verified_at": "2026-12-12",
   "host": "Windows 11 ARM64 (Snapdragon X Elite, 8 threads NEON/dotprod; Node.js v24 single-thread WASM simd128; Chromium WebGPU Adreno-7xx)",
   "summary": {
@@ -1063,5 +1063,28 @@
     "voice_to_voice_stt_ms": 761,
     "voice_to_voice_tts_ms": 11.9,
     "voice_tchain_valid": true
+  },
+  "vulkan_full_model_verified": {
+    "device": "Qualcomm(R) Adreno(TM) X1-85 GPU",
+    "shaders_count": 9,
+    "submits_per_token": 1,
+    "synthetic_q8_cosine": 0.998532,
+    "smollm2_135m_tps": 37.01,
+    "smollm2_135m_vram_mb": 170.5,
+    "qwen25_05b_tps": 25.21,
+    "qwen25_05b_vram_mb": 343.4,
+    "gemma3_270m_tps": 16.46,
+    "gemma3_270m_vram_mb": 233.0,
+    "bitnet_2b_prefill_tps": 9.9,
+    "bitnet_2b_vram_mb": 1740.2,
+    "all_paris_exact": true
+  },
+  "mic_and_browser_wasm_tts_verified": {
+    "native_mic_api": "winmm.dll waveIn 16kHz PCM16 (0 external crates)",
+    "detected_mic": "Microphone Array (Qualcomm(R) A",
+    "browser_wasm_tts_wav_bytes": 404144,
+    "browser_wasm_tts_ms": 36.4,
+    "browser_wasm_tts_riff_wave": true,
+    "console_errors": 0
   }
 }

@@ -15,6 +15,8 @@ pub mod json;
 pub mod kernel;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod mcp;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod mic;
 pub mod quantize;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod rag;

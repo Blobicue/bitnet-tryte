@@ -16,7 +16,19 @@ A **zero-dependency pure-Rust** (`0` external crates!) 1.58-bit balanced-ternary
   <img src="docs/assets/tchain-trust-anchor.png" alt="bitnet-tryte Trust-Anchored .tchain Provenance & COI/SAB Isolation" width="49%" />
 </p>
 
-## Highlights (`v0.23.0`)
+## Highlights (`v0.24.0`)
+- **Full-Model Native Vulkan SPIR-V 1.0 GPU Inference (`--gpu` / `--gpu-q8` on `run`, `chat`, `serve`, `bench --model`) (`src/vulkan.rs`, `src/server.rs`, `src/main.rs`)**:
+  - Extended our zero-crate pure-Rust SPIR-V 1.0 assembler (`0` external crates — no `ash`, `wgpu`, `shaderc`, or `glslc`!) with **7 full Transformer compute shaders** (`emit_rmsnorm_spirv`, `emit_vec_add_spirv`, `emit_rope_spirv` [NeoX + interleaved], `emit_kv_write_spirv`, Online-FlashAttention `emit_gqa_attn_spirv` [SWA + logit softcap], `emit_ffn_act_mul_spirv` [SiLU/ReLU²/GeGLU], and `emit_logit_post_spirv`) alongside `Q4_32`/`Q8_32` matvec + chunked LM-head (`<= 65,536` rows/buffer for 262k vocabs).
+  - **`VulkanTransformer`** executes ALL layers + output norm + LM-head inside GPU memory with **1 single `vkQueueSubmit` per token** (with graceful CPU fallback for Sparse MoE or headless systems) and instant `O(1)` GPU prefix KV-cache reuse!
+  - Verified live on **`Qualcomm(R) Adreno(TM) X1-85 GPU` (Vulkan 1.3.295)** across 4 distinct model architectures (all answering `"Paris"` cleanly!): **`SmolLM2-135M`** at **`37.01 tok/s`** (`64.3 tok/s` prefill, `170.5 MB` VRAM), **`Qwen2.5-0.5B`** (QKV biases + NeoX RoPE + 151k vocab) at **`25.21 tok/s`** (`343.4 MB` VRAM), **`Gemma-3-270M`** (QK-Norm + hybrid SWA + Post-Norms + GeGLU + 262k chunked vocab) at **`16.46 tok/s`** (`233.0 MB` VRAM), and **2.4B `BitNet-b1.58-2B-4T`** (`1,740.2 MB` VRAM, `9.9 tok/s` prefill)!
+- **Zero-Crate Native Windows Push-to-Talk Microphone (`src/mic.rs`, `bitnet-tryte voice --mic --play`, `bitnet-tryte doctor`)**:
+  - Directly binds Windows `winmm.dll` (`waveInGetNumDevs` / `waveInGetDevCapsA` / `waveInOpen` / `waveInStart` raw FFI — `0` external crates!) to capture `16 kHz` mono PCM16 WAV directly into `bitnet-tryte voice --mic --seconds 4.5 --play` (Speak -> Whisper STT -> LLM -> Formant TTS -> Speaker playback + optional Ed25519 `.tchain` receipt!) and reports detected microphones in `bitnet-tryte doctor`.
+- **Offline Browser WASM Formant TTS Readout & `.wav` Download (`docs/index.html`, `src/wasm_api.rs`)**:
+  - Wired `wasm_tts_synthesize` (`wasm_tts_wav_ptr` / `wasm_tts_wav_len`) directly into Browser Tab 1 assistant footers as **`🔊 WAV`** (speak aloud 100% offline even when browser `speechSynthesis` has 0 voices!) + **`⬇ .wav`** download + automatic fallback for the Hands-Free Voice Loop.
+  - Verified live in Chromium (`0` console errors): `SmolLM2-135M` WebGPU (`61.2–90.6 tok/s`) + **`🔊 WAV`** synthesized **`404,144` bytes (`395 KB`, valid `RIFF/WAVE` PCM16 audio)** in **`36.4 ms` (`251×` realtime inside WASM!)**.
+- **Unified Hardware Physics ↔ Software Runtime**: Cross-cited `bitnet-tryte v0.24.0` (`crates.io`, Zenodo DOI `10.5281/zenodo.25087354`, live Vulkan/WebGPU/SAB/T-MAC benchmarks) in Appendix B of the formally verified Tryte VM monograph (`2,348` Lean 4 theorems, `0 sorry`, `0` custom axioms).
+
+### Previous Highlights (`v0.23.0`)
 - **Native Zero-Crate Desktop Vulkan GPU Backend + Pure-Rust SPIR-V 1.0 Emitter (`src/vulkan.rs`, `bitnet-tryte bench --gpu`, `bitnet-tryte doctor`)**:
   - Dynamically loads `vulkan-1.dll` / `libvulkan.so.1` / `libvulkan.1.dylib` via raw OS FFI (**`0` external crates**, no `ash`, `wgpu`, `shaderc`, or `glslc`!) and assembles spec-valid SPIR-V 1.0 compute shaders directly in memory for resident `Q4_32` (`OpBitFieldUExtract`) and `Q8_32` (`OpBitFieldSExtract`) quantized matrix-vector multiply.
   - Verified live on **`Qualcomm(R) Adreno(TM) X1-85 GPU` (Vulkan 1.3.295)**: **`33.65 GMAC/s` (`0.526 ms`)** on `2560×6912` `Q4_32` and **`26.66 GMAC/s` (`0.246 ms`)** on `2560×2560` `Q4_32` with **`0.00e0` bit-exact error** vs CPU reference!

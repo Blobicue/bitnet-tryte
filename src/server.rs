@@ -32,6 +32,7 @@ use crate::tts::synthesize_wav;
 use crate::vision::{
     base64_decode, format_multimodal_images_prompt, ClipVisionModel, RgbImage,
 };
+use crate::vulkan::VulkanTransformer;
 use crate::whisper::{WhisperModel, WHISPER_TINY_EN_FILENAME, WHISPER_TINY_EN_URL};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -56,10 +57,13 @@ pub struct ServerConfig {
     pub trusted_pubkeys: Option<Vec<[u8; 32]>>,
     pub default_system: String,
     pub load_ms: f64,
+    pub use_gpu: bool,
+    pub gpu_q8: bool,
 }
 
 struct EngineState {
     model: GgufBitnetModel,
+    vk: Option<VulkanTransformer>,
     vision: Option<ClipVisionModel>,
     whisper: Option<WhisperModel>,
     model_id: String,
@@ -74,6 +78,8 @@ struct EngineState {
 struct SharedServer {
     kv_mode: KvQuantMode,
     q8_head: bool,
+    use_gpu: bool,
+    gpu_q8: bool,
     whisper_path: Option<PathBuf>,
     chain_path: Option<PathBuf>,
     signing_key: Option<Ed25519Keypair>,
@@ -660,6 +666,17 @@ fn switch_model_if_needed(
     engine.scratch = ForwardScratch::new(&new_model.cfg);
     engine.cache = GgufKvCache::new_with_mode(new_model.cfg.n_layers, srv.kv_mode);
     engine.prefix_pool.clear();
+    engine.vk = if srv.use_gpu {
+        match VulkanTransformer::from_model(&new_model, !srv.gpu_q8, 2048) {
+            Ok(vk) => Some(vk),
+            Err(e) => {
+                eprintln!("[serve] Vulkan GPU fallback to CPU for {new_alias}: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     engine.model = new_model;
     engine.model_id = new_id;
     engine.active_alias = new_alias;
@@ -1330,27 +1347,50 @@ fn run_generation(
         }
     }
 
+    let mut use_vk_turn = false;
     if !multimodal_used {
         prompt_ids = engine.model.tokenizer.encode(&prompt_owned, true);
         if prompt_ids.is_empty() {
             return send_json(stream, "400 Bad Request", r#"{"error":{"message":"empty prompt"}}"#);
         }
-        let _ = engine.prefix_pool.checkout_best(&prompt_ids, &mut engine.cache);
-        let (r_t, n_t) = engine.model.prefill_incremental(
-            &prompt_ids,
-            &mut engine.cache,
-            &mut engine.scratch,
-            &engine.pool,
-        );
-        if prompt_ids.len() >= 8 {
-            engine.prefix_pool.save_snapshot(&engine.cache);
+        if engine.vk.is_some() && prompt_ids.len() < engine.vk.as_ref().unwrap().max_seq() {
+            let EngineState { model, vk, scratch, .. } = &mut *engine;
+            if let Some(vk_eng) = vk.as_mut() {
+                match vk_eng.prefill_incremental(model, &prompt_ids, &mut scratch.logits) {
+                    Ok((r_t, n_t)) => {
+                        reused_toks = r_t;
+                        new_prefill_toks = n_t;
+                        use_vk_turn = true;
+                    }
+                    Err(e) => {
+                        eprintln!("[serve] Vulkan prefill fallback to CPU: {e}");
+                    }
+                }
+            }
         }
-        reused_toks = r_t;
-        new_prefill_toks = n_t;
+        if !use_vk_turn {
+            let _ = engine.prefix_pool.checkout_best(&prompt_ids, &mut engine.cache);
+            let (r_t, n_t) = engine.model.prefill_incremental(
+                &prompt_ids,
+                &mut engine.cache,
+                &mut engine.scratch,
+                &engine.pool,
+            );
+            if prompt_ids.len() >= 8 {
+                engine.prefix_pool.save_snapshot(&engine.cache);
+            }
+            reused_toks = r_t;
+            new_prefill_toks = n_t;
+        }
     }
     let prefill_s = t_pre.elapsed().as_secs_f64();
     let prefill_tps = new_prefill_toks as f64 / prefill_s.max(1e-9);
-    srv.kv_len.store(engine.cache.seq_len(), Ordering::Relaxed);
+    let active_kv_len = if use_vk_turn {
+        engine.vk.as_ref().map(|v| v.seq_len()).unwrap_or(0)
+    } else {
+        engine.cache.seq_len()
+    };
+    srv.kv_len.store(active_kv_len, Ordering::Relaxed);
 
     if stream_mode {
         if ollama_mode {
@@ -1461,16 +1501,28 @@ fn run_generation(
             finish_reason = "stop";
             break;
         }
-        engine.model.forward_token_pooled(
-            next_tok,
-            pos,
-            &mut engine.cache,
-            &mut engine.scratch,
-            &engine.pool,
-            true,
-        );
-        pos += 1;
-        srv.kv_len.store(engine.cache.seq_len(), Ordering::Relaxed);
+        if use_vk_turn {
+            let EngineState { model, vk, scratch, .. } = &mut *engine;
+            if let Some(vk_eng) = vk.as_mut() {
+                if let Err(e) = vk_eng.forward_token(model, next_tok, pos, true, &mut scratch.logits) {
+                    eprintln!("[serve] Vulkan decode error: {e}");
+                    break;
+                }
+                pos += 1;
+                srv.kv_len.store(vk_eng.seq_len(), Ordering::Relaxed);
+            }
+        } else {
+            engine.model.forward_token_pooled(
+                next_tok,
+                pos,
+                &mut engine.cache,
+                &mut engine.scratch,
+                &engine.pool,
+                true,
+            );
+            pos += 1;
+            srv.kv_len.store(engine.cache.seq_len(), Ordering::Relaxed);
+        }
         let ws = recent.len().saturating_sub(64);
         next_tok = if let Some(jst) = &json_st {
             let (tok, nst) = sample_token_json(&engine.scratch.logits, &recent[ws..], sampler, &mut rng, &engine.model, jst);
@@ -1762,6 +1814,9 @@ fn handle_client(mut stream: TcpStream, srv: Arc<SharedServer>) {
             let mut st = srv.engine.lock().unwrap();
             st.cache.clear();
             st.prefix_pool.clear();
+            if let Some(vk) = st.vk.as_mut() {
+                vk.reset_kv();
+            }
             srv.kv_len.store(0, Ordering::Relaxed);
             let _ = send_json(&mut stream, "200 OK", r#"{"status":"cleared","kv_len":0,"prefix_cache_slots":0}"#);
         }
@@ -2037,12 +2092,35 @@ pub fn run_server(model: GgufBitnetModel, cfg: ServerConfig) -> io::Result<()> {
         },
         None => None,
     };
+    let vk = if cfg.use_gpu {
+        let t_vk = Instant::now();
+        match VulkanTransformer::from_model(&model, !cfg.gpu_q8, 2048) {
+            Ok(v) => {
+                println!(
+                    "  GPU      : {} ({}, {:.1} MB VRAM, uploaded in {:.0} ms, 1 vkQueueSubmit/tok!)",
+                    v.device_name(),
+                    v.quant_label(),
+                    v.vram_bytes() as f64 / (1024.0 * 1024.0),
+                    t_vk.elapsed().as_secs_f64() * 1000.0
+                );
+                Some(v)
+            }
+            Err(e) => {
+                eprintln!("  GPU      : Vulkan unavailable ({e}) — falling back to CPU T-MAC");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let scratch = ForwardScratch::new(&model.cfg);
     let cache = GgufKvCache::new_with_mode(model.cfg.n_layers, cfg.kv_mode);
     let pool = TmacPool::new(cfg.threads);
     let shared = Arc::new(SharedServer {
         kv_mode: cfg.kv_mode,
         q8_head: cfg.q8_head,
+        use_gpu: cfg.use_gpu,
+        gpu_q8: cfg.gpu_q8,
         whisper_path: cfg.whisper_path,
         chain_path: cfg.chain_path,
         signing_key: cfg.signing_key,
@@ -2054,6 +2132,7 @@ pub fn run_server(model: GgufBitnetModel, cfg: ServerConfig) -> io::Result<()> {
         req_counter: AtomicU64::new(0),
         engine: Mutex::new(EngineState {
             model,
+            vk,
             vision,
             whisper: None,
             model_id,
