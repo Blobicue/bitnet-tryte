@@ -356,17 +356,14 @@
         </div>
         <div class="sandbox-drawer" id="sandbox-drawer">
           <div class="sandbox-hdr">
-            <span style="font-weight:600;color:var(--cyan);">&#x1F427; trytebox Linux Sandbox <span id="tb-status" style="font-family:var(--mono);font-weight:400;font-size:11px;color:var(--muted);">(RV64GC WASM · Idle · RO /inputs + COW /workspace)</span></span>
+            <span style="font-weight:600;color:var(--cyan);">&#x1F427; trytebox Linux Sandbox <span id="tb-status" style="font-family:var(--mono);font-weight:400;font-size:11px;color:var(--muted);">(RV64GC WASM · Auto-boots on first command)</span></span>
             <div style="display:flex;gap:5px;flex-wrap:wrap;">
-              <button class="btn" id="btn-tb-boot" style="padding:3px 7px;font-size:11px;" title="Boot Alpine Linux VM and sync Tab 1 docs into read-only /inputs">Boot VM</button>
-              <button class="btn" id="btn-tb-tier2" style="padding:3px 7px;font-size:11px;" title="Load pre-warmed Tier 2 layer (Python 3.14, SQLite 3.54, jq 1.8, Git 2.56)">+ Tier 2 (Py/Git)</button>
               <button class="btn" id="btn-tb-rollback" style="padding:3px 7px;font-size:11px;" disabled title="Undo the last mutating sandbox step via instant COW snapshot">&#x21A9; Rollback</button>
               <button class="btn" id="btn-tb-diff" style="padding:3px 7px;font-size:11px;" disabled title="Show modified files in /workspace since baseline">&#x1F4C4; Diff</button>
               <button class="btn" id="btn-tb-export" style="padding:3px 7px;font-size:11px;" disabled title="Export /workspace changes as a deterministic .tar archive">&#x1F4E6; Export .tar</button>
             </div>
           </div>
-          <pre id="tb-term" class="sandbox-term">trytebox ready (0-crate Rust RV64GC Linux ABI in WebAssembly, 100% airgapped offline).
-Click "Boot VM" or run a command below. Tab 1 uploaded docs are auto-mounted read-only at /inputs/.</pre>
+          <pre id="tb-term" class="sandbox-term">trytebox ready (0-crate RV64GC WASM Linux · auto-boots Alpine + lazy Python 3.14 / SQLite / jq / Git · Tab 1 docs mounted read-only at /inputs/).</pre>
           <div class="sandbox-row">
             <span style="font-family:var(--mono);font-size:12px;color:var(--emerald);">$</span>
             <input id="tb-cmd" type="text" placeholder="uname -a; ls /inputs /workspace; python3 -c 'print(6*7)'" />
@@ -780,35 +777,19 @@ Click "Boot VM" or run a command below. Tab 1 uploaded docs are auto-mounted rea
 
   function signExecReceiptIntoChain(tool, cmdPreview, receipt) {
     if (!wasm || !receipt || !wasm.wasm_chain_append_exec_receipt) return null;
-    const tU8 = te.encode(String(tool || 'shell_exec'));
-    const cU8 = te.encode(String(cmdPreview || '').slice(0, 160));
-    const rU8 = te.encode(String(receipt.receipt_sha256 || ''));
-    const preU8 = te.encode(String(receipt.pre_fs_root || ''));
-    const postU8 = te.encode(String(receipt.post_fs_root || ''));
-    const tp = wasm.wasm_alloc(tU8.byteLength || 1) >>> 0;
-    const cp = wasm.wasm_alloc(cU8.byteLength || 1) >>> 0;
-    const rp = wasm.wasm_alloc(rU8.byteLength || 1) >>> 0;
-    const prep = wasm.wasm_alloc(preU8.byteLength || 1) >>> 0;
-    const postp = wasm.wasm_alloc(postU8.byteLength || 1) >>> 0;
+    const payload = te.encode(JSON.stringify({
+      tool: String(tool || 'shell_exec'),
+      command_preview: String(cmdPreview || '').slice(0, 160),
+      receipt_sha256: String(receipt.receipt_sha256 || ''),
+      pre_fs_root: String(receipt.pre_fs_root || ''),
+      post_fs_root: String(receipt.post_fs_root || ''),
+      exit_code: Number(receipt.exit_code || 0) | 0,
+      instructions_used: Number(receipt.instructions_used || 0),
+    }));
+    const p = wasm.wasm_alloc(payload.byteLength || 1) >>> 0;
     try {
-      if (tU8.byteLength) new Uint8Array(wasm.memory.buffer, tp, tU8.byteLength).set(tU8);
-      if (cU8.byteLength) new Uint8Array(wasm.memory.buffer, cp, cU8.byteLength).set(cU8);
-      if (rU8.byteLength) new Uint8Array(wasm.memory.buffer, rp, rU8.byteLength).set(rU8);
-      if (preU8.byteLength) new Uint8Array(wasm.memory.buffer, prep, preU8.byteLength).set(preU8);
-      if (postU8.byteLength) new Uint8Array(wasm.memory.buffer, postp, postU8.byteLength).set(postU8);
-      const insns = Number(receipt.instructions_used || 0);
-      const insnsLo = insns >>> 0;
-      const insnsHi = Math.floor(insns / 4294967296) >>> 0;
-      wasm.wasm_chain_append_exec_receipt(
-        tp, tU8.byteLength,
-        cp, cU8.byteLength,
-        rp, rU8.byteLength,
-        prep, preU8.byteLength,
-        postp, postU8.byteLength,
-        Number(receipt.exit_code || 0) | 0,
-        insnsLo,
-        insnsHi
-      );
+      new Uint8Array(wasm.memory.buffer, p, payload.byteLength).set(payload);
+      wasm.wasm_chain_append_exec_receipt(p, payload.byteLength);
       const rep = readResultJson();
       const ptr = wasm.wasm_chain_bytes_ptr() >>> 0;
       const len = wasm.wasm_chain_bytes_len() >>> 0;
@@ -823,149 +804,28 @@ Click "Boot VM" or run a command below. Tab 1 uploaded docs are auto-mounted rea
         : null;
       return { rep, execRcpt };
     } finally {
-      wasm.wasm_free(tp, tU8.byteLength || 1);
-      wasm.wasm_free(cp, cU8.byteLength || 1);
-      wasm.wasm_free(rp, rU8.byteLength || 1);
-      wasm.wasm_free(prep, preU8.byteLength || 1);
-      wasm.wasm_free(postp, postU8.byteLength || 1);
+      wasm.wasm_free(p, payload.byteLength || 1);
     }
   }
 
-  // =========================================================================
-  // trytebox 0-crate RV64GC Linux Sandbox Manager (Web Worker + IndexedDB)
-  // =========================================================================
-  let tbMod = null;
-  let tbClient = null;
-  let tbInitPromise = null;
-  let tbReady = false;
-  let tbTier2Loaded = false;
-
-  function tbLog(line) {
-    const el = $('tb-term');
-    if (!el) return;
-    const next = (el.textContent ? el.textContent + '\n' : '') + String(line);
-    // Keep terminal log bounded so massive command stdout cannot freeze DOM
-    el.textContent = next.length > 24000 ? '...(truncated)...\n' + next.slice(-24000) : next;
-    el.scrollTop = el.scrollHeight;
-  }
-
-  function setTbStatus(txt, color = 'var(--muted)') {
-    const el = $('tb-status');
-    if (!el) return;
-    el.textContent = `(${txt})`;
-    el.style.color = color;
-  }
-
-  function enableTbControls(ready) {
-    ['btn-tb-rollback', 'btn-tb-diff', 'btn-tb-export'].forEach((id) => {
-      if ($(id)) $(id).disabled = !ready;
-    });
-  }
-
-  async function syncRagInputsToTrytebox() {
-    if (!tbClient || !tbReady) return 0;
-    const files = {};
-    for (const [name, txt] of ragDocTextMap.entries()) {
-      const clean = String(name || 'doc.txt')
-        .replace(/^\/+/, '')
-        .split('/')
-        .filter((p) => p && p !== '.' && p !== '..')
-        .join('/') || 'doc.txt';
-      files[clean] = String(txt || '');
-    }
-    const res = await tbClient.call('mount_inputs', { files, replace: true });
-    return res && res.mounted ? res.mounted : Object.keys(files).length;
-  }
-
-  async function ensureTrytebox() {
-    if (tbReady && tbClient) return tbClient;
-    if (tbInitPromise) return tbInitPromise;
-    tbInitPromise = (async () => {
-      try {
-        setTbStatus('Loading trytebox SDK...', 'var(--cyan)');
-        tbMod = await import('./trytebox/trytebox-client.js');
-        let manifest = null;
-        try {
-          const mRes = await fetch(new URL('./trytebox/manifest.json', location.href).href);
-          if (mRes.ok) manifest = await mRes.json();
-        } catch (_) {}
-
-        const workerUrl = new URL('./trytebox/trytebox-worker.js', location.href).href;
-        const wasmFile = (manifest && manifest.wasm && manifest.wasm.file) || 'trytebox_wasm.wasm';
-        const wasmUrl = new URL(`./trytebox/${wasmFile}`, location.href).href;
-        const wasmSha256 = (manifest && manifest.wasm && manifest.wasm.sha256) || null;
-        const baseFile = (manifest && manifest.base && manifest.base.file) || 'alpine-minirootfs-riscv64.tar.gz';
-        const baseSha256 = (manifest && manifest.base && manifest.base.sha256) || null;
-        const tier2File = (manifest && manifest.tier2 && manifest.tier2.file) || 'trytebox-tier2-riscv64.tar.gz';
-        const tier2Sha256 = (manifest && manifest.tier2 && manifest.tier2.sha256) || null;
-
-        tbClient = new tbMod.TryteboxClient(workerUrl, {
-          onProgress: (p) => {
-            if (p.stage === 'tier2') {
-              if (p.status === 'ready' || p.status === 'cache-hit') {
-                tbTier2Loaded = true;
-                setTbStatus(`Alpine + Tier 2 Ready (${p.status})`, 'var(--emerald)');
-              } else {
-                setTbStatus(`Tier 2 ${p.status}...`, 'var(--cyan)');
-              }
-            } else {
-              setTbStatus(`${p.stage}: ${p.status}`, 'var(--cyan)');
-            }
-          },
+  // Lazy-loaded trytebox Linux Sandbox module (zero startup cost until opened or invoked by Agent)
+  let tbUiPromise = null;
+  let tbUi = null;
+  async function getTryteboxUi() {
+    if (tbUi) return tbUi;
+    if (!tbUiPromise) {
+      tbUiPromise = import('./trytebox_ui.js').then(({ createTryteboxController }) => {
+        tbUi = createTryteboxController({
+          $,
+          getRagDocs: () => ragDocTextMap.entries(),
+          signExecReceipt: signExecReceiptIntoChain,
+          isAutoSignEnabled: () => !!($('auto-sign-chain') && $('auto-sign-chain').checked && wasm),
         });
-
-        const info = await tbClient.init({
-          wasmUrl,
-          wasmSha256,
-          baseUrl: new URL(`./trytebox/${baseFile}`, location.href).href,
-          baseSha256,
-          tier2Url: new URL(`./trytebox/${tier2File}`, location.href).href,
-          tier2Sha256,
-          ramMb: 128,
-          deterministic: true,
-        });
-        tbReady = true;
-        enableTbControls(true);
-        const mounted = await syncRagInputsToTrytebox();
-        setTbStatus(`Alpine Ready · ${info.baseEntries} entries · /inputs=${mounted}`, 'var(--emerald)');
-        tbLog(`[trytebox] Booted Alpine Linux VM #${info.vmId} (${info.baseEntries} entries, fs_root=${info.fs_root.slice(0, 12)}, /inputs=${mounted} doc(s))`);
-        return tbClient;
-      } catch (err) {
-        tbInitPromise = null;
-        setTbStatus(`Error: ${err.message}`, '#f87171');
-        tbLog(`[trytebox] Boot error: ${err.message}`);
-        throw err;
-      }
-    })();
-    return tbInitPromise;
-  }
-
-  async function runDrawerTrytebox(toolName, inputStr) {
-    const trimmed = String(inputStr || '').trim();
-    if (!trimmed) return;
-    try {
-      const client = await ensureTrytebox();
-      await syncRagInputsToTrytebox();
-      tbLog(toolName === 'python_exec' ? `>>> ${trimmed}` : `$ ${trimmed}`);
-      const res = await tbMod.dispatchAgentTool(
-        client,
-        toolName,
-        toolName === 'python_exec' ? { code: trimmed } : { command: trimmed }
-      );
-      if (toolName === 'python_exec' || /\b(python3?|sqlite3|jq|git)\b/.test(trimmed)) {
-        tbTier2Loaded = true;
-        setTbStatus('Alpine + Python 3.14 / SQLite / jq / Git Ready', 'var(--emerald)');
-      }
-      tbLog(res.text);
-      if ($('auto-sign-chain') && $('auto-sign-chain').checked && wasm && res.receipt) {
-        const signed = signExecReceiptIntoChain(toolName, trimmed, res.receipt);
-        if (signed && signed.execRcpt && signed.rep && signed.rep.valid) {
-          tbLog(`  ⛓ .tchain #${signed.execRcpt.height} · exec=${signed.execRcpt.receipt_sha256.slice(0, 12)}.. ✓Ed25519`);
-        }
-      }
-    } catch (err) {
-      tbLog(`[error] ${err.message}`);
+        tbUi.bindDrawerControls();
+        return tbUi;
+      });
     }
+    return tbUiPromise;
   }
 
   if ($('btn-sandbox-toggle')) {
@@ -973,106 +833,8 @@ Click "Boot VM" or run a command below. Tab 1 uploaded docs are auto-mounted rea
       const d = $('sandbox-drawer');
       if (!d) return;
       d.classList.toggle('open');
-      if (d.classList.contains('open') && tbReady) {
-        syncRagInputsToTrytebox().catch(() => {});
-      }
-    });
-  }
-  if ($('btn-tb-boot')) {
-    $('btn-tb-boot').addEventListener('click', async () => {
-      try {
-        await ensureTrytebox();
-        const n = await syncRagInputsToTrytebox();
-        tbLog(`[trytebox] Synced ${n} Tab 1 file(s) into read-only /inputs/`);
-      } catch (_) {}
-    });
-  }
-  if ($('btn-tb-tier2')) {
-    $('btn-tb-tier2').addEventListener('click', async () => {
-      try {
-        const client = await ensureTrytebox();
-        setTbStatus('Loading Tier 2 (18.9 MB cached)...', 'var(--cyan)');
-        const r = await client.loadTier2();
-        tbTier2Loaded = true;
-        setTbStatus('Alpine + Python 3.14 / SQLite / jq / Git Ready', 'var(--emerald)');
-        tbLog(`[trytebox] Tier 2 loaded (fs_root=${(r.fs_root || '').slice(0, 12)}) — python3, sqlite3, jq, git ready.`);
-      } catch (err) {
-        tbLog(`[trytebox] Tier 2 error: ${err.message}`);
-      }
-    });
-  }
-  if ($('btn-tb-rollback')) {
-    $('btn-tb-rollback').addEventListener('click', async () => {
-      try {
-        const client = await ensureTrytebox();
-        const r = await client.rollback(1);
-        tbLog(`[trytebox] ↩ Rolled back ${r.steps} step(s) (fs_root=${(r.fs_root || '').slice(0, 12)})`);
-      } catch (err) {
-        tbLog(`[trytebox] Rollback: ${err.message}`);
-      }
-    });
-  }
-  if ($('btn-tb-diff')) {
-    $('btn-tb-diff').addEventListener('click', async () => {
-      try {
-        const client = await ensureTrytebox();
-        const r = await client.fsDiff(0, '/workspace');
-        const changes = (r && r.changes) || [];
-        if (!changes.length) {
-          tbLog('[trytebox] /workspace diff: (clean — no modified files)');
-        } else {
-          tbLog('[trytebox] /workspace diff:\n' + changes.map((c) => `  ${c.kind || 'M'} ${c.path}`).join('\n'));
-        }
-      } catch (err) {
-        tbLog(`[trytebox] Diff error: ${err.message}`);
-      }
-    });
-  }
-  if ($('btn-tb-export')) {
-    $('btn-tb-export').addEventListener('click', async () => {
-      try {
-        const client = await ensureTrytebox();
-        const r = await client.exportWorkspaceTar('/workspace', 0);
-        const tar = r && r.tar;
-        if (!tar || !tar.byteLength) {
-          tbLog('[trytebox] Export: /workspace is empty');
-          return;
-        }
-        const blob = new Blob([tar], { type: 'application/x-tar' });
-        const a = document.createElement('a');
-        a.href = URL.createObjectURL(blob);
-        a.download = 'trytebox-workspace.tar';
-        a.click();
-        setTimeout(() => URL.revokeObjectURL(a.href), 5000);
-        tbLog(`[trytebox] Exported trytebox-workspace.tar (${tar.byteLength} B)`);
-      } catch (err) {
-        tbLog(`[trytebox] Export error: ${err.message}`);
-      }
-    });
-  }
-  if ($('btn-tb-run')) {
-    $('btn-tb-run').addEventListener('click', () => {
-      const inp = $('tb-cmd');
-      if (!inp) return;
-      const cmd = inp.value;
-      inp.value = '';
-      runDrawerTrytebox('shell_exec', cmd);
-    });
-  }
-  if ($('btn-tb-py')) {
-    $('btn-tb-py').addEventListener('click', () => {
-      const inp = $('tb-cmd');
-      if (!inp) return;
-      const code = inp.value;
-      inp.value = '';
-      runDrawerTrytebox('python_exec', code);
-    });
-  }
-  if ($('tb-cmd')) {
-    $('tb-cmd').addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        $('btn-tb-run').click();
+      if (d.classList.contains('open')) {
+        getTryteboxUi().then((u) => { if (u.isReady()) u.syncInputs().catch(() => {}); }).catch(() => {});
       }
     });
   }
@@ -1286,15 +1048,10 @@ Click "Boot VM" or run a command below. Tab 1 uploaded docs are auto-mounted rea
   async function executeBrowserAgentTool(name, args) {
     args = args || {};
     if (name === 'shell_exec' || name === 'python_exec' || name === 'fs_read' || name === 'fs_write' || name === 'vm_rollback') {
-      const client = await ensureTrytebox();
-      await syncRagInputsToTrytebox();
-      const res = await tbMod.dispatchAgentTool(client, name, args);
-      if (name === 'python_exec' || (name === 'shell_exec' && /\b(python3?|sqlite3|jq|git)\b/.test(String(args.command || '')))) {
-        tbTier2Loaded = true;
-        setTbStatus('Alpine + Python 3.14 / SQLite / jq / Git Ready', 'var(--emerald)');
-      }
-      tbLog(`[agent:${name}] ${JSON.stringify(args)}\n${res.text}`);
-      return { text: res.text, receipt: res.receipt || null, sandboxMutating: name === 'shell_exec' || name === 'python_exec' || name === 'fs_write' };
+      const ui = await getTryteboxUi();
+      const res = await ui.runTool(name, args);
+      ui.log(`[agent:${name}] ${JSON.stringify(args)}\n${res.text}`);
+      return res;
     }
     if (name === 'calc') {
       const expr = String(args.expression || '');
@@ -1471,7 +1228,7 @@ Click "Boot VM" or run a command below. Tab 1 uploaded docs are auto-mounted rea
               stepFoot.appendChild(badge);
             }
           }
-          if (sandboxMutating && tbClient) {
+          if (sandboxMutating) {
             const rbBtn = document.createElement('button');
             rbBtn.className = 'btn';
             rbBtn.style.cssText = 'padding:1px 6px;font-size:10px;';
@@ -1479,10 +1236,11 @@ Click "Boot VM" or run a command below. Tab 1 uploaded docs are auto-mounted rea
             rbBtn.title = 'Roll back this sandbox step using trytebox COW snapshot';
             rbBtn.addEventListener('click', async () => {
               try {
-                const r = await tbClient.rollback(1);
+                const ui = await getTryteboxUi();
+                const r = await ui.rollback(1);
                 rbBtn.textContent = `↩ Rolled back (${(r.fs_root || '').slice(0, 8)})`;
                 rbBtn.disabled = true;
-                tbLog(`[trytebox] ↩ Rolled back step ${step} (fs_root=${(r.fs_root || '').slice(0, 12)})`);
+                ui.log(`[trytebox] ↩ Rolled back step ${step} (fs_root=${(r.fs_root || '').slice(0, 12)})`);
               } catch (e) {
                 rbBtn.textContent = 'Rollback failed';
               }

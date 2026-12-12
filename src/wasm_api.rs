@@ -1524,44 +1524,32 @@ pub unsafe extern "C" fn wasm_chain_append_receipt(
 }
 
 /// Append a real Ed25519-signed trytebox Linux sandbox execution receipt (`BlockKind::ExecReceipt = 6`)
-/// onto the active in-browser `.tchain` (or auto-initialize a new genesis `.tchain` if none exists yet).
+/// from a single UTF-8 JSON buffer (`{tool, command_preview, receipt_sha256, pre_fs_root, post_fs_root, exit_code, instructions_used}`).
 #[no_mangle]
-#[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn wasm_chain_append_exec_receipt(
-    tool_ptr: *const u8,
-    tool_len: usize,
-    cmd_ptr: *const u8,
-    cmd_len: usize,
-    receipt_sha_ptr: *const u8,
-    receipt_sha_len: usize,
-    pre_root_ptr: *const u8,
-    pre_root_len: usize,
-    post_root_ptr: *const u8,
-    post_root_len: usize,
-    exit_code: i32,
-    insns_lo: u32,
-    insns_hi: u32,
-) -> usize {
-    let safe_str = |p: *const u8, l: usize| -> String {
-        if l == 0 || p.is_null() {
-            String::new()
-        } else {
-            String::from_utf8_lossy(std::slice::from_raw_parts(p, l)).into_owned()
-        }
+pub unsafe extern "C" fn wasm_chain_append_exec_receipt(json_ptr: *const u8, json_len: usize) -> usize {
+    if json_len == 0 || json_ptr.is_null() {
+        return set_result(r#"{"valid":false,"error":"empty exec receipt json"}"#.into());
+    }
+    let raw_str = String::from_utf8_lossy(std::slice::from_raw_parts(json_ptr, json_len));
+    let Ok(val) = parse_json(&raw_str) else {
+        return set_result(r#"{"valid":false,"error":"invalid exec receipt json"}"#.into());
     };
-    let tool = safe_str(tool_ptr, tool_len);
-    let cmd = safe_str(cmd_ptr, cmd_len);
-    let receipt_sha = safe_str(receipt_sha_ptr, receipt_sha_len);
-    let pre_root = safe_str(pre_root_ptr, pre_root_len);
-    let post_root = safe_str(post_root_ptr, post_root_len);
-    let instructions_used = (insns_lo as u64) | ((insns_hi as u64) << 32);
-
+    let tool = val.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+    let cmd = val.get("command_preview").and_then(|v| v.as_str()).unwrap_or("");
+    let receipt_sha = val.get("receipt_sha256").and_then(|v| v.as_str()).unwrap_or("");
+    let pre_root = val.get("pre_fs_root").and_then(|v| v.as_str()).unwrap_or("");
+    let post_root = val.get("post_fs_root").and_then(|v| v.as_str()).unwrap_or("");
+    let exit_f = val.get("exit_code").and_then(|v| v.as_f64()).unwrap_or(f64::NAN);
+    let insns_f = val.get("instructions_used").and_then(|v| v.as_f64()).unwrap_or(f64::NAN);
     let is_hex64 = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
-    if !crate::chain::is_valid_exec_tool_name(&tool)
-        || !is_hex64(&receipt_sha)
-        || !is_hex64(&pre_root)
-        || !is_hex64(&post_root)
-        || instructions_used > 9_007_199_254_740_991
+    if !crate::chain::is_valid_exec_tool_name(tool)
+        || !is_hex64(receipt_sha)
+        || !is_hex64(pre_root)
+        || !is_hex64(post_root)
+        || !exit_f.is_finite()
+        || !insns_f.is_finite()
+        || insns_f < 0.0
+        || insns_f > 9_007_199_254_740_991.0
     {
         return set_result(r#"{"valid":false,"error":"invalid exec receipt parameters"}"#.into());
     }
@@ -1576,13 +1564,13 @@ pub unsafe extern "C" fn wasm_chain_append_exec_receipt(
         Ok(mut chain) => {
             let kp = Ed25519Keypair::from_seed([0x5Au8; 32]);
             chain.record_exec_receipt_signed(
-                &tool,
-                &cmd,
-                &receipt_sha,
-                &pre_root,
-                &post_root,
-                exit_code,
-                instructions_used,
+                tool,
+                cmd,
+                receipt_sha,
+                pre_root,
+                post_root,
+                exit_f as i32,
+                insns_f as u64,
                 Some(&kp),
             );
             let raw = chain.to_bytes();

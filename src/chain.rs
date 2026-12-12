@@ -798,6 +798,34 @@ pub struct ModelChain {
     pub blocks: Vec<ChainBlock>,
 }
 
+fn parse_exec_receipt_block(blk: &ChainBlock) -> Result<ExecReceiptInfo, String> {
+    let s = std::str::from_utf8(&blk.payload).map_err(|e| format!("invalid UTF-8: {e}"))?;
+    let val = parse_json(s).map_err(|e| e.to_string())?;
+    let get_s = |k: &str| val.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let exit_f = val.get("exit_code").and_then(|v| v.as_f64()).unwrap_or(f64::NAN);
+    let insns_f = val.get("instructions_used").and_then(|v| v.as_f64()).unwrap_or(f64::NAN);
+    if !exit_f.is_finite()
+        || !insns_f.is_finite()
+        || insns_f < 0.0
+        || insns_f > 9_007_199_254_740_991.0
+    {
+        return Err("invalid numeric receipt field".into());
+    }
+    Ok(ExecReceiptInfo {
+        block_height: blk.height,
+        block_hash: hex_encode(&blk.block_hash),
+        tool: get_s("tool"),
+        command_preview: get_s("command_preview"),
+        receipt_sha256: get_s("receipt_sha256"),
+        pre_fs_root: get_s("pre_fs_root"),
+        post_fs_root: get_s("post_fs_root"),
+        exit_code: exit_f as i32,
+        instructions_used: insns_f as u64,
+        signer_pubkey: val.get("signer_pubkey").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string),
+        signature: val.get("signature").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string),
+    })
+}
+
 impl ModelChain {
     /// Create a fresh `.tchain` blockchain with a mined Genesis block (`height = 0`).
     pub fn new(difficulty: u32, note: &str) -> Self {
@@ -1346,32 +1374,11 @@ impl ModelChain {
 
     /// List all verifiable trytebox Linux sandbox execution receipts (`BlockKind::ExecReceipt = 6`).
     pub fn list_exec_receipts(&self) -> Vec<ExecReceiptInfo> {
-        let mut out = Vec::new();
-        for blk in &self.blocks {
-            if blk.kind != BlockKind::ExecReceipt {
-                continue;
-            }
-            if let Ok(s) = std::str::from_utf8(&blk.payload) {
-                if let Ok(val) = parse_json(s) {
-                    let get_s = |k: &str| val.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let get_f = |k: &str| val.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    out.push(ExecReceiptInfo {
-                        block_height: blk.height,
-                        block_hash: hex_encode(&blk.block_hash),
-                        tool: get_s("tool"),
-                        command_preview: get_s("command_preview"),
-                        receipt_sha256: get_s("receipt_sha256"),
-                        pre_fs_root: get_s("pre_fs_root"),
-                        post_fs_root: get_s("post_fs_root"),
-                        exit_code: get_f("exit_code") as i32,
-                        instructions_used: get_f("instructions_used") as u64,
-                        signer_pubkey: val.get("signer_pubkey").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string()),
-                        signature: val.get("signature").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string()),
-                    });
-                }
-            }
-        }
-        out
+        self.blocks
+            .iter()
+            .filter(|b| b.kind == BlockKind::ExecReceipt)
+            .filter_map(|b| parse_exec_receipt_block(b).ok())
+            .collect()
     }
 
     /// Full cryptographic audit: checks genesis, prev-hash links, SHA-256 block headers, PoW difficulty,
@@ -1518,47 +1525,27 @@ impl ModelChain {
                 continue;
             }
             exec_receipt_count += 1;
-            let parsed = std::str::from_utf8(&blk.payload)
-                .map_err(|e| format!("invalid UTF-8: {e}"))
-                .and_then(|s| parse_json(s).map_err(|e| e.to_string()));
-            match parsed {
-                Ok(val) => {
-                    let tool = val.get("tool").and_then(|v| v.as_str()).unwrap_or("");
-                    let receipt_sha256 = val.get("receipt_sha256").and_then(|v| v.as_str()).unwrap_or("");
-                    let pre_fs_root = val.get("pre_fs_root").and_then(|v| v.as_str()).unwrap_or("");
-                    let post_fs_root = val.get("post_fs_root").and_then(|v| v.as_str()).unwrap_or("");
-                    let exit_f = val.get("exit_code").and_then(|v| v.as_f64()).unwrap_or(f64::NAN);
-                    let insns_f = val.get("instructions_used").and_then(|v| v.as_f64()).unwrap_or(f64::NAN);
-                    let exit_code = exit_f as i32;
-                    let instructions_used = insns_f as u64;
-                    if !is_valid_exec_tool_name(tool) {
+            match parse_exec_receipt_block(blk) {
+                Ok(er) => {
+                    if !is_valid_exec_tool_name(&er.tool) {
                         errors.push(format!("exec receipt at block {}: invalid tool name", blk.height));
                     }
-                    if hex_decode_32(receipt_sha256).is_err()
-                        || hex_decode_32(pre_fs_root).is_err()
-                        || hex_decode_32(post_fs_root).is_err()
+                    if hex_decode_32(&er.receipt_sha256).is_err()
+                        || hex_decode_32(&er.pre_fs_root).is_err()
+                        || hex_decode_32(&er.post_fs_root).is_err()
                     {
                         errors.push(format!("exec receipt at block {}: invalid 64-hex SHA-256 digest field", blk.height));
                     }
-                    if !exit_f.is_finite()
-                        || !insns_f.is_finite()
-                        || insns_f < 0.0
-                        || insns_f > 9_007_199_254_740_991.0
-                    {
-                        errors.push(format!("exec receipt at block {}: invalid numeric receipt field", blk.height));
-                    }
-                    let pk_opt = val.get("signer_pubkey").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
-                    let sig_opt = val.get("signature").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
-                    if pk_opt.is_some() || sig_opt.is_some() {
-                        match (pk_opt, sig_opt) {
+                    if er.signer_pubkey.is_some() || er.signature.is_some() {
+                        match (&er.signer_pubkey, &er.signature) {
                             (Some(pk_hex), Some(sig_hex)) => {
                                 let msg = exec_receipt_signing_message(
-                                    tool,
-                                    receipt_sha256,
-                                    pre_fs_root,
-                                    post_fs_root,
-                                    exit_code,
-                                    instructions_used,
+                                    &er.tool,
+                                    &er.receipt_sha256,
+                                    &er.pre_fs_root,
+                                    &er.post_fs_root,
+                                    er.exit_code,
+                                    er.instructions_used,
                                 );
                                 match (hex_decode_32(pk_hex), hex_decode_64(sig_hex)) {
                                     (Ok(pk), Ok(sig)) if verify_signature(&pk, msg.as_bytes(), &sig) => {
