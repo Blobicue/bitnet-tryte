@@ -1,8 +1,8 @@
 [package]
 name = "bitnet-tryte"
-version = "0.16.0"
+version = "0.17.0"
 edition = "2021"
-description = "Zero-dependency pure-Rust 1.58-bit BitNet, WebGPU Sparse MoE & 103-Model HuggingFace GGUF Hub (local CLI & in-browser Document RAG, coding agent with RFC-8259 JSON tools, OpenAI + Ollama API, Ed25519 .tchain receipts, NEON/AVX2/WASM simd128)"
+description = "Zero-dependency pure-Rust 1.58-bit BitNet, Multimodal Vision (SmolVLM + SigLIP mmproj), WebGPU Sparse MoE & 105-Model GGUF Hub (batched GEMM prefill, PDF/Folder RAG + Ed25519 .tchain Knowledge Vaults, CLI & browser coding agent, OpenAI + Ollama API)"
 license = "MIT"
 repository = "https://github.com/Blobicue/bitnet-tryte"
 readme = "README.md"

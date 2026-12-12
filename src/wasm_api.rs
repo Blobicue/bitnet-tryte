@@ -1,19 +1,20 @@
 //! Zero-dependency WebAssembly `simd128` (`i8x16_swizzle`) C-ABI exports for the browser-native
 //! `bitnet-tryte` app (`docs/index.html`, zero `wasm-bindgen`, zero external crates!).
 
-use crate::chain::{hex_encode, ModelChain};
+use crate::chain::{hex_encode, ModelChain, VaultChunk};
 use crate::ed25519::Ed25519Keypair;
 use crate::gguf::GgufFile;
 use crate::gguf_model::{
     build_demo_bitnet_gguf_bytes, sample_token, FfnActivation, ForwardScratch, GgufBitnetModel,
     GgufKvCache, KvQuantMode, LoadOptions, SamplerConfig,
 };
-use crate::json::json_escape;
+use crate::json::{json_escape, parse_json};
 use crate::kernel::{gemv_f32_dense, gemv_i8_dense};
 use crate::quantize::{quantize_absmean, synthetic_fp32_weights};
 use crate::tmac::{gemv_tmac, TmacMatrix, TmacPool};
 use crate::tokenizer::BpeTokenizer;
 use crate::transformer::verify_trytevm_parity;
+use crate::vision::{extract_pdf_text, format_smolvlm_image_prompt, ClipVisionModel, RgbImage};
 use std::cell::RefCell;
 
 struct BenchState {
@@ -59,6 +60,7 @@ thread_local! {
     static GPU_U32_BUF: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
     static GPU_F32_BUF: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
     static CHAIN_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static VISION_MODEL: RefCell<Option<ClipVisionModel>> = const { RefCell::new(None) };
 }
 
 fn set_result(s: String) -> usize {
@@ -1479,6 +1481,231 @@ pub unsafe extern "C" fn wasm_chain_append_receipt(
             let len = raw.len();
             CHAIN_BUF.with(|b| *b.borrow_mut() = raw);
             set_result(chain_summary_json(&chain, len))
+        }
+        Err(e) => set_result(format!("{{\"valid\":false,\"error\":{}}}", json_escape(&e.to_string()))),
+    }
+}
+
+
+// ============================================================================
+// Pure-Rust PDF Extraction, Multimodal VLM (`mmproj`) & `.tchain` RAG Vaults (v0.17.0)
+// ============================================================================
+
+/// Extract plain text from raw `.pdf` bytes inside WASM (`0` external crates).
+#[no_mangle]
+pub unsafe extern "C" fn wasm_extract_pdf_text(ptr: *const u8, len: usize) -> usize {
+    let slice = std::slice::from_raw_parts(ptr, len);
+    match extract_pdf_text(slice) {
+        Ok(text) => set_result(format!("{{\"ok\":true,\"text\":{}}}", json_escape(&text))),
+        Err(e) => set_result(format!("{{\"ok\":false,\"error\":{}}}", json_escape(&e))),
+    }
+}
+
+/// Load a GGUF `mmproj` vision encoder (`SmolVLM-256M/500M`, etc.) inside WASM.
+#[no_mangle]
+pub unsafe extern "C" fn wasm_vision_load_mmproj(ptr: *const u8, len: usize) -> usize {
+    let slice = std::slice::from_raw_parts(ptr, len);
+    match GgufFile::parse(slice).and_then(|g| ClipVisionModel::from_gguf(&g)) {
+        Ok(vm) => {
+            let info = format!(
+                "{{\"ok\":true,\"name\":{},\"image_size\":{},\"patch_size\":{},\"layers\":{},\"d_model\":{},\"proj_dim\":{},\"scale_factor\":{}}}",
+                json_escape(&vm.cfg.name),
+                vm.cfg.image_size,
+                vm.cfg.patch_size,
+                vm.cfg.n_layers,
+                vm.cfg.d_model,
+                vm.cfg.projection_dim,
+                vm.cfg.scale_factor,
+            );
+            VISION_MODEL.with(|c| *c.borrow_mut() = Some(vm));
+            set_result(info)
+        }
+        Err(e) => set_result(format!("{{\"ok\":false,\"error\":{}}}", json_escape(&e.to_string()))),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_vision_unload() {
+    VISION_MODEL.with(|c| *c.borrow_mut() = None);
+}
+
+/// Encode raw RGB bytes (`w * h * 3`) using the loaded `mmproj` encoder into `GPU_F32_BUF`.
+#[no_mangle]
+pub unsafe extern "C" fn wasm_vision_encode_rgb(rgb_ptr: *const u8, w: usize, h: usize) -> usize {
+    let rgb = std::slice::from_raw_parts(rgb_ptr, w * h * 3).to_vec();
+    let img = match RgbImage::from_rgb_bytes(w, h, rgb) {
+        Ok(im) => im,
+        Err(e) => return set_result(format!("{{\"error\":{}}}", json_escape(&e))),
+    };
+    VISION_MODEL.with(|cell| {
+        let guard = cell.borrow();
+        let Some(vm) = guard.as_ref() else {
+            return set_result(r#"{"error":"no mmproj vision encoder loaded"}"#.into());
+        };
+        let pool = TmacPool::new(1);
+        let (embs, n_toks, dim) = vm.encode_image(&img, &pool);
+        GPU_F32_BUF.with(|fb| *fb.borrow_mut() = embs);
+        set_result(format!("{{\"ok\":true,\"n_tokens\":{n_toks},\"dim\":{dim}}}"))
+    })
+}
+
+/// Format SmolVLM single-image `(prefix_ids, suffix_ids)` using the active tokenizer.
+#[no_mangle]
+pub unsafe extern "C" fn wasm_vision_format_prompt(q_ptr: *const u8, q_len: usize) -> usize {
+    let q = String::from_utf8_lossy(std::slice::from_raw_parts(q_ptr, q_len));
+    match with_active_tokenizer(|tok| format_smolvlm_image_prompt(tok, &q)) {
+        Some((pre, suf)) => {
+            let p_str: Vec<String> = pre.iter().map(|x| x.to_string()).collect();
+            let s_str: Vec<String> = suf.iter().map(|x| x.to_string()).collect();
+            set_result(format!("{{\"prefix\":[{}],\"suffix\":[{}]}}", p_str.join(","), s_str.join(",")))
+        }
+        None => set_result(r#"{"error":"no tokenizer loaded"}"#.into()),
+    }
+}
+
+/// Begin streaming multimodal chat on WASM `simd128` fallback using visual embeddings in `GPU_F32_BUF`.
+#[no_mangle]
+pub unsafe extern "C" fn wasm_chat_begin_multimodal(
+    prefix_ptr: *const u32,
+    prefix_len: usize,
+    n_img: usize,
+    suffix_ptr: *const u32,
+    suffix_len: usize,
+    max_tokens: usize,
+    temperature: f32,
+    seed: u32,
+) -> usize {
+    let prefix = std::slice::from_raw_parts(prefix_ptr, prefix_len);
+    let suffix = std::slice::from_raw_parts(suffix_ptr, suffix_len);
+    let img_embs = GPU_F32_BUF.with(|b| b.borrow().clone());
+    MODEL_STATE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(st) = guard.as_mut() else {
+            return set_result(r#"{"error":"no GGUF model loaded"}"#.into());
+        };
+        st.cache.clear();
+        if !prefix.is_empty() {
+            st.model.forward_batch_pooled(prefix, 0, &mut st.cache, &mut st.scratch, &st.pool, false);
+        }
+        if n_img > 0 {
+            st.model.forward_embeddings_prefill(&img_embs, n_img, &mut st.cache, &mut st.scratch, &st.pool, false);
+        }
+        let suf_base = st.cache.tokens.len();
+        let mut off = 0usize;
+        while off < suffix.len() {
+            let chunk = (suffix.len() - off).min(16);
+            let is_last = off + chunk == suffix.len();
+            st.model.forward_batch_pooled(
+                &suffix[off..off + chunk],
+                suf_base + off,
+                &mut st.cache,
+                &mut st.scratch,
+                &st.pool,
+                is_last,
+            );
+            off += chunk;
+        }
+        let sampler = SamplerConfig {
+            temperature: temperature.max(0.0),
+            top_k: 40,
+            top_p: 0.9,
+            repeat_penalty: 1.08,
+            seed: (seed as u64).max(1),
+        };
+        let mut rng = sampler.seed;
+        let recent = suffix.to_vec();
+        let first_tok = sample_token(&st.scratch.logits, &recent, &sampler, &mut rng);
+        let done = st.model.tokenizer.is_stop_token(first_tok);
+        let total = prefix.len() + n_img + suffix.len();
+        st.stream = Some(StreamState {
+            pos: total,
+            pending_tok: first_tok,
+            recent,
+            sampler,
+            rng,
+            generated: 0,
+            max_tokens: max_tokens.clamp(1, 512),
+            done,
+        });
+        set_result(format!(
+            "{{\"prompt_tokens\":{total},\"kv_reused\":0,\"new_prefill\":{total},\"kv_bytes\":{},\"done\":{done}}}",
+            st.cache.byte_size()
+        ))
+    })
+}
+
+/// Save a Browser Tab 1 RAG index (chunks + GPU/WASM dense vectors) into a signed `.tchain` `RAG_VAULT`!
+#[no_mangle]
+pub unsafe extern "C" fn wasm_chain_save_rag_vault(json_ptr: *const u8, json_len: usize) -> usize {
+    let raw_str = String::from_utf8_lossy(std::slice::from_raw_parts(json_ptr, json_len));
+    let val = match parse_json(&raw_str) {
+        Ok(v) => v,
+        Err(e) => return set_result(format!("{{\"valid\":false,\"error\":{}}}", json_escape(&e))),
+    };
+    let vault_id = val.get("vault_id").and_then(|v| v.as_str()).unwrap_or("browser-rag-vault");
+    let model_id = val.get("model_id").and_then(|v| v.as_str()).unwrap_or("browser-model");
+    let dim = val.get("dim").and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
+    let mut chunks = Vec::new();
+    if let Some(arr) = val.get("chunks").and_then(|v| v.as_array()) {
+        for item in arr {
+            let source = item.get("source").and_then(|v| v.as_str()).unwrap_or("doc").to_string();
+            let start_line = item.get("start_line").and_then(|v| v.as_f64()).unwrap_or(1.0) as usize;
+            let end_line = item.get("end_line").and_then(|v| v.as_f64()).unwrap_or(1.0) as usize;
+            let text = item.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let mut embedding = Vec::new();
+            if let Some(va) = item.get("vec").and_then(|v| v.as_array()) {
+                for n in va {
+                    embedding.push(n.as_f64().unwrap_or(0.0) as f32);
+                }
+            }
+            chunks.push(VaultChunk { source, start_line, end_line, text, embedding });
+        }
+    }
+    let existing = CHAIN_BUF.with(|b| b.borrow().clone());
+    let mut chain = if existing.is_empty() {
+        ModelChain::new(4, "bitnet-tryte browser knowledge vault")
+    } else {
+        ModelChain::from_bytes(&existing).unwrap_or_else(|_| ModelChain::new(4, "bitnet-tryte browser knowledge vault"))
+    };
+    let kp = Ed25519Keypair::from_seed([0x5Au8; 32]);
+    let _info = chain.embed_rag_vault_signed(vault_id, model_id, dim, &chunks, Some(&kp));
+    let out_bytes = chain.to_bytes();
+    let len = out_bytes.len();
+    CHAIN_BUF.with(|b| *b.borrow_mut() = out_bytes);
+    set_result(chain_summary_json(&chain, len))
+}
+
+/// Verify and extract a `.tchain` `RAG_VAULT` knowledge base directly into Browser Tab 1!
+#[no_mangle]
+pub unsafe extern "C" fn wasm_chain_load_rag_vault(ptr: *const u8, len: usize) -> usize {
+    let slice = std::slice::from_raw_parts(ptr, len);
+    match ModelChain::from_bytes(slice).and_then(|c| c.extract_rag_vault(None).map(|v| (c, v))) {
+        Ok((_chain, (info, chunks))) => {
+            CHAIN_BUF.with(|b| *b.borrow_mut() = slice.to_vec());
+            let chunks_json: Vec<String> = chunks
+                .iter()
+                .map(|c| {
+                    let vstr: Vec<String> = c.embedding.iter().map(|f| format!("{f:.5}")).collect();
+                    format!(
+                        "{{\"source\":{},\"start_line\":{},\"end_line\":{},\"text\":{},\"vec\":[{}]}}",
+                        json_escape(&c.source),
+                        c.start_line,
+                        c.end_line,
+                        json_escape(&c.text),
+                        vstr.join(","),
+                    )
+                })
+                .collect();
+            set_result(format!(
+                "{{\"valid\":true,\"block_height\":{},\"vault_id\":{},\"model_id\":{},\"dim\":{},\"chunk_count\":{},\"signed\":{},\"chunks\":[{}]}}",
+                info.block_height,
+                json_escape(&info.vault_id),
+                json_escape(&info.model_id),
+                info.embed_dim,
+                info.chunk_count,
+                info.signature.is_some(),
+                chunks_json.join(","),
+            ))
         }
         Err(e) => set_result(format!("{{\"valid\":false,\"error\":{}}}", json_escape(&e.to_string()))),
     }

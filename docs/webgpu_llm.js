@@ -1258,6 +1258,11 @@ fn main(
         size: d_pad * 4,
         usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
       }));
+      this.embAccBuf = this._makeStorageBuffer(d_pad * 4, rw);
+      this.batchStepBuf = this._trackBuffer(d.createBuffer({
+        size: Math.max(this.maxSeq, 256) * 16,
+        usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+      }));
       const topKMax = Math.max(meta.n_experts_used || 1, 1);
       const moeSlotCap = Math.max(topKMax * dff_pad, dff_pad);
       this.moeTopIdxBuf = this._makeStorageBuffer(Math.max(topKMax, 4) * 4, rw);
@@ -1307,6 +1312,15 @@ fn main(
           { binding: 0, resource: { buffer: this.xBuf } },
           { binding: 1, resource: { buffer: this.projBuf } },
           { binding: 2, resource: { buffer: addCfgBuf } },
+        ],
+      });
+      const unitAddCfgBuf = this._makeUniformMixed({ u0: d_model, f1: 1.0 });
+      this.vecAddEmbBg = d.createBindGroup({
+        layout: this.pipelines.vecAdd.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: this.embAccBuf } },
+          { binding: 1, resource: { buffer: this.xnBuf } },
+          { binding: 2, resource: { buffer: unitAddCfgBuf } },
         ],
       });
       this.vecAddXnBg = d.createBindGroup({
@@ -1645,23 +1659,8 @@ fn main(
       return this.cachedTokens.length * this.meta.n_layers * 2 * kv_dim * 4;
     }
 
-    _submitToken(tokenId, pos, computeLogits) {
+    _recordToken(enc, embChunk, computeLogits, skipEmbedLookup) {
       const m = this.meta;
-      const tid = Math.min(Math.max(0, tokenId | 0), m.vocab_size - 1);
-      let embChunk = this.embedChunks[0];
-      for (let i = 0; i < this.embedChunks.length; i++) {
-        const ch = this.embedChunks[i];
-        if (tid >= ch.rowStart && tid < ch.rowStart + ch.rows) {
-          embChunk = ch;
-          break;
-        }
-      }
-      const rowLocal = tid - embChunk.rowStart;
-      const clampedPos = Math.min(pos, this.maxSeq - 1);
-      const stepArr = new Uint32Array([rowLocal, clampedPos, clampedPos + 1, 0]);
-      this.device.queue.writeBuffer(this.stepUniformBuf, 0, stepArr);
-
-      const enc = this.device.createCommandEncoder();
       const pass = enc.beginComputePass();
       const p = this.pipelines;
       const wgEmbed = Math.ceil(m.d_model / 64);
@@ -1674,10 +1673,12 @@ fn main(
       const matvecPipe = this.useQ4 ? p.matvecQ4 : p.matvecQ8;
       const lmHeadPipe = this.useQ4Embed ? p.matvecQ4 : p.matvecQ8;
 
-      // 1. Embedding lookup
-      pass.setPipeline(embedPipe);
-      pass.setBindGroup(0, embChunk.embedBg);
-      pass.dispatchWorkgroups(wgEmbed);
+      // 1. Embedding lookup (skipped when continuous VLM embeddings were pre-copied into xBuf)
+      if (!skipEmbedLookup && embChunk) {
+        pass.setPipeline(embedPipe);
+        pass.setBindGroup(0, embChunk.embedBg);
+        pass.dispatchWorkgroups(wgEmbed);
+      }
 
       // 2. All Transformer layers
       for (let li = 0; li < this.layers.length; li++) {
@@ -1820,8 +1821,15 @@ fn main(
         }
       }
 
-      // 3. Final RMSNorm (+ optional chunked lm_head)
-      if (computeLogits === 'embed') {
+      // 3. Final RMSNorm (+ optional GPU embedding accumulation or chunked lm_head)
+      if (computeLogits === 'embed_accum') {
+        pass.setPipeline(p.rmsnorm);
+        pass.setBindGroup(0, this.outNormBg);
+        pass.dispatchWorkgroups(1);
+        pass.setPipeline(p.vecAdd);
+        pass.setBindGroup(0, this.vecAddEmbBg);
+        pass.dispatchWorkgroups(wgAdd);
+      } else if (computeLogits === 'embed') {
         pass.setPipeline(p.rmsnorm);
         pass.setBindGroup(0, this.outNormBg);
         pass.dispatchWorkgroups(1);
@@ -1839,6 +1847,31 @@ fn main(
       }
 
       pass.end();
+    }
+
+    _lookupEmbChunk(tokenId) {
+      const m = this.meta;
+      const tid = Math.min(Math.max(0, tokenId | 0), m.vocab_size - 1);
+      let embChunk = this.embedChunks[0];
+      for (let i = 0; i < this.embedChunks.length; i++) {
+        const ch = this.embedChunks[i];
+        if (tid >= ch.rowStart && tid < ch.rowStart + ch.rows) {
+          embChunk = ch;
+          break;
+        }
+      }
+      return { embChunk, rowLocal: tid - embChunk.rowStart };
+    }
+
+    _submitToken(tokenId, pos, computeLogits) {
+      const m = this.meta;
+      const { embChunk, rowLocal } = this._lookupEmbChunk(tokenId);
+      const clampedPos = Math.min(pos, this.maxSeq - 1);
+      const stepArr = new Uint32Array([rowLocal, clampedPos, clampedPos + 1, 0]);
+      this.device.queue.writeBuffer(this.stepUniformBuf, 0, stepArr);
+
+      const enc = this.device.createCommandEncoder();
+      this._recordToken(enc, embChunk, computeLogits, false);
       if (computeLogits === 'embed') {
         enc.copyBufferToBuffer(this.xnBuf, 0, this.embReadBuf, 0, m.d_model * 4);
       } else if (computeLogits) {
@@ -1849,18 +1882,38 @@ fn main(
 
     async embedTokens(tokenIds) {
       const d = this.meta.d_model;
-      const acc = new Float32Array(d);
       const ids = tokenIds.slice(0, Math.min(tokenIds.length, this.maxSeq - 1));
-      if (!ids.length) return acc;
+      if (!ids.length) return new Float32Array(d);
       this.cachedTokens = [];
+
+      // Zero accumulator + upload ALL token step descriptors in 1 queue.writeBuffer
+      this.device.queue.writeBuffer(this.embAccBuf, 0, new Float32Array(d));
+      const steps = new Uint32Array(ids.length * 4);
+      const chunks = new Array(ids.length);
       for (let pos = 0; pos < ids.length; pos++) {
-        this._submitToken(ids[pos], pos, 'embed');
-        await this.embReadBuf.mapAsync(GPUMapMode.READ);
-        const v = new Float32Array(this.embReadBuf.getMappedRange(), 0, d);
-        for (let i = 0; i < d; i++) acc[i] += v[i];
-        this.embReadBuf.unmap();
+        const { embChunk, rowLocal } = this._lookupEmbChunk(ids[pos]);
+        chunks[pos] = embChunk;
+        steps[pos * 4] = rowLocal;
+        steps[pos * 4 + 1] = pos;
+        steps[pos * 4 + 2] = pos + 1;
+        steps[pos * 4 + 3] = 0;
       }
+      this.device.queue.writeBuffer(this.batchStepBuf, 0, steps);
+
+      // Single command encoder + single queue.submit + single mapAsync readback!
+      const enc = this.device.createCommandEncoder();
+      for (let pos = 0; pos < ids.length; pos++) {
+        enc.copyBufferToBuffer(this.batchStepBuf, pos * 16, this.stepUniformBuf, 0, 16);
+        this._recordToken(enc, chunks[pos], 'embed_accum', false);
+      }
+      enc.copyBufferToBuffer(this.embAccBuf, 0, this.embReadBuf, 0, d * 4);
+      this.device.queue.submit([enc.finish()]);
+
+      await this.embReadBuf.mapAsync(GPUMapMode.READ);
+      const acc = new Float32Array(this.embReadBuf.getMappedRange(0, d * 4).slice(0));
+      this.embReadBuf.unmap();
       this.cachedTokens = [];
+
       let normSq = 0;
       for (let i = 0; i < d; i++) {
         acc[i] /= ids.length;
@@ -1871,13 +1924,40 @@ fn main(
       return acc;
     }
 
-    async forwardTokenLogits(tokenId, pos) {
-      this._submitToken(tokenId, pos, true);
-      if (pos === this.cachedTokens.length) {
-        this.cachedTokens.push(tokenId);
-      } else if (pos < this.cachedTokens.length) {
-        this.cachedTokens[pos] = tokenId;
+    async prefillEmbeddings(flatF32, nTokens) {
+      if (!nTokens) return;
+      const d = this.meta.d_model;
+      const basePos = this.cachedTokens.length;
+      const count = Math.min(nTokens, this.maxSeq - 1 - basePos);
+      if (count <= 0) return;
+
+      const extBuf = this.device.createBuffer({
+        size: count * d * 4,
+        usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+      });
+      this.device.queue.writeBuffer(extBuf, 0, flatF32.subarray(0, count * d));
+      const steps = new Uint32Array(count * 4);
+      for (let i = 0; i < count; i++) {
+        const pos = basePos + i;
+        steps[i * 4] = 0;
+        steps[i * 4 + 1] = pos;
+        steps[i * 4 + 2] = pos + 1;
+        steps[i * 4 + 3] = 0;
+        this.cachedTokens.push(-1);
       }
+      this.device.queue.writeBuffer(this.batchStepBuf, 0, steps);
+      const enc = this.device.createCommandEncoder();
+      for (let i = 0; i < count; i++) {
+        enc.copyBufferToBuffer(this.batchStepBuf, i * 16, this.stepUniformBuf, 0, 16);
+        enc.copyBufferToBuffer(extBuf, i * d * 4, this.xBuf, 0, d * 4);
+        this._recordToken(enc, null, false, true);
+      }
+      this.device.queue.submit([enc.finish()]);
+      await this.device.queue.onSubmittedWorkDone();
+      extBuf.destroy();
+    }
+
+    async _readLogitsScaled() {
       await this.logitsReadBuf.mapAsync(GPUMapMode.READ);
       const mapped = new Float32Array(this.logitsReadBuf.getMappedRange());
       const copy = new Float32Array(mapped);
@@ -1898,6 +1978,16 @@ fn main(
       return copy;
     }
 
+    async forwardTokenLogits(tokenId, pos) {
+      this._submitToken(tokenId, pos, true);
+      if (pos === this.cachedTokens.length) {
+        this.cachedTokens.push(tokenId);
+      } else if (pos < this.cachedTokens.length) {
+        this.cachedTokens[pos] = tokenId;
+      }
+      return this._readLogitsScaled();
+    }
+
     async prefillIncremental(promptIds) {
       if (!promptIds || promptIds.length === 0) {
         return { reused: 0, newPrefill: 0, logits: new Float32Array(this.meta.vocab_size) };
@@ -1911,13 +2001,95 @@ fn main(
       this.cachedTokens.length = reuse;
 
       const newCount = promptIds.length - reuse;
-      for (let i = reuse; i < promptIds.length - 1; i++) {
-        this._submitToken(promptIds[i], i, false);
-        this.cachedTokens.push(promptIds[i]);
+      const steps = new Uint32Array(newCount * 4);
+      const chunks = new Array(newCount);
+      for (let i = 0; i < newCount; i++) {
+        const pos = reuse + i;
+        const tok = promptIds[pos];
+        const { embChunk, rowLocal } = this._lookupEmbChunk(tok);
+        chunks[i] = embChunk;
+        const clampedPos = Math.min(pos, this.maxSeq - 1);
+        steps[i * 4] = rowLocal;
+        steps[i * 4 + 1] = clampedPos;
+        steps[i * 4 + 2] = clampedPos + 1;
+        steps[i * 4 + 3] = 0;
+        this.cachedTokens.push(tok);
       }
-      const lastIdx = promptIds.length - 1;
-      const logits = await this.forwardTokenLogits(promptIds[lastIdx], lastIdx);
+      this.device.queue.writeBuffer(this.batchStepBuf, 0, steps);
+      const enc = this.device.createCommandEncoder();
+      for (let i = 0; i < newCount; i++) {
+        const isLast = i + 1 === newCount;
+        enc.copyBufferToBuffer(this.batchStepBuf, i * 16, this.stepUniformBuf, 0, 16);
+        this._recordToken(enc, chunks[i], isLast, false);
+      }
+      enc.copyBufferToBuffer(this.logitsBuf, 0, this.logitsReadBuf, 0, this.meta.vocab_size * 4);
+      this.device.queue.submit([enc.finish()]);
+      const logits = await this._readLogitsScaled();
       return { reused: reuse, newPrefill: newCount, logits };
+    }
+
+    async prefillMultimodal(prefixIds, imgFlatF32, nImgTokens, suffixIds) {
+      this.resetKv();
+      const d = this.meta.d_model;
+      const totalNew = prefixIds.length + nImgTokens + suffixIds.length;
+      if (totalNew === 0) {
+        return { reused: 0, newPrefill: 0, logits: new Float32Array(this.meta.vocab_size) };
+      }
+      const steps = new Uint32Array(totalNew * 4);
+      const prefChunks = new Array(prefixIds.length);
+      const sufChunks = new Array(suffixIds.length);
+      let cursor = 0;
+      for (let i = 0; i < prefixIds.length; i++, cursor++) {
+        const { embChunk, rowLocal } = this._lookupEmbChunk(prefixIds[i]);
+        prefChunks[i] = embChunk;
+        steps[cursor * 4] = rowLocal;
+        steps[cursor * 4 + 1] = cursor;
+        steps[cursor * 4 + 2] = cursor + 1;
+        steps[cursor * 4 + 3] = 0;
+        this.cachedTokens.push(prefixIds[i]);
+      }
+      for (let i = 0; i < nImgTokens; i++, cursor++) {
+        steps[cursor * 4] = 0;
+        steps[cursor * 4 + 1] = cursor;
+        steps[cursor * 4 + 2] = cursor + 1;
+        steps[cursor * 4 + 3] = 0;
+        this.cachedTokens.push(-1);
+      }
+      for (let i = 0; i < suffixIds.length; i++, cursor++) {
+        const { embChunk, rowLocal } = this._lookupEmbChunk(suffixIds[i]);
+        sufChunks[i] = embChunk;
+        steps[cursor * 4] = rowLocal;
+        steps[cursor * 4 + 1] = cursor;
+        steps[cursor * 4 + 2] = cursor + 1;
+        steps[cursor * 4 + 3] = 0;
+        this.cachedTokens.push(suffixIds[i]);
+      }
+      const extBuf = nImgTokens > 0
+        ? this.device.createBuffer({ size: nImgTokens * d * 4, usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST })
+        : null;
+      if (extBuf) this.device.queue.writeBuffer(extBuf, 0, imgFlatF32.subarray(0, nImgTokens * d));
+      this.device.queue.writeBuffer(this.batchStepBuf, 0, steps);
+
+      const enc = this.device.createCommandEncoder();
+      let idx = 0;
+      for (let i = 0; i < prefixIds.length; i++, idx++) {
+        enc.copyBufferToBuffer(this.batchStepBuf, idx * 16, this.stepUniformBuf, 0, 16);
+        this._recordToken(enc, prefChunks[i], idx + 1 === totalNew, false);
+      }
+      for (let i = 0; i < nImgTokens; i++, idx++) {
+        enc.copyBufferToBuffer(this.batchStepBuf, idx * 16, this.stepUniformBuf, 0, 16);
+        enc.copyBufferToBuffer(extBuf, i * d * 4, this.xBuf, 0, d * 4);
+        this._recordToken(enc, null, idx + 1 === totalNew, true);
+      }
+      for (let i = 0; i < suffixIds.length; i++, idx++) {
+        enc.copyBufferToBuffer(this.batchStepBuf, idx * 16, this.stepUniformBuf, 0, 16);
+        this._recordToken(enc, sufChunks[i], idx + 1 === totalNew, false);
+      }
+      enc.copyBufferToBuffer(this.logitsBuf, 0, this.logitsReadBuf, 0, this.meta.vocab_size * 4);
+      this.device.queue.submit([enc.finish()]);
+      const logits = await this._readLogitsScaled();
+      if (extBuf) extBuf.destroy();
+      return { reused: 0, newPrefill: totalNew, logits };
     }
 
     destroy() {

@@ -35,6 +35,7 @@ pub struct ModelPreset {
 
 pub const CATEGORIES: &[(&str, &str)] = &[
     ("ternary", "1.58-Bit Native Ternary (I2_S / T-MAC)"),
+    ("vision", "Multimodal Vision (VLM + SigLIP mmproj)"),
     ("browser", "Browser & Edge (< 660 MB — WebGPU + CLI + .tchain)"),
     ("moe", "Sparse Mixture-of-Experts (MoE — Fast Active Params)"),
     ("chat", "Compact General Chat (0.7B – 3B)"),
@@ -1289,7 +1290,44 @@ pub const PRESETS: &[ModelPreset] = &[
         recommend_q8_head: true,
         browser_ready: false,
     },
+    ModelPreset {
+        alias: "smolvlm-256m",
+        short_aliases: &["smolvlm", "vlm-256m"],
+        category: "vision",
+        display_name: "HuggingFace SmolVLM-256M-Instruct (Vision VLM, Q8_0 + mmproj)",
+        filename: "SmolVLM-256M-Instruct-Q8_0.gguf",
+        url: "https://huggingface.co/ggml-org/SmolVLM-256M-Instruct-GGUF/resolve/main/SmolVLM-256M-Instruct-Q8_0.gguf",
+        size_mb: 167,
+        quant_summary: "Q8_0 + SigLIP",
+        recommend_q8_head: false,
+        browser_ready: true,
+    },
+    ModelPreset {
+        alias: "smolvlm-500m",
+        short_aliases: &["vlm-500m"],
+        category: "vision",
+        display_name: "HuggingFace SmolVLM-500M-Instruct (Vision VLM, Q8_0 + mmproj)",
+        filename: "SmolVLM-500M-Instruct-Q8_0.gguf",
+        url: "https://huggingface.co/ggml-org/SmolVLM-500M-Instruct-GGUF/resolve/main/SmolVLM-500M-Instruct-Q8_0.gguf",
+        size_mb: 417,
+        quant_summary: "Q8_0 + SigLIP",
+        recommend_q8_head: false,
+        browser_ready: true,
+    },
 ];
+
+/// Paired HuggingFace `mmproj` GGUF spec for built-in multimodal Vision presets.
+pub fn mmproj_spec_for_preset(alias: &str) -> Option<&'static str> {
+    match alias.trim().to_ascii_lowercase().as_str() {
+        "smolvlm-256m" | "smolvlm" | "vlm-256m" => {
+            Some("hf:ggml-org/SmolVLM-256M-Instruct-GGUF:mmproj-SmolVLM-256M-Instruct-Q8_0.gguf")
+        }
+        "smolvlm-500m" | "vlm-500m" => {
+            Some("hf:ggml-org/SmolVLM-500M-Instruct-GGUF:mmproj-SmolVLM-500M-Instruct-Q8_0.gguf")
+        }
+        _ => None,
+    }
+}
 
 /// Look up a built-in model preset by canonical alias or short alias (case-insensitive).
 pub fn find_preset(name: &str) -> Option<&'static ModelPreset> {
@@ -1817,7 +1855,7 @@ mod tests {
 
     #[test]
     fn preset_lookup_canonical_and_short_aliases() {
-        assert_eq!(PRESETS.len(), 103);
+        assert_eq!(PRESETS.len(), 105);
         // Ensure zero duplicate canonical aliases, short aliases, or local cache filenames!
         let mut seen_names = std::collections::HashSet::new();
         let mut seen_files = std::collections::HashSet::new();
@@ -1853,6 +1891,8 @@ mod tests {
         assert_eq!(find_preset("gemma2").unwrap().alias, "gemma-2-2b");
         assert_eq!(find_preset("qwen3").unwrap().alias, "qwen3-0.6b");
         assert_eq!(find_preset("phi3").unwrap().alias, "phi-3.5-mini");
+        assert_eq!(find_preset("smolvlm").unwrap().alias, "smolvlm-256m");
+        assert!(mmproj_spec_for_preset("smolvlm-256m").is_some());
         assert_eq!(find_preset("tiny").unwrap().alias, "smollm2-135m");
         assert!(find_preset("nonexistent-xyz").is_none());
         let (u, f) = parse_hf_spec("hf:bartowski/SmolLM2-360M-Instruct-GGUF:SmolLM2-360M-Instruct-Q4_K_M.gguf").unwrap();

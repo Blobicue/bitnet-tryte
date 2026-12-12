@@ -314,6 +314,7 @@ pub enum BlockKind {
     ModelShard = 2,
     ModelManifest = 3,
     InferenceReceipt = 4,
+    RagVault = 5,
 }
 
 impl BlockKind {
@@ -324,6 +325,7 @@ impl BlockKind {
             2 => Ok(Self::ModelShard),
             3 => Ok(Self::ModelManifest),
             4 => Ok(Self::InferenceReceipt),
+            5 => Ok(Self::RagVault),
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unknown block kind {other}"),
@@ -338,8 +340,104 @@ impl BlockKind {
             Self::ModelShard => "MODEL_SHARD",
             Self::ModelManifest => "MODEL_MANIFEST",
             Self::InferenceReceipt => "INFER_RECEIPT",
+            Self::RagVault => "RAG_VAULT",
         }
     }
+}
+
+/// Portable chunk stored inside a `.tchain` `RAG_VAULT` knowledge block.
+#[derive(Debug, Clone)]
+pub struct VaultChunk {
+    pub source: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub text: String,
+    pub embedding: Vec<f32>,
+}
+
+/// Summary metadata of a `RAG_VAULT` block inside a `.tchain`.
+#[derive(Debug, Clone)]
+pub struct RagVaultInfo {
+    pub block_height: u64,
+    pub vault_id: String,
+    pub model_id: String,
+    pub embed_dim: usize,
+    pub chunk_count: usize,
+    pub vault_sha256: String,
+    pub signer_pubkey: Option<String>,
+    pub signature: Option<String>,
+}
+
+fn rag_vault_signing_message(
+    vault_id: &str,
+    model_id: &str,
+    embed_dim: usize,
+    chunk_count: usize,
+    vault_sha256: &str,
+) -> String {
+    format!("TCHN-RAG-VAULT-v1|{vault_id}|{model_id}|{embed_dim}|{chunk_count}|{vault_sha256}")
+}
+
+fn encode_vault_chunks(chunks: &[VaultChunk]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(chunks.len() as u32).to_le_bytes());
+    for c in chunks {
+        let sb = c.source.as_bytes();
+        out.extend_from_slice(&(sb.len() as u32).to_le_bytes());
+        out.extend_from_slice(sb);
+        out.extend_from_slice(&(c.start_line as u32).to_le_bytes());
+        out.extend_from_slice(&(c.end_line as u32).to_le_bytes());
+        let tb = c.text.as_bytes();
+        out.extend_from_slice(&(tb.len() as u32).to_le_bytes());
+        out.extend_from_slice(tb);
+        out.extend_from_slice(&(c.embedding.len() as u32).to_le_bytes());
+        for &v in &c.embedding {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    out
+}
+
+fn decode_vault_chunks(raw: &[u8]) -> io::Result<Vec<VaultChunk>> {
+    let mut pos = 0usize;
+    let read_u32 = |p: &mut usize| -> io::Result<u32> {
+        if *p + 4 > raw.len() {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated RAG vault"));
+        }
+        let v = u32::from_le_bytes([raw[*p], raw[*p + 1], raw[*p + 2], raw[*p + 3]]);
+        *p += 4;
+        Ok(v)
+    };
+    let count = read_u32(&mut pos)? as usize;
+    let mut out = Vec::with_capacity(count.min(4096));
+    for _ in 0..count {
+        let slen = read_u32(&mut pos)? as usize;
+        if pos + slen > raw.len() {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated vault source"));
+        }
+        let source = String::from_utf8_lossy(&raw[pos..pos + slen]).into_owned();
+        pos += slen;
+        let start_line = read_u32(&mut pos)? as usize;
+        let end_line = read_u32(&mut pos)? as usize;
+        let tlen = read_u32(&mut pos)? as usize;
+        if pos + tlen > raw.len() {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated vault text"));
+        }
+        let text = String::from_utf8_lossy(&raw[pos..pos + tlen]).into_owned();
+        pos += tlen;
+        let vlen = read_u32(&mut pos)? as usize;
+        if pos + vlen * 4 > raw.len() {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated vault embedding"));
+        }
+        let mut embedding = Vec::with_capacity(vlen);
+        for _ in 0..vlen {
+            let f = f32::from_le_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]);
+            pos += 4;
+            embedding.push(f);
+        }
+        out.push(VaultChunk { source, start_line, end_line, text, embedding });
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone)]
@@ -936,6 +1034,114 @@ impl ModelChain {
         }
     }
 
+    /// Embed a verifiable RAG vector knowledge vault (`RAG_VAULT` block) into the `.tchain`,
+    /// optionally signed with an RFC 8032 Ed25519 keypair!
+    pub fn embed_rag_vault_signed(
+        &mut self,
+        vault_id: &str,
+        model_id: &str,
+        embed_dim: usize,
+        chunks: &[VaultChunk],
+        signer: Option<&Ed25519Keypair>,
+    ) -> RagVaultInfo {
+        let bin = encode_vault_chunks(chunks);
+        let vault_sha256 = hex_encode(&sha256(&bin));
+        let (pub_opt, sig_opt) = if let Some(kp) = signer {
+            let msg = rag_vault_signing_message(vault_id, model_id, embed_dim, chunks.len(), &vault_sha256);
+            let sig = kp.sign(msg.as_bytes());
+            (Some(hex_encode(&kp.public_key)), Some(hex_encode(&sig)))
+        } else {
+            (None, None)
+        };
+        let mut sig_fields = String::new();
+        if let (Some(pk), Some(sg)) = (&pub_opt, &sig_opt) {
+            sig_fields = format!(",\"signer_pubkey\":{},\"signature\":{}", json_escape(pk), json_escape(sg));
+        }
+        let hdr = format!(
+            "{{\"vault_id\":{},\"model_id\":{},\"embed_dim\":{},\"chunk_count\":{},\"vault_sha256\":{}{}}}",
+            json_escape(vault_id),
+            json_escape(model_id),
+            embed_dim,
+            chunks.len(),
+            json_escape(&vault_sha256),
+            sig_fields,
+        );
+        let hdr_bytes = hdr.as_bytes();
+        let mut payload = Vec::with_capacity(4 + hdr_bytes.len() + bin.len());
+        payload.extend_from_slice(&(hdr_bytes.len() as u32).to_le_bytes());
+        payload.extend_from_slice(hdr_bytes);
+        payload.extend_from_slice(&bin);
+
+        let h = self.blocks.len() as u64;
+        let blk = ChainBlock::mine(
+            h,
+            now_unix(),
+            self.tip_hash(),
+            BlockKind::RagVault,
+            self.default_difficulty,
+            payload,
+        );
+        self.blocks.push(blk);
+        RagVaultInfo {
+            block_height: h,
+            vault_id: vault_id.to_string(),
+            model_id: model_id.to_string(),
+            embed_dim,
+            chunk_count: chunks.len(),
+            vault_sha256,
+            signer_pubkey: pub_opt,
+            signature: sig_opt,
+        }
+    }
+
+    /// List all `RAG_VAULT` knowledge vaults stored in this `.tchain`.
+    pub fn list_rag_vaults(&self) -> Vec<RagVaultInfo> {
+        let mut out = Vec::new();
+        for blk in &self.blocks {
+            if blk.kind != BlockKind::RagVault {
+                continue;
+            }
+            if let Ok((hdr_str, _)) = decode_inline_payload(&blk.payload) {
+                if let Ok(hdr) = parse_json(hdr_str) {
+                    out.push(RagVaultInfo {
+                        block_height: blk.height,
+                        vault_id: hdr.get("vault_id").and_then(|v| v.as_str()).unwrap_or("vault").to_string(),
+                        model_id: hdr.get("model_id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        embed_dim: hdr.get("embed_dim").and_then(|v| v.as_f64()).unwrap_or(0.0) as usize,
+                        chunk_count: hdr.get("chunk_count").and_then(|v| v.as_f64()).unwrap_or(0.0) as usize,
+                        vault_sha256: hdr.get("vault_sha256").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        signer_pubkey: hdr.get("signer_pubkey").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                        signature: hdr.get("signature").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// Verify and extract a `RAG_VAULT` block (`vault_id = None` loads the latest vault on chain).
+    pub fn extract_rag_vault(&self, vault_id: Option<&str>) -> io::Result<(RagVaultInfo, Vec<VaultChunk>)> {
+        let rep = self.verify();
+        if !rep.valid {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("chain verification failed: {}", rep.errors.join("; ")),
+            ));
+        }
+        let vaults = self.list_rag_vaults();
+        let chosen = match vault_id {
+            Some(id) => vaults.into_iter().rev().find(|v| v.vault_id == id),
+            None => vaults.into_iter().last(),
+        }
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no matching RAG_VAULT block found in .tchain"))?;
+        let blk = self.blocks.get(chosen.block_height as usize).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "vault block height out of range")
+        })?;
+        let (_, bin) = decode_inline_payload(&blk.payload)?;
+        let chunks = decode_vault_chunks(bin)?;
+        Ok((chosen, chunks))
+    }
+
     /// Cryptographically validate a single incoming block from a peer and append it to the chain tip.
     pub fn append_verified_block(&mut self, blk: ChainBlock) -> io::Result<()> {
         let expected_h = self.blocks.len() as u64;
@@ -1121,6 +1327,46 @@ impl ModelChain {
                     }
                     _ => errors.push(format!("receipt at block {}: incomplete Ed25519 signature fields", rc.block_height)),
                 }
+            }
+        }
+
+        // Verify any RAG_VAULT knowledge blocks (SHA-256 payload digest + optional Ed25519 signature)
+        for blk in &self.blocks {
+            if blk.kind != BlockKind::RagVault {
+                continue;
+            }
+            match decode_inline_payload(&blk.payload)
+                .and_then(|(s, b)| parse_json(s).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)).map(|j| (j, b)))
+            {
+                Ok((hdr_json, bin_chunks)) => {
+                    let actual_sha = hex_encode(&sha256(bin_chunks));
+                    let expected_sha = hdr_json.get("vault_sha256").and_then(|v| v.as_str()).unwrap_or("");
+                    let vault_id = hdr_json.get("vault_id").and_then(|v| v.as_str()).unwrap_or("vault");
+                    let model_id = hdr_json.get("model_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let embed_dim = hdr_json.get("embed_dim").and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
+                    let chunk_count = hdr_json.get("chunk_count").and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
+                    if actual_sha != expected_sha {
+                        errors.push(format!("rag vault '{vault_id}' at block {}: payload SHA-256 mismatch", blk.height));
+                    }
+                    if decode_vault_chunks(bin_chunks).map(|v| v.len()).unwrap_or(usize::MAX) != chunk_count {
+                        errors.push(format!("rag vault '{vault_id}' at block {}: chunk count mismatch", blk.height));
+                    }
+                    let pk_opt = hdr_json.get("signer_pubkey").and_then(|v| v.as_str());
+                    let sig_opt = hdr_json.get("signature").and_then(|v| v.as_str());
+                    if pk_opt.is_some() || sig_opt.is_some() {
+                        match (pk_opt, sig_opt) {
+                            (Some(pk_hex), Some(sig_hex)) => {
+                                let msg = rag_vault_signing_message(vault_id, model_id, embed_dim, chunk_count, expected_sha);
+                                match (hex_decode_32(pk_hex), hex_decode_64(sig_hex)) {
+                                    (Ok(pk), Ok(sig)) if verify_signature(&pk, msg.as_bytes(), &sig) => {}
+                                    _ => errors.push(format!("rag vault '{vault_id}' at block {}: Ed25519 signature INVALID", blk.height)),
+                                }
+                            }
+                            _ => errors.push(format!("rag vault '{vault_id}' at block {}: incomplete Ed25519 signature fields", blk.height)),
+                        }
+                    }
+                }
+                Err(e) => errors.push(format!("rag vault at block {}: corrupt payload ({e})", blk.height)),
             }
         }
 
@@ -1370,5 +1616,45 @@ mod tests {
         let trep = tampered.verify();
         assert!(!trep.valid, "1-bit weight tamper MUST fail verification!");
         assert!(!trep.errors.is_empty());
+    }
+
+    #[test]
+    fn rag_vault_ed25519_roundtrip_and_tamper() {
+        let kp = Ed25519Keypair::from_seed([0x33u8; 32]);
+        let mut chain = ModelChain::new(4, "rag vault test");
+        let chunks = vec![
+            VaultChunk {
+                source: "aurora.md".into(),
+                start_line: 1,
+                end_line: 4,
+                text: "Lead architect Dr. Elena Vance, clock 48.5 MHz.".into(),
+                embedding: vec![0.6, 0.8, 0.0],
+            },
+            VaultChunk {
+                source: "spec.pdf".into(),
+                start_line: 1,
+                end_line: 2,
+                text: "Quorum requires 7 of 9 Ed25519 signers.".into(),
+                embedding: vec![0.0, 0.6, 0.8],
+            },
+        ];
+        let info = chain.embed_rag_vault_signed("aurora-vault", "qwen2.5-0.5b", 3, &chunks, Some(&kp));
+        assert_eq!(info.chunk_count, 2);
+        assert!(info.signature.is_some());
+
+        let raw = chain.to_bytes();
+        let loaded = ModelChain::from_bytes(&raw).unwrap();
+        assert!(loaded.verify().valid);
+        let (vinfo, vchunks) = loaded.extract_rag_vault(Some("aurora-vault")).unwrap();
+        assert_eq!(vinfo.embed_dim, 3);
+        assert_eq!(vchunks.len(), 2);
+        assert_eq!(vchunks[0].source, "aurora.md");
+        assert!((vchunks[0].embedding[1] - 0.8).abs() < 1e-6);
+
+        let mut bad = loaded.clone();
+        let last = bad.blocks.last_mut().unwrap();
+        let idx = last.payload.len() - 1;
+        last.payload[idx] ^= 0x01;
+        assert!(!bad.verify().valid);
     }
 }

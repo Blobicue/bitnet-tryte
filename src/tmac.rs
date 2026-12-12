@@ -1374,6 +1374,80 @@ fn eval_q8_mat_row_range(
     }
 }
 
+/// Batched `Q8_0` GEMM (`B <= 16`): loads each 32-weight `Q8_0` block ONCE across all `B` tokens!
+unsafe fn eval_q8_mat_row_range_batched(
+    mat: &Q8Matrix,
+    xins: &[Q32InputVec],
+    out_ptr: *mut f32,
+    row_start: usize,
+    row_end: usize,
+) {
+    let batch = xins.len();
+    debug_assert!(batch <= 16);
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("dotprod") {
+        eval_q8_mat_row_range_batched_neon_dotprod(mat, xins, out_ptr, row_start, row_end);
+        return;
+    }
+    let bpr = mat.blocks_per_row;
+    for r in row_start..row_end {
+        let mut sums = [0.0f32; 16];
+        let q_row = &mat.qs[r * mat.cols..(r + 1) * mat.cols];
+        let s_row = &mat.scales[r * bpr..(r + 1) * bpr];
+        for b in 0..bpr {
+            let off = b * 32;
+            let ws = s_row[b];
+            for k in 0..batch {
+                let xb = &xins[k].quants[off..off + 32];
+                let mut idot = 0i32;
+                for i in 0..32 {
+                    idot += (q_row[off + i] as i32) * (xb[i] as i32);
+                }
+                sums[k] += (idot as f32) * (ws * xins[k].scales[b]);
+            }
+        }
+        for k in 0..batch {
+            *out_ptr.add(k * mat.rows + r) = sums[k];
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn eval_q8_mat_row_range_batched_neon_dotprod(
+    mat: &Q8Matrix,
+    xins: &[Q32InputVec],
+    out_ptr: *mut f32,
+    row_start: usize,
+    row_end: usize,
+) {
+    use std::arch::aarch64::*;
+    let batch = xins.len();
+    let bpr = mat.blocks_per_row;
+    for r in row_start..row_end {
+        let mut sums = [0.0f32; 16];
+        let mut wp = mat.qs.as_ptr().add(r * mat.cols);
+        let ws_ptr = mat.scales.as_ptr().add(r * bpr);
+        for b in 0..bpr {
+            let w0 = vld1q_s8(wp);
+            let w1 = vld1q_s8(wp.add(16));
+            let ws = *ws_ptr.add(b);
+            let off = b * 32;
+            for k in 0..batch {
+                let xp = xins.get_unchecked(k).quants.as_ptr().add(off);
+                let mut acc = vdupq_n_s32(0);
+                acc = vdotq_s32(acc, w0, vld1q_s8(xp));
+                acc = vdotq_s32(acc, w1, vld1q_s8(xp.add(16)));
+                sums[k] += (vaddvq_s32(acc) as f32) * (ws * *xins.get_unchecked(k).scales.get_unchecked(b));
+            }
+            wp = wp.add(32);
+        }
+        for k in 0..batch {
+            *out_ptr.add(k * mat.rows + r) = sums[k];
+        }
+    }
+}
+
 /// Native K-quant `GGML_TYPE_Q2_K` weight matrix (`84 B / 256 weights = 2.625 bpw`).
 #[derive(Debug, Clone)]
 pub struct Q2KMatrix {
@@ -1661,6 +1735,141 @@ fn eval_q2k_row_range(
     }
 }
 
+/// Batched `Q2_K` GEMM (`B <= 16`): unpacks each 256-weight superblock ONCE across all `B` tokens!
+unsafe fn eval_q2k_row_range_batched(
+    mat: &Q2KMatrix,
+    xins: &[Q32InputVec],
+    out_ptr: *mut f32,
+    row_start: usize,
+    row_end: usize,
+) {
+    let batch = xins.len();
+    debug_assert!(batch <= 16);
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("dotprod") {
+        eval_q2k_row_range_batched_neon_dotprod(mat, xins, out_ptr, row_start, row_end);
+        return;
+    }
+    let sbpr = mat.super_blocks_per_row;
+    let lut = f16_lut();
+    let mut w_buf = [0i8; 256];
+    let mut dl = [0.0f32; 16];
+    let mut ml = [0.0f32; 16];
+    for r in row_start..row_end {
+        let mut sums = [0.0f32; 16];
+        let row_raw = &mat.raw[r * sbpr * 84..(r + 1) * sbpr * 84];
+        for sb in 0..sbpr {
+            let raw = &row_raw[sb * 84..(sb + 1) * 84];
+            let scales = &raw[0..16];
+            let qs = &raw[16..80];
+            let d = lut[u16::from_le_bytes([raw[80], raw[81]]) as usize];
+            let dmin = lut[u16::from_le_bytes([raw[82], raw[83]]) as usize];
+            for i in 0..16 {
+                dl[i] = d * ((scales[i] & 0x0F) as f32);
+                ml[i] = dmin * ((scales[i] >> 4) as f32);
+            }
+            let mut pos = 0usize;
+            for half in 0..2 {
+                let q = &qs[half * 32..(half + 1) * 32];
+                for j in 0..4 {
+                    let shift = j * 2;
+                    for l in 0..16 {
+                        w_buf[pos + l] = ((q[l] >> shift) & 3) as i8;
+                        w_buf[pos + 16 + l] = ((q[l + 16] >> shift) & 3) as i8;
+                    }
+                    pos += 32;
+                }
+            }
+            for k in 0..batch {
+                let xq = &xins[k].quants[sb * QK_K..(sb + 1) * QK_K];
+                let xs = &xins[k].scales[sb * 8..(sb + 1) * 8];
+                let mut sb_sum = 0.0f32;
+                for ib in 0..16 {
+                    let off = ib * 16;
+                    let mut idot = 0i32;
+                    let mut xsum = 0i32;
+                    for i in 0..16 {
+                        let xv = xq[off + i] as i32;
+                        idot += (w_buf[off + i] as i32) * xv;
+                        xsum += xv;
+                    }
+                    sb_sum += (dl[ib] * (idot as f32) - ml[ib] * (xsum as f32)) * xs[ib / 2];
+                }
+                sums[k] += sb_sum;
+            }
+        }
+        for k in 0..batch {
+            *out_ptr.add(k * mat.rows + r) = sums[k];
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn eval_q2k_row_range_batched_neon_dotprod(
+    mat: &Q2KMatrix,
+    xins: &[Q32InputVec],
+    out_ptr: *mut f32,
+    row_start: usize,
+    row_end: usize,
+) {
+    use std::arch::aarch64::*;
+    let batch = xins.len();
+    let sbpr = mat.super_blocks_per_row;
+    let lut = f16_lut();
+    let mask03 = vdupq_n_u8(0x03);
+    let ones = vdupq_n_s8(1);
+    let mut w_vecs = [vdupq_n_s8(0); 16];
+    let mut dl = [0.0f32; 16];
+    let mut ml = [0.0f32; 16];
+    for r in row_start..row_end {
+        let mut sums = [0.0f32; 16];
+        let mut bp = mat.raw.as_ptr().add(r * sbpr * 84);
+        for sb in 0..sbpr {
+            let d = *lut.get_unchecked(u16::from_le_bytes([*bp.add(80), *bp.add(81)]) as usize);
+            let dmin = *lut.get_unchecked(u16::from_le_bytes([*bp.add(82), *bp.add(83)]) as usize);
+            for i in 0..16 {
+                let sc = *bp.add(i);
+                dl[i] = d * ((sc & 0x0F) as f32);
+                ml[i] = dmin * ((sc >> 4) as f32);
+            }
+            let qs_base = bp.add(16);
+            let mut vi = 0usize;
+            for half in 0..2 {
+                let q0 = vld1q_u8(qs_base.add(half * 32));
+                let q1 = vld1q_u8(qs_base.add(half * 32 + 16));
+                w_vecs[vi] = vreinterpretq_s8_u8(vandq_u8(q0, mask03));
+                w_vecs[vi + 1] = vreinterpretq_s8_u8(vandq_u8(q1, mask03));
+                w_vecs[vi + 2] = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<2>(q0), mask03));
+                w_vecs[vi + 3] = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<2>(q1), mask03));
+                w_vecs[vi + 4] = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<4>(q0), mask03));
+                w_vecs[vi + 5] = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<4>(q1), mask03));
+                w_vecs[vi + 6] = vreinterpretq_s8_u8(vshrq_n_u8::<6>(q0));
+                w_vecs[vi + 7] = vreinterpretq_s8_u8(vshrq_n_u8::<6>(q1));
+                vi += 8;
+            }
+            let q_off = sb * QK_K;
+            let s_off = sb * 8;
+            for k in 0..batch {
+                let xq = xins.get_unchecked(k).quants.as_ptr().add(q_off);
+                let xs = xins.get_unchecked(k).scales.as_ptr().add(s_off);
+                let mut sb_sum = 0.0f32;
+                for ib in 0..16 {
+                    let xv = vld1q_s8(xq.add(ib * 16));
+                    let idot = vaddvq_s32(vdotq_s32(vdupq_n_s32(0), w_vecs[ib], xv));
+                    let xsum = vaddvq_s32(vdotq_s32(vdupq_n_s32(0), ones, xv));
+                    sb_sum += (dl[ib] * (idot as f32) - ml[ib] * (xsum as f32)) * *xs.add(ib / 2);
+                }
+                sums[k] += sb_sum;
+            }
+            bp = bp.add(84);
+        }
+        for k in 0..batch {
+            *out_ptr.add(k * mat.rows + r) = sums[k];
+        }
+    }
+}
+
 /// Native K-quant `GGML_TYPE_Q3_K` weight matrix (`110 B / 256 weights = 3.4375 bpw`).
 #[derive(Debug, Clone)]
 pub struct Q3KMatrix {
@@ -1926,6 +2135,141 @@ fn eval_q3k_row_range(
                 sum += d * sb_acc;
             }
             out[r - row_start] = sum;
+        }
+    }
+}
+
+/// Batched `Q3_K` GEMM (`B <= 16`): unpacks each 256-weight superblock ONCE across all `B` tokens!
+unsafe fn eval_q3k_row_range_batched(
+    mat: &Q3KMatrix,
+    xins: &[Q32InputVec],
+    out_ptr: *mut f32,
+    row_start: usize,
+    row_end: usize,
+) {
+    let batch = xins.len();
+    debug_assert!(batch <= 16);
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("dotprod") {
+        eval_q3k_row_range_batched_neon_dotprod(mat, xins, out_ptr, row_start, row_end);
+        return;
+    }
+    let sbpr = mat.super_blocks_per_row;
+    let lut = f16_lut();
+    let mut q_buf = [0i8; QK_K];
+    for r in row_start..row_end {
+        let mut sums = [0.0f32; 16];
+        let row_raw = &mat.raw[r * sbpr * 110..(r + 1) * sbpr * 110];
+        for sb in 0..sbpr {
+            let raw = &row_raw[sb * 110..(sb + 1) * 110];
+            let hmask = &raw[0..32];
+            let qs = &raw[32..96];
+            let sc = unpack_q3_k_scales(&raw[96..108]);
+            let d = lut[u16::from_le_bytes([raw[108], raw[109]]) as usize];
+            for half in 0..2 {
+                let mut m = 1u8 << (half * 4);
+                let q = &qs[half * 32..(half + 1) * 32];
+                for sh_i in 0..4 {
+                    let shift = sh_i * 2;
+                    let base = half * 128 + sh_i * 32;
+                    for l in 0..32 {
+                        q_buf[base + l] = (((q[l] >> shift) & 3) as i8)
+                            - if (hmask[l] & m) != 0 { 0 } else { 4 };
+                    }
+                    m <<= 1;
+                }
+            }
+            for k in 0..batch {
+                let xq = &xins[k].quants[sb * QK_K..(sb + 1) * QK_K];
+                let xs = &xins[k].scales[sb * 8..(sb + 1) * 8];
+                let mut sb_acc = 0.0f32;
+                for ib in 0..16 {
+                    let off = ib * 16;
+                    let mut idot = 0i32;
+                    for i in 0..16 {
+                        idot += (q_buf[off + i] as i32) * (xq[off + i] as i32);
+                    }
+                    sb_acc += (idot as f32) * ((sc[ib] as f32) * xs[ib / 2]);
+                }
+                sums[k] += d * sb_acc;
+            }
+        }
+        for k in 0..batch {
+            *out_ptr.add(k * mat.rows + r) = sums[k];
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn eval_q3k_row_range_batched_neon_dotprod(
+    mat: &Q3KMatrix,
+    xins: &[Q32InputVec],
+    out_ptr: *mut f32,
+    row_start: usize,
+    row_end: usize,
+) {
+    use std::arch::aarch64::*;
+    let batch = xins.len();
+    let sbpr = mat.super_blocks_per_row;
+    let lut = f16_lut();
+    let mask03 = vdupq_n_u8(0x03);
+    let c4 = vdupq_n_s8(4);
+    let mut w_vecs = [vdupq_n_s8(0); 16];
+    for r in row_start..row_end {
+        let mut sums = [0.0f32; 16];
+        let mut bp = mat.raw.as_ptr().add(r * sbpr * 110);
+        for sb in 0..sbpr {
+            let hm0 = vld1q_u8(bp);
+            let hm1 = vld1q_u8(bp.add(16));
+            let qs_base = bp.add(32);
+            let sc_slice = std::slice::from_raw_parts(bp.add(96), 12);
+            let sc = unpack_q3_k_scales(sc_slice);
+            let d = *lut.get_unchecked(u16::from_le_bytes([*bp.add(108), *bp.add(109)]) as usize);
+            let mut vi = 0usize;
+            for half in 0..2 {
+                let q0 = vld1q_u8(qs_base.add(half * 32));
+                let q1 = vld1q_u8(qs_base.add(half * 32 + 16));
+                let mut m_bit = 1u8 << (half * 4);
+                let shifts_q0 = [
+                    vandq_u8(q0, mask03),
+                    vandq_u8(vshrq_n_u8::<2>(q0), mask03),
+                    vandq_u8(vshrq_n_u8::<4>(q0), mask03),
+                    vshrq_n_u8::<6>(q0),
+                ];
+                let shifts_q1 = [
+                    vandq_u8(q1, mask03),
+                    vandq_u8(vshrq_n_u8::<2>(q1), mask03),
+                    vandq_u8(vshrq_n_u8::<4>(q1), mask03),
+                    vshrq_n_u8::<6>(q1),
+                ];
+                for s in 0..4 {
+                    let mv = vdupq_n_u8(m_bit);
+                    let sub0 = vandq_s8(vreinterpretq_s8_u8(vmvnq_u8(vtstq_u8(hm0, mv))), c4);
+                    let sub1 = vandq_s8(vreinterpretq_s8_u8(vmvnq_u8(vtstq_u8(hm1, mv))), c4);
+                    w_vecs[vi] = vsubq_s8(vreinterpretq_s8_u8(shifts_q0[s]), sub0);
+                    w_vecs[vi + 1] = vsubq_s8(vreinterpretq_s8_u8(shifts_q1[s]), sub1);
+                    vi += 2;
+                    m_bit <<= 1;
+                }
+            }
+            let q_off = sb * QK_K;
+            let s_off = sb * 8;
+            for k in 0..batch {
+                let xq = xins.get_unchecked(k).quants.as_ptr().add(q_off);
+                let xs = xins.get_unchecked(k).scales.as_ptr().add(s_off);
+                let mut sb_acc = 0.0f32;
+                for ib in 0..16 {
+                    let xv = vld1q_s8(xq.add(ib * 16));
+                    let idot = vaddvq_s32(vdotq_s32(vdupq_n_s32(0), w_vecs[ib], xv));
+                    sb_acc += (idot as f32) * ((sc[ib] as f32) * *xs.add(ib / 2));
+                }
+                sums[k] += d * sb_acc;
+            }
+            bp = bp.add(110);
+        }
+        for k in 0..batch {
+            *out_ptr.add(k * mat.rows + r) = sums[k];
         }
     }
 }
@@ -4297,7 +4641,9 @@ enum PoolJobKind {
     Q5Multi,
     Q5Batched,
     Q2KGemv,
+    Q2KBatched,
     Q3KGemv,
+    Q3KBatched,
     Q4KGemv,
     Q4KMulti,
     Q4KBatched,
@@ -4305,6 +4651,7 @@ enum PoolJobKind {
     Q6KGemv,
     Q6KBatched,
     Q8MatGemv,
+    Q8MatBatched,
 }
 
 #[derive(Clone, Copy)]
@@ -4582,6 +4929,21 @@ impl TmacPool {
                                 }
                             }
                         }
+                        PoolJobKind::Q2KBatched => {
+                            let rpt = job.rows.div_ceil(n);
+                            let rs = tid * rpt;
+                            let re = (rs + rpt).min(job.rows);
+                            if rs < re {
+                                unsafe {
+                                    let mat = &*(job.mat_ptr as *const Q2KMatrix);
+                                    let xins = std::slice::from_raw_parts(
+                                        job.lut_ptr as *const Q32InputVec,
+                                        job.batch,
+                                    );
+                                    eval_q2k_row_range_batched(mat, xins, job.out_ptr as *mut f32, rs, re);
+                                }
+                            }
+                        }
                         PoolJobKind::Q3KGemv => {
                             let rpt = job.rows.div_ceil(n);
                             let rs = tid * rpt;
@@ -4595,6 +4957,21 @@ impl TmacPool {
                                         re - rs,
                                     );
                                     eval_q3k_row_range(mat, xin, out, rs, re);
+                                }
+                            }
+                        }
+                        PoolJobKind::Q3KBatched => {
+                            let rpt = job.rows.div_ceil(n);
+                            let rs = tid * rpt;
+                            let re = (rs + rpt).min(job.rows);
+                            if rs < re {
+                                unsafe {
+                                    let mat = &*(job.mat_ptr as *const Q3KMatrix);
+                                    let xins = std::slice::from_raw_parts(
+                                        job.lut_ptr as *const Q32InputVec,
+                                        job.batch,
+                                    );
+                                    eval_q3k_row_range_batched(mat, xins, job.out_ptr as *mut f32, rs, re);
                                 }
                             }
                         }
@@ -4705,6 +5082,21 @@ impl TmacPool {
                                         re - rs,
                                     );
                                     eval_q8_mat_row_range(mat, xin, out, rs, re);
+                                }
+                            }
+                        }
+                        PoolJobKind::Q8MatBatched => {
+                            let rpt = job.rows.div_ceil(n);
+                            let rs = tid * rpt;
+                            let re = (rs + rpt).min(job.rows);
+                            if rs < re {
+                                unsafe {
+                                    let mat = &*(job.mat_ptr as *const Q8Matrix);
+                                    let xins = std::slice::from_raw_parts(
+                                        job.lut_ptr as *const Q32InputVec,
+                                        job.batch,
+                                    );
+                                    eval_q8_mat_row_range_batched(mat, xins, job.out_ptr as *mut f32, rs, re);
                                 }
                             }
                         }
@@ -5491,6 +5883,116 @@ impl TmacPool {
         }
     }
 
+    pub fn gemm_batched_q8(&self, mat: &Q8Matrix, xs: &[f32], out: &mut [f32], batch: usize) {
+        let mut off = 0usize;
+        while off < batch {
+            let chunk = (batch - off).min(16);
+            let xs_c = &xs[off * mat.cols..(off + chunk) * mat.cols];
+            let out_c = &mut out[off * mat.rows..(off + chunk) * mat.rows];
+            if chunk == 1 {
+                self.gemv_q8_mat(mat, xs_c, out_c);
+            } else {
+                let mut xins = Vec::with_capacity(chunk);
+                for b in 0..chunk {
+                    xins.push(Q32InputVec::build(&xs_c[b * mat.cols..(b + 1) * mat.cols]));
+                }
+                if self.n_threads == 1 || mat.rows * mat.cols * chunk < 262_144 {
+                    unsafe { eval_q8_mat_row_range_batched(mat, &xins, out_c.as_mut_ptr(), 0, mat.rows); }
+                } else {
+                    let re = mat.rows.div_ceil(self.n_threads).min(mat.rows);
+                    let out_ptr = out_c.as_mut_ptr() as usize;
+                    self.dispatch(
+                        |g| {
+                            g.kind = PoolJobKind::Q8MatBatched;
+                            g.mat_ptr = mat as *const Q8Matrix as usize;
+                            g.lut_ptr = xins.as_ptr() as usize;
+                            g.out_ptr = out_ptr;
+                            g.rows = mat.rows;
+                            g.cols = mat.cols;
+                            g.batch = chunk;
+                        },
+                        || unsafe { eval_q8_mat_row_range_batched(mat, &xins, out_ptr as *mut f32, 0, re) },
+                    );
+                }
+            }
+            off += chunk;
+        }
+    }
+
+    pub fn gemm_batched_q2k(&self, mat: &Q2KMatrix, xs: &[f32], out: &mut [f32], batch: usize) {
+        let _ = f16_lut();
+        let mut off = 0usize;
+        while off < batch {
+            let chunk = (batch - off).min(16);
+            let xs_c = &xs[off * mat.cols..(off + chunk) * mat.cols];
+            let out_c = &mut out[off * mat.rows..(off + chunk) * mat.rows];
+            if chunk == 1 {
+                self.gemv_q2k_mat(mat, xs_c, out_c);
+            } else {
+                let mut xins = Vec::with_capacity(chunk);
+                for b in 0..chunk {
+                    xins.push(Q32InputVec::build(&xs_c[b * mat.cols..(b + 1) * mat.cols]));
+                }
+                if self.n_threads == 1 || mat.rows * mat.cols * chunk < 262_144 {
+                    unsafe { eval_q2k_row_range_batched(mat, &xins, out_c.as_mut_ptr(), 0, mat.rows); }
+                } else {
+                    let re = mat.rows.div_ceil(self.n_threads).min(mat.rows);
+                    let out_ptr = out_c.as_mut_ptr() as usize;
+                    self.dispatch(
+                        |g| {
+                            g.kind = PoolJobKind::Q2KBatched;
+                            g.mat_ptr = mat as *const Q2KMatrix as usize;
+                            g.lut_ptr = xins.as_ptr() as usize;
+                            g.out_ptr = out_ptr;
+                            g.rows = mat.rows;
+                            g.cols = mat.cols;
+                            g.batch = chunk;
+                        },
+                        || unsafe { eval_q2k_row_range_batched(mat, &xins, out_ptr as *mut f32, 0, re) },
+                    );
+                }
+            }
+            off += chunk;
+        }
+    }
+
+    pub fn gemm_batched_q3k(&self, mat: &Q3KMatrix, xs: &[f32], out: &mut [f32], batch: usize) {
+        let _ = f16_lut();
+        let mut off = 0usize;
+        while off < batch {
+            let chunk = (batch - off).min(16);
+            let xs_c = &xs[off * mat.cols..(off + chunk) * mat.cols];
+            let out_c = &mut out[off * mat.rows..(off + chunk) * mat.rows];
+            if chunk == 1 {
+                self.gemv_q3k_mat(mat, xs_c, out_c);
+            } else {
+                let mut xins = Vec::with_capacity(chunk);
+                for b in 0..chunk {
+                    xins.push(Q32InputVec::build(&xs_c[b * mat.cols..(b + 1) * mat.cols]));
+                }
+                if self.n_threads == 1 || mat.rows * mat.cols * chunk < 262_144 {
+                    unsafe { eval_q3k_row_range_batched(mat, &xins, out_c.as_mut_ptr(), 0, mat.rows); }
+                } else {
+                    let re = mat.rows.div_ceil(self.n_threads).min(mat.rows);
+                    let out_ptr = out_c.as_mut_ptr() as usize;
+                    self.dispatch(
+                        |g| {
+                            g.kind = PoolJobKind::Q3KBatched;
+                            g.mat_ptr = mat as *const Q3KMatrix as usize;
+                            g.lut_ptr = xins.as_ptr() as usize;
+                            g.out_ptr = out_ptr;
+                            g.rows = mat.rows;
+                            g.cols = mat.cols;
+                            g.batch = chunk;
+                        },
+                        || unsafe { eval_q3k_row_range_batched(mat, &xins, out_ptr as *mut f32, 0, re) },
+                    );
+                }
+            }
+            off += chunk;
+        }
+    }
+
     pub fn linear_gemm_batched(&self, layer: &LinearLayer, xs: &[f32], out: &mut [f32], batch: usize) {
         match layer {
             LinearLayer::Tmac(m) => self.gemm_batched(m, xs, out, batch),
@@ -5504,24 +6006,8 @@ impl TmacPool {
                 }
             }
             LinearLayer::Q5(m) => self.gemm_batched_q5(m, xs, out, batch),
-            LinearLayer::Q2K(m) => {
-                for b in 0..batch {
-                    self.gemv_q2k_mat(
-                        m,
-                        &xs[b * m.cols..(b + 1) * m.cols],
-                        &mut out[b * m.rows..(b + 1) * m.rows],
-                    );
-                }
-            }
-            LinearLayer::Q3K(m) => {
-                for b in 0..batch {
-                    self.gemv_q3k_mat(
-                        m,
-                        &xs[b * m.cols..(b + 1) * m.cols],
-                        &mut out[b * m.rows..(b + 1) * m.rows],
-                    );
-                }
-            }
+            LinearLayer::Q2K(m) => self.gemm_batched_q2k(m, xs, out, batch),
+            LinearLayer::Q3K(m) => self.gemm_batched_q3k(m, xs, out, batch),
             LinearLayer::Q4K(m) => self.gemm_batched_q4k(m, xs, out, batch),
             LinearLayer::Q5K(m) => {
                 for b in 0..batch {
@@ -5533,15 +6019,7 @@ impl TmacPool {
                 }
             }
             LinearLayer::Q6K(m) => self.gemm_batched_q6k(m, xs, out, batch),
-            LinearLayer::Q8(m) => {
-                for b in 0..batch {
-                    self.gemv_q8_mat(
-                        m,
-                        &xs[b * m.cols..(b + 1) * m.cols],
-                        &mut out[b * m.rows..(b + 1) * m.rows],
-                    );
-                }
-            }
+            LinearLayer::Q8(m) => self.gemm_batched_q8(m, xs, out, batch),
         }
     }
 

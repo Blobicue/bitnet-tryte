@@ -9,9 +9,21 @@
 
 A **zero-dependency pure-Rust** (`0` external crates!) 1.58-bit balanced-ternary (`{-1, 0, +1}`), **Sparse Mixture-of-Experts (`MoE`)**, & **103-Model HuggingFace GGUF Hub across 21+ AI Labs** (`I2_S`, `TQ1_0`, `TQ2_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `Q5_1`, `Q5_0`, `Q4_1`, `Q4_0`, `Q8_0`, `F16`, `BF16`, `F32`) supporting **BitNet-2B, TII Falcon3 1.58-Bit (1B–10B), IBM Granite-MoE (`A400M`/`A800M`), AllenAI OLMo 2 & OLMoE, Alibaba Qwen3-30B-A3B & Qwen2.5/3, Mistral Mixtral-8x7B/Small-24B/Ministral/Nemo, HuggingFace SmolLM2/SmolLM3, LG EXAONE 3.5 & Deep, InternLM2.5, Google Gemma 2/3 & MedGemma, DeepSeek-R1/Coder, Microsoft Phi-3.5/4, NVIDIA Nemotron, Meta Llama-3.1/3.2/CodeLlama, Dolphin 3.0, Hermes-3, EuroLLM, Salamandra, Yi-1.5, & SOLAR** — with **Ed25519-Signed `X-Tchain-Receipt` OpenAI & Ollama APIs**, **Multi-Model `.tchain` Cartridges**, **Split-View PowerShell Control Center**, and **full-model browser WebGPU `Q4_32` + WASM `simd128`** engine!
 
-> **Search HuggingFace, run 23 instant models — including Sparse MoE (`IBM Granite-3.1-1B-A400M` at `36.3 tok/s`) — on WebGPU `Q4_32`, chat locally with your files (100% in-browser Document RAG), and sign every reply into an Ed25519 `.tchain` ledger (zero servers, zero install, zero crates):** [**`https://blobicue.github.io/bitnet-tryte/`**](https://blobicue.github.io/bitnet-tryte/)
+> **Run Multimodal Vision (`SmolVLM-256M` at `53.9 tok/s`), Sparse MoE (`IBM Granite-3.1-1B-A400M` at `36.3 tok/s`), PDF/Folder RAG, Ed25519 `.tchain` Knowledge Vaults & Autonomous Agent Mode 100% locally in your browser (zero servers, zero install, zero crates):** [**`https://blobicue.github.io/bitnet-tryte/`**](https://blobicue.github.io/bitnet-tryte/)
 
-## Highlights (`v0.16.0`)
+## Highlights (`v0.17.0`)
+- **Zero-Crate Multimodal Vision (`VLM` / `mmproj` Image Chat in Browser & CLI — `src/vision.rs`, `docs/webgpu_llm.js`)**:
+  - Pure-Rust **RFC 1950/1951 Zlib + DEFLATE inflator**, **PNG/BMP/PPM image decoder**, bilinear resizer, and **SigLIP / CLIP `mmproj` Vision Transformer** (`12` layers, bidirectional multi-head attention, Idefics3 `4×4` pixel shuffle + linear/MLP projector) with **`0` external crates**.
+  - Added **`smolvlm-256m`** (`167 MB` + `99 MB` `mmproj`) & **`smolvlm-500m`** (**`105` verified HuggingFace presets** total!):
+    - **Native CLI (`bitnet-tryte vision house_scene.png`)**: encodes `512×512` → `64` visual tokens in `3.13 s`, prefills at **`652 tok/s`**, decodes at **`220.8 tok/s`** (`"In this image there is a house, sun and grass."`).
+    - **Live Browser Tab 1 (`WebGPU Q4_32 + SigLIP Vision`, `169.8 MB` VRAM)**: drop any PNG/JPEG/WebP or click **Sample Img** — verified live at **`53.9 tok/s`** (`"House with red paint and brown roof. Sun in blue sky behind it."`, signed with inline `✓Ed25519` receipt)!
+- **`4.76×` Faster Batched-GEMM Prefill & Single-Submit WebGPU Embeddings (`src/tmac.rs`, `src/gguf_model.rs`, `docs/webgpu_llm.js`)**:
+  - Added ARM64 NEON `vdotq_s32` batched GEMM (`B <= 16`) for `Q8_0`, `Q2_K`, and `Q3_K` + switched `embed_text()` to batched GEMM prefill: CLI `bitnet-tryte rag README.md` dense rerank dropped from **`41.42 s → 8.70 s` (`4.76×` faster)**!
+  - Upgraded `WebGpuLlmEngine` with GPU-side `embAccBuf` accumulation + single-encoder batched `prefillIncremental` & `embedTokens` (1 `queue.submit`, 1 `mapAsync` readback), cutting Browser Tab 1 RAG embedding from **`4,674 ms → 1,237 ms` (`3.78×` faster)**!
+- **In-Browser Autonomous Agent + PDF/Folder RAG + Ed25519 `.tchain` Knowledge Vaults (`src/chain.rs`, `src/rag.rs`, `docs/index.html`)**:
+  - **Pure-Rust PDF Text Extractor** (uncompressed & `/FlateDecode` `BT..ET` `Tj`/`TJ`, `0` crates!) running identically in CLI (`bitnet-tryte rag doc.pdf`) and Browser WASM (`+ Files/PDF` + `+ Folder` directory picker).
+  - **`.tchain` Knowledge Vaults (`BlockKind::RagVault = 5`)**: pack & Ed25519-sign your entire embedded RAG index (`bitnet-tryte rag <dir|pdf> --save-vault knowledge.tchain --key node.tkey` or Browser **`⛓ Save Vault`**), verify cryptographically (`0.3 ms`), and reload with **`0` re-indexing (`0.4 ms`)** via `bitnet-tryte rag --vault knowledge.tchain "<question>"` or Browser **Load Vault**!
+  - **In-Browser Autonomous Agent (`🤖 Agent`)**: runs multi-step local tool loops (`calc`, `list_files`, `read_file`, `search_text`, `verify_tchain`) directly in Browser Tab 1 with inline tool-step cards and `✓Ed25519` receipt badges (`44/44` unit tests passing, `-D warnings`).
 - **Native WebGPU WGSL Sparse MoE Engine (`docs/webgpu_llm.js`, `src/wasm_api.rs`)**:
   - Added 5 dedicated WGSL compute shaders (`WGSL_MOE_ROUTER`, `WGSL_MOE_EXP_MATVEC_Q4`/`Q8`, `WGSL_MOE_DOWN_ACCUM_Q4`/`Q8`) executing Top-$k$ Softmax routing, parallel multi-expert FFN projections, optional shared experts, and fused weighted reduction **100% on the browser GPU with zero CPU readback**!
   - Verified live in Chromium on Qualcomm Adreno-7xx running **IBM `Granite-3.1-1B-A400M` (`32` experts, Top-8 active, `Q2_K`)** natively on **`WebGPU Q4_32`** (`918.7 MB` VRAM, `0` console errors, no WASM fallback) at **`36.3 tok/s`**!
@@ -70,6 +82,8 @@ Measured in `--release` on a 12-core **Snapdragon X Elite (`aarch64-pc-windows-m
 |---|---|---:|---:|---:|
 | **`BitNet-b1.58-2B-4T`** (`--q8-head`, 2.41B) | `I2_S` (1.58b) | `829.6 MB` | `146.2 tok/s` | **`62.57–67.59 tok/s`** |
 | **`TII Falcon3-1B-Instruct-1.58bit`** (`--q8-head`, 1.67B) | `I2_S` (1.58b) | `830.0 MB` | **`143.7 tok/s`** | **`60.92 tok/s`** |
+| **`HuggingFace SmolVLM-256M-Instruct`** (**Vision VLM**, `Q8_0` + SigLIP `mmproj`, CPU) | `Q8_0` Batched NEON | `265.9 MB` | **`652.0 tok/s`** | **`220.8 tok/s`** |
+| **`HuggingFace SmolVLM-256M-Instruct`** (**Browser WebGPU `Q4_32` + SigLIP Vision**) | `Q4_32` GPU + mmproj | **`169.8 MB`** | `< 0.2 s` | **`53.9 tok/s`** |
 | **`IBM Granite-3.1-1B-A400M`** (**Sparse MoE**, 400M active, native CPU) | `Q2_K` + `Q6_K` NEON | `498.3 MB` | **`126.6 tok/s`** | **`91.17 tok/s`** |
 | **`IBM Granite-3.1-1B-A400M`** (**Browser WebGPU `Q4_32` Sparse MoE**, 32E/Top-8) | `Q4_32` WGSL MoE | **`918.7 MB`** | `< 0.2 s` | **`30.0–36.3 tok/s`** |
 | **`Alibaba Qwen3-0.6B`** (`Q2_K` NEON SIMD, 283 MB) | `Q2_K` + `Q6_K` NEON | `312.5 MB` | **`136.5 tok/s`** | **`83.05 tok/s`** |
@@ -99,9 +113,14 @@ bitnet-tryte ui
 bitnet-tryte search gemma-3
 bitnet-tryte models browser
 
-# Zero-dep local Document RAG (with [file:L] citations & optional Ed25519 .tchain receipt!):
+# Zero-crate Multimodal Vision (SmolVLM-256M + SigLIP mmproj, PNG/BMP/PPM):
+bitnet-tryte vision photo.png "Describe the objects and colors in this image."
+bitnet-tryte run smolvlm-256m --image photo.png --prompt "What is in this photo?"
+
+# Zero-dep local PDF/Folder RAG + Ed25519-signed .tchain Knowledge Vaults (0 re-indexing!):
+bitnet-tryte rag ./docs --save-vault knowledge.tchain --key publisher.tkey
+bitnet-tryte rag --vault knowledge.tchain "Who is the lead architect?" --model qwen2.5-0.5b
 bitnet-tryte rag README.md "How many verified HuggingFace models does bitnet-tryte support?" --model qwen2.5-0.5b
-bitnet-tryte rag ./src "How does Q2_K SIMD dequantization work?" --chain rag.tchain --key publisher.tkey
 
 # Zero-dep local Coding & Audit Agent (list_files, read_file, search_text, calc, verify_tchain):
 bitnet-tryte agent "Use calc to compute (42 * 17) + 19, then report the exact result." --model qwen2.5-0.5b

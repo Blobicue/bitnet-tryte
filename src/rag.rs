@@ -3,10 +3,11 @@
 //! Powers `bitnet-tryte rag <path> "<question>"` and `bitnet-tryte agent "<task>"`
 //! using 0 external crates.
 
-use crate::chain::ModelChain;
+use crate::chain::{ModelChain, VaultChunk};
 use crate::gguf_model::GgufBitnetModel;
 use crate::json::parse_json;
 use crate::tmac::TmacPool;
+use crate::vision::extract_pdf_text;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -56,6 +57,7 @@ const TEXT_EXTS: &[&str] = &[
     "txt", "md", "markdown", "rs", "py", "js", "mjs", "cjs", "ts", "tsx", "jsx", "json", "toml",
     "yaml", "yml", "csv", "c", "h", "cpp", "hpp", "cc", "go", "java", "kt", "swift", "sh", "ps1",
     "html", "css", "sql", "xml", "ini", "cfg", "env", "tex", "lean", "v", "sv", "wgsl", "cff",
+    "pdf",
 ];
 
 /// Tokenize text into lowercase alphanumeric words (>= 2 chars) for lexical IDF scoring.
@@ -231,8 +233,65 @@ fn lexical_idf_score(query_tokens: &HashSet<String>, chunk: &DocChunk, idf: &Has
     }
 }
 
+fn read_file_text_or_pdf(path: &Path) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    let is_pdf = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.eq_ignore_ascii_case("pdf"))
+        .unwrap_or(false);
+    if is_pdf {
+        extract_pdf_text(&bytes).ok().filter(|t| !t.trim().is_empty())
+    } else {
+        if bytes.iter().take(512).any(|&b| b == 0) {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
 impl RagIndex {
-    /// Two-stage hybrid RAG over a local file or directory:
+    /// Convert all chunks into portable `.tchain` `VaultChunk`s.
+    pub fn to_vault_chunks(&self) -> Vec<VaultChunk> {
+        self.chunks
+            .iter()
+            .map(|c| VaultChunk {
+                source: c.source.clone(),
+                start_line: c.start_line,
+                end_line: c.end_line,
+                text: c.text.clone(),
+                embedding: c.embedding.clone(),
+            })
+            .collect()
+    }
+
+    /// Reconstruct a live [`RagIndex`] directly from verified `.tchain` `RAG_VAULT` chunks (instant, 0 re-indexing!).
+    pub fn from_vault_chunks(vchunks: Vec<VaultChunk>) -> Self {
+        let mut files = HashSet::new();
+        let chunks: Vec<DocChunk> = vchunks
+            .into_iter()
+            .map(|vc| {
+                files.insert(vc.source.clone());
+                let tokens = tokenize_words(&vc.text);
+                DocChunk {
+                    source: vc.source,
+                    start_line: vc.start_line,
+                    end_line: vc.end_line,
+                    text: vc.text,
+                    embedding: vc.embedding,
+                    tokens,
+                }
+            })
+            .collect();
+        let idf = compute_idf(&chunks);
+        Self {
+            chunks,
+            file_count: files.len(),
+            idf,
+        }
+    }
+
+    /// Two-stage hybrid RAG over a local file or directory (including `.pdf`!):
     /// 1. Instant IDF/lexical pre-filter across up to `max_chunks` chunks (zero LLM overhead).
     /// 2. Full dense `model.embed_text()` reranking on the top candidate pool + query.
     pub fn build_for_query(
@@ -258,13 +317,9 @@ impl RagIndex {
             if raw_chunks.len() >= max_chunks {
                 break;
             }
-            let Ok(bytes) = fs::read(f) else {
+            let Some(content) = read_file_text_or_pdf(f) else {
                 continue;
             };
-            if bytes.iter().take(512).any(|&b| b == 0) {
-                continue;
-            }
-            let content = String::from_utf8_lossy(&bytes);
             let rel = f
                 .strip_prefix(&base_dir)
                 .unwrap_or(f)
@@ -352,13 +407,9 @@ impl RagIndex {
             if raw_chunks.len() >= max_chunks {
                 break;
             }
-            let Ok(bytes) = fs::read(f) else {
+            let Some(content) = read_file_text_or_pdf(f) else {
                 continue;
             };
-            if bytes.iter().take(512).any(|&b| b == 0) {
-                continue;
-            }
-            let content = String::from_utf8_lossy(&bytes);
             let rel = f
                 .strip_prefix(&base_dir)
                 .unwrap_or(f)

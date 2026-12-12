@@ -19,8 +19,9 @@ use bitnet_tryte::gguf_model::{
     GgufBitnetModel, GgufKvCache, KvQuantMode, LoadOptions, SamplerConfig,
 };
 use bitnet_tryte::hub::{
-    find_local_preset, find_preset, list_cached_gguf_files, parse_hf_spec, print_hf_search,
-    print_presets_table, print_presets_table_filtered, pull_preset, resolve_model_arg, PRESETS,
+    find_local_preset, find_preset, list_cached_gguf_files, mmproj_spec_for_preset, parse_hf_spec,
+    print_hf_search, print_presets_table, print_presets_table_filtered, pull_preset,
+    resolve_model_arg, PRESETS,
 };
 use bitnet_tryte::json::{parse_json, JsonObjectState};
 use bitnet_tryte::rag::{
@@ -28,6 +29,7 @@ use bitnet_tryte::rag::{
 };
 use bitnet_tryte::server::{extract_tool_calls, run_server, sample_token_json, ServerConfig};
 use bitnet_tryte::term;
+use bitnet_tryte::vision::{format_smolvlm_image_prompt, ClipVisionModel, RgbImage};
 use bitnet_tryte::kernel::{
     gemm_ws_batched, gemv_f32_dense, gemv_i8_dense, gemv_packed_byte5, gemv_zero_skip,
 };
@@ -62,11 +64,12 @@ fn print_help() {
     println!();
     term::print_divider("Models & Interactive Chat");
     println!("  {}  {}", term::bold_cyan("ui / menu              "), "Split-view PowerShell control center (chat, HF search, router, .tchain)");
-    println!("  {}  {}", term::bold_cyan("models [filter]        "), "Browse 103 verified HuggingFace presets (moe|ternary|browser|coding|...)");
+    println!("  {}  {}", term::bold_cyan("models [filter]        "), "Browse 105 verified HuggingFace presets (vision|moe|ternary|browser|...)");
     println!("  {}  {}", term::bold_cyan("search <query>         "), "Live search HuggingFace Hub GGUF repositories & quants (0 crates)");
     println!("  {}  {}", term::bold_cyan("pull <preset|hf:...>   "), "Download any preset or hf:<owner>/<repo>:<file.gguf> to local cache");
-    println!("  {}  {}", term::bold_cyan("run <preset|hf:|gguf>  "), "Auto-pull & launch styled chat REPL (or pass --prompt TEXT for single-shot)");
-    println!("  {}  {}", term::bold_cyan("rag <path> \"<q>\"       "), "100% local hybrid dense+IDF RAG over files/folders with [file:L] citations");
+    println!("  {}  {}", term::bold_cyan("run <preset|hf:|gguf>  "), "Auto-pull & launch styled chat REPL (or pass --image / --prompt TEXT)");
+    println!("  {}  {}", term::bold_cyan("vision <img> \"<q>\"     "), "Zero-crate multimodal VLM image chat (SmolVLM-256M/500M + mmproj)");
+    println!("  {}  {}", term::bold_cyan("rag <path|--vault> <q> "), "Local hybrid RAG over files/folders/PDFs + signed .tchain RAG Vaults");
     println!("  {}  {}", term::bold_cyan("agent \"<task>\"         "), "Zero-dep local coding agent (list/read/search/calc/verify_tchain tools)");
     println!("  {}  {}", term::bold_cyan("serve [model] [--chain]"), "Multi-Model OpenAI & Ollama HTTP Router + signed .tchain receipts");
     println!();
@@ -1448,6 +1451,7 @@ fn cmd_chain(args: &[String]) {
                     BlockKind::ModelShard => term::cyan(&format!("{:<14}", blk.kind.name())),
                     BlockKind::ModelManifest => term::bold_amber(&format!("{:<14}", blk.kind.name())),
                     BlockKind::InferenceReceipt => term::bold_emerald(&format!("{:<14}", blk.kind.name())),
+                    BlockKind::RagVault => term::bold_cyan(&format!("{:<14}", blk.kind.name())),
                 };
                 println!(
                     "  {} {} {} {}{} · {} · {:>9} B",
@@ -2049,15 +2053,154 @@ fn generate_reply_tokens(
     (out, ids.len(), generated, generated as f64 / dec_s)
 }
 
-fn cmd_rag(args: &[String]) {
-    if args.len() < 2 {
+fn cmd_vision(args: &[String]) {
+    if args.is_empty() {
         eprintln!(
-            "Usage: bitnet-tryte rag <file|folder> \"<question>\" [--model <alias|gguf>] [--top-k 4] [--max-chunks 80] [--max-tokens 160] [--threads N] [--chain out.tchain] [--key node.tkey]"
+            "Usage: bitnet-tryte vision <image.png|bmp|ppm> [\"<question>\"] [--model smolvlm-256m] [--mmproj path.gguf] [--max-tokens 128] [--threads N]"
         );
         std::process::exit(2);
     }
-    let target_path = Path::new(&args[0]);
-    let question = args[1].clone();
+    let img_path = Path::new(&args[0]);
+    let mut question = "Describe this image concisely.".to_string();
+    let mut model_spec = "smolvlm-256m".to_string();
+    let mut mmproj_spec: Option<String> = None;
+    let mut max_tokens = 128usize;
+    let mut threads = default_threads();
+
+    let mut i = 1;
+    if i < args.len() && !args[i].starts_with("--") {
+        question = args[i].clone();
+        i += 1;
+    }
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model" | "-m" if i + 1 < args.len() => { model_spec = args[i + 1].clone(); i += 2; }
+            "--mmproj" if i + 1 < args.len() => { mmproj_spec = Some(args[i + 1].clone()); i += 2; }
+            "--prompt" | "-p" if i + 1 < args.len() => { question = args[i + 1].clone(); i += 2; }
+            "--max-tokens" if i + 1 < args.len() => { max_tokens = args[i + 1].parse().unwrap_or(128); i += 2; }
+            "--threads" if i + 1 < args.len() => { threads = args[i + 1].parse().unwrap_or(threads); i += 2; }
+            _ => { i += 1; }
+        }
+    }
+
+    let img = match RgbImage::load_file(img_path) {
+        Ok(im) => im,
+        Err(e) => { eprintln!("Image decode error: {e}"); std::process::exit(1); }
+    };
+    let (lm_path, _) = match resolve_model_arg(&model_spec, true) {
+        Ok(p) => p,
+        Err(e) => { eprintln!("Error resolving VLM '{model_spec}': {e}"); std::process::exit(1); }
+    };
+    let mm_str = mmproj_spec
+        .or_else(|| mmproj_spec_for_preset(&model_spec).map(|s| s.to_string()))
+        .unwrap_or_else(|| {
+            eprintln!("Error: pass --mmproj <mmproj.gguf> for custom model '{model_spec}'");
+            std::process::exit(2);
+        });
+    let (mm_path, _) = match resolve_model_arg(&mm_str, true) {
+        Ok(p) => p,
+        Err(e) => { eprintln!("Error resolving mmproj '{mm_str}': {e}"); std::process::exit(1); }
+    };
+
+    let t_load = Instant::now();
+    let vision = match ClipVisionModel::load(&mm_path) {
+        Ok(v) => v,
+        Err(e) => { eprintln!("Error loading mmproj: {e}"); std::process::exit(1); }
+    };
+    let model = match GgufBitnetModel::load_with_options(&lm_path, LoadOptions { q8_head: false }) {
+        Ok(m) => m,
+        Err(e) => { eprintln!("Error loading VLM text backbone: {e}"); std::process::exit(1); }
+    };
+    let pool = TmacPool::new(threads);
+
+    term::print_card(
+        &format!("{} {}", term::bold_cyan("bitnet-tryte Vision"), term::dim("· Zero-Crate Multimodal VLM (SigLIP + mmproj)")),
+        &[
+            format!("{} {} + {} ({:.2} s)", term::dim("VLM    :"), term::emerald(&model_spec), term::cyan(&vision.cfg.name), t_load.elapsed().as_secs_f64()),
+            format!("{} {} ({}x{} -> {}x{})", term::dim("Image  :"), img_path.display(), img.width, img.height, vision.cfg.image_size, vision.cfg.image_size),
+            format!("{} {}", term::dim("Prompt :"), term::bold(&question)),
+        ],
+    );
+
+    let t_enc = Instant::now();
+    let (vis_embs, n_vis, proj_dim) = vision.encode_image(&img, &pool);
+    let enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "  {} Encoded {} visual tokens ({}-dim) via SigLIP ViT + pixel-shuffle in {:.0} ms",
+        term::emerald("✓"),
+        n_vis,
+        proj_dim,
+        enc_ms
+    );
+    if proj_dim != model.cfg.d_model {
+        eprintln!("Dimension mismatch: mmproj outputs {proj_dim}, text model expects {}", model.cfg.d_model);
+        std::process::exit(1);
+    }
+
+    let (prefix_ids, suffix_ids) = format_smolvlm_image_prompt(&model.tokenizer, &question);
+    let mut cache = GgufKvCache::new_with_mode(model.cfg.n_layers, KvQuantMode::Q8);
+    let mut sc = ForwardScratch::new(&model.cfg);
+
+    let t_pre = Instant::now();
+    model.forward_batch_pooled(&prefix_ids, 0, &mut cache, &mut sc, &pool, false);
+    model.forward_embeddings_prefill(&vis_embs, n_vis, &mut cache, &mut sc, &pool, false);
+    let suf_base = cache.tokens.len();
+    let mut off = 0usize;
+    while off < suffix_ids.len() {
+        let chunk = (suffix_ids.len() - off).min(16);
+        let is_last = off + chunk == suffix_ids.len();
+        model.forward_batch_pooled(&suffix_ids[off..off + chunk], suf_base + off, &mut cache, &mut sc, &pool, is_last);
+        off += chunk;
+    }
+    let pre_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+    let total_pre = prefix_ids.len() + n_vis + suffix_ids.len();
+
+    let sampler = SamplerConfig { temperature: 0.0, top_k: 40, top_p: 0.9, repeat_penalty: 1.08, seed: 42 };
+    let mut rng = 42u64;
+    let mut recent = suffix_ids.clone();
+    let mut pos = cache.tokens.len();
+    let mut next_tok = sample_token(&sc.logits, &recent, &sampler, &mut rng);
+
+    println!();
+    term::print_divider("Vision Answer");
+    let t_dec = Instant::now();
+    let mut generated = 0usize;
+    for step in 0..max_tokens {
+        if model.tokenizer.is_stop_token(next_tok) {
+            break;
+        }
+        let piece = model.tokenizer.decode_token(next_tok);
+        print!("{piece}");
+        let _ = io::stdout().flush();
+        recent.push(next_tok);
+        generated += 1;
+        if step + 1 >= max_tokens {
+            break;
+        }
+        model.forward_token_pooled(next_tok, pos, &mut cache, &mut sc, &pool, true);
+        pos += 1;
+        let ws = recent.len().saturating_sub(64);
+        next_tok = sample_token(&sc.logits, &recent[ws..], &sampler, &mut rng);
+    }
+    let dec_s = t_dec.elapsed().as_secs_f64().max(1e-6);
+    println!("\n{}", term::dim(&format!(
+        "[Vision · enc {enc_ms:.0} ms · prefill {total_pre} tok in {pre_ms:.0} ms ({:.0} tok/s) · decode {generated} tok ({:.1} tok/s)]",
+        total_pre as f64 / (pre_ms / 1000.0).max(1e-6),
+        generated as f64 / dec_s
+    )));
+}
+
+fn cmd_rag(args: &[String]) {
+    if args.is_empty() {
+        eprintln!(
+            "Usage:\n  bitnet-tryte rag <file|folder> \"<question>\" [--model <alias>] [--top-k 4] [--save-vault v.tchain] [--chain out.tchain] [--key node.tkey]\n  bitnet-tryte rag --vault <vault.tchain> \"<question>\" [--model <alias>] [--top-k 4]"
+        );
+        std::process::exit(2);
+    }
+    let mut target_path_opt: Option<String> = None;
+    let mut question_opt: Option<String> = None;
+    let mut load_vault_path: Option<String> = None;
+    let mut save_vault_path: Option<String> = None;
     let mut model_spec = default_local_model_spec();
     let mut top_k = 4usize;
     let mut max_chunks = 400usize;
@@ -2067,9 +2210,11 @@ fn cmd_rag(args: &[String]) {
     let mut chain_path: Option<String> = None;
     let mut key_path: Option<String> = None;
 
-    let mut i = 2;
+    let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--vault" if i + 1 < args.len() => { load_vault_path = Some(args[i + 1].clone()); i += 2; }
+            "--save-vault" if i + 1 < args.len() => { save_vault_path = Some(args[i + 1].clone()); i += 2; }
             "--model" | "-m" if i + 1 < args.len() => { model_spec = args[i + 1].clone(); i += 2; }
             "--top-k" | "-k" if i + 1 < args.len() => { top_k = args[i + 1].parse().unwrap_or(4); i += 2; }
             "--max-chunks" if i + 1 < args.len() => { max_chunks = args[i + 1].parse().unwrap_or(400); i += 2; }
@@ -2078,6 +2223,16 @@ fn cmd_rag(args: &[String]) {
             "--threads" if i + 1 < args.len() => { threads = args[i + 1].parse().unwrap_or(threads); i += 2; }
             "--chain" if i + 1 < args.len() => { chain_path = Some(args[i + 1].clone()); i += 2; }
             "--key" if i + 1 < args.len() => { key_path = Some(args[i + 1].clone()); i += 2; }
+            other if !other.starts_with("--") => {
+                if load_vault_path.is_some() {
+                    if question_opt.is_none() { question_opt = Some(other.to_string()); }
+                } else if target_path_opt.is_none() {
+                    target_path_opt = Some(other.to_string());
+                } else if question_opt.is_none() {
+                    question_opt = Some(other.to_string());
+                }
+                i += 1;
+            }
             _ => { i += 1; }
         }
     }
@@ -2094,8 +2249,128 @@ fn cmd_rag(args: &[String]) {
     };
     let pool = TmacPool::new(threads);
 
+    // Mode 1: Query an existing verified `.tchain` RAG Knowledge Vault (0 re-indexing!)
+    if let Some(vp) = load_vault_path {
+        let question = question_opt.unwrap_or_else(|| {
+            eprintln!("Usage: bitnet-tryte rag --vault <vault.tchain> \"<question>\"");
+            std::process::exit(2);
+        });
+        let t_v = Instant::now();
+        let chain = ModelChain::load_file(Path::new(&vp)).unwrap_or_else(|e| {
+            eprintln!("Error reading .tchain vault '{vp}': {e}");
+            std::process::exit(1);
+        });
+        let (vinfo, vchunks) = chain.extract_rag_vault(None).unwrap_or_else(|e| {
+            eprintln!("Vault verification/extract failed: {e}");
+            std::process::exit(1);
+        });
+        let index = RagIndex::from_vault_chunks(vchunks);
+        let v_ms = t_v.elapsed().as_secs_f64() * 1000.0;
+        term::print_card(
+            &format!("{} {}", term::bold_cyan("bitnet-tryte RAG Vault"), term::dim("· Verified .tchain Knowledge Retrieval")),
+            &[
+                format!("{} {} ({:.2} s)", term::dim("Model :"), term::emerald(&model_spec), t_load.elapsed().as_secs_f64()),
+                format!(
+                    "{} {} (blk #{}, {} chunks, {}-dim, Ed25519={}, verified in {:.1} ms)",
+                    term::dim("Vault :"),
+                    term::cyan(&vp),
+                    vinfo.block_height,
+                    vinfo.chunk_count,
+                    vinfo.embed_dim,
+                    vinfo.signature.is_some(),
+                    v_ms
+                ),
+                format!("{} {}", term::dim("Query :"), term::bold(&question)),
+            ],
+        );
+        let hits = index.search(&question, &model, &pool, top_k);
+        println!();
+        term::print_divider("Top Retrieved Citations (from Verified .tchain Vault)");
+        let mut ctx_parts = Vec::new();
+        for (rank, h) in hits.iter().enumerate() {
+            let cite = format!("{}:L{}-L{}", h.chunk.source, h.chunk.start_line, h.chunk.end_line);
+            let preview: String = h.chunk.text.replace('\n', " ").chars().take(105).collect();
+            println!(
+                "  {} {}  {}  {}",
+                term::bold_cyan(&format!("[{}]", rank + 1)),
+                term::emerald(&cite),
+                term::dim(&format!("score={:.3} (cos={:.3} lex={:.3})", h.score, h.cosine, h.lexical)),
+                term::dim(&preview)
+            );
+            ctx_parts.push(format!("[{cite}]\n{}", h.chunk.text));
+        }
+        let system = "You are a precise, grounded local documentation assistant. Answer the user's question concisely using ONLY the provided excerpts and include [file:Lstart-Lend] citations.";
+        let user_msg = format!("Document excerpts:\n{}\n\nQuestion: {}", ctx_parts.join("\n\n"), question);
+        let prompt_str = model.tokenizer.format_chat_prompt(system, &[], &user_msg);
+        println!();
+        term::print_divider("Grounded Answer");
+        let (_answer, p_toks, g_toks, tps) =
+            generate_reply_tokens(&model, &pool, &prompt_str, max_tokens, 0.0, false, true);
+        println!("{}", term::dim(&format!("\n[RAG Vault · {p_toks} prompt tok · {g_toks} gen tok · {tps:.1} tok/s]")));
+        return;
+    }
+
+    let target_str = target_path_opt.unwrap_or_else(|| {
+        eprintln!("Usage: bitnet-tryte rag <file|folder> \"<question>\"");
+        std::process::exit(2);
+    });
+    let target_path = Path::new(&target_str);
+
+    // Mode 2: Build & save a full `.tchain` Knowledge Vault (optionally also answering a question!)
+    if let Some(vp) = save_vault_path {
+        let t_idx = Instant::now();
+        let index = RagIndex::build(target_path, &model, &pool, max_chunks.min(80), |done, total| {
+            eprint!("\r  Embedding vault chunks (batched GEMM): {done}/{total}   ");
+            let _ = io::stderr().flush();
+        })
+        .unwrap_or_else(|e| {
+            eprintln!("\nRAG vault build error: {e}");
+            std::process::exit(1);
+        });
+        eprintln!(
+            "\r  Built full dense RAG index: {} file(s), {} chunk(s) ({}-dim) in {:.2} s.     ",
+            index.file_count,
+            index.chunks.len(),
+            model.cfg.d_model,
+            t_idx.elapsed().as_secs_f64()
+        );
+        let p = Path::new(&vp);
+        let mut chain = if p.exists() {
+            ModelChain::load_file(p).unwrap_or_else(|_| ModelChain::new(4, "bitnet-tryte knowledge vault"))
+        } else {
+            ModelChain::new(4, "bitnet-tryte knowledge vault")
+        };
+        let kp = key_path
+            .as_deref()
+            .and_then(|k| Ed25519Keypair::load_tkey(Path::new(k)).ok().map(|(kp, _)| kp));
+        let vchunks = index.to_vault_chunks();
+        let vinfo = chain.embed_rag_vault_signed(&target_str, &model_spec, model.cfg.d_model, &vchunks, kp.as_ref());
+        chain.save_file(p).unwrap_or_else(|e| {
+            eprintln!("Failed to save .tchain RAG vault: {e}");
+            std::process::exit(1);
+        });
+        println!(
+            "{} Saved signed .tchain RAG Vault blk #{} -> {} ({} chunks, {}-dim, sha256={}.., Ed25519={})",
+            term::emerald("✓"),
+            vinfo.block_height,
+            vp,
+            vinfo.chunk_count,
+            vinfo.embed_dim,
+            &vinfo.vault_sha256[..14],
+            kp.is_some()
+        );
+        if question_opt.is_none() {
+            return;
+        }
+    }
+
+    let question = question_opt.unwrap_or_else(|| {
+        eprintln!("Usage: bitnet-tryte rag <file|folder> \"<question>\"");
+        std::process::exit(2);
+    });
+
     term::print_card(
-        &format!("{} {}", term::bold_cyan("bitnet-tryte RAG"), term::dim("· Zero-Dep 2-Stage IDF + Dense Local Retrieval")),
+        &format!("{} {}", term::bold_cyan("bitnet-tryte RAG"), term::dim("· Zero-Dep 2-Stage IDF + Batched-GEMM Dense Retrieval")),
         &[
             format!("{} {} ({:.2} s)", term::dim("Model  :"), term::emerald(&model_spec), t_load.elapsed().as_secs_f64()),
             format!("{} {}", term::dim("Source :"), target_path.display()),
@@ -2113,7 +2388,7 @@ fn cmd_rag(args: &[String]) {
         max_chunks,
         effective_rerank,
         |done, total| {
-            eprint!("\r  Dense-reranking top candidates: {done}/{total}   ");
+            eprint!("\r  Dense-reranking top candidates (batched GEMM): {done}/{total}   ");
             let _ = io::stderr().flush();
         },
     ) {
@@ -2333,6 +2608,7 @@ fn main() {
     match args[0].as_str() {
         "ui" | "menu" | "dashboard" => cmd_ui(),
         "models" | "list" => print_presets_table_filtered(args.get(1).map(|s| s.as_str())),
+        "vision" | "vlm" => cmd_vision(&args[1..]),
         "rag" => cmd_rag(&args[1..]),
         "agent" => cmd_agent(&args[1..]),
         "search" => {
@@ -2374,6 +2650,20 @@ fn main() {
                 eprintln!("Usage: bitnet-tryte run <preset|model.gguf> [--prompt TEXT] [--max-tokens N] [--temp F]");
                 print_presets_table();
                 std::process::exit(2);
+            }
+            if let Some(img_idx) = args.iter().position(|a| a == "--image") {
+                if img_idx + 1 < args.len() {
+                    let mut vargs = vec![args[img_idx + 1].clone(), "--model".to_string(), args[1].clone()];
+                    for (idx, a) in args[2..].iter().enumerate() {
+                        let abs = idx + 2;
+                        if abs == img_idx || abs == img_idx + 1 {
+                            continue;
+                        }
+                        vargs.push(a.clone());
+                    }
+                    cmd_vision(&vargs);
+                    return;
+                }
             }
             if args.iter().any(|a| a == "--prompt") {
                 let mut forwarded = args[1..].to_vec();

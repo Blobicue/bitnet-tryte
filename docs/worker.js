@@ -4,6 +4,14 @@
 importScripts('./webgpu_llm.js');
 
 const PRESETS = {
+  'smolvlm-256m': {
+    name: 'HuggingFace SmolVLM-256M-Instruct (Vision VLM + mmproj)',
+    sizeMB: 166.9,
+    url: 'https://huggingface.co/ggml-org/SmolVLM-256M-Instruct-GGUF/resolve/main/SmolVLM-256M-Instruct-Q8_0.gguf',
+    mmprojKey: 'smolvlm-256m-mmproj',
+    mmprojMB: 99.0,
+    mmprojUrl: 'https://huggingface.co/ggml-org/SmolVLM-256M-Instruct-GGUF/resolve/main/mmproj-SmolVLM-256M-Instruct-Q8_0.gguf',
+  },
   'smollm2-135m': {
     name: 'SmolLM2-135M-Instruct (Q4_K_M)',
     sizeMB: 105.5,
@@ -153,6 +161,7 @@ let gpuEngine = null;
 let activeBackend = 'wasm';
 let activeModelId = null;
 let activeModelLabel = null;
+let activeVisionInfo = null;
 let activeLocalBytes = null;
 let abortRequested = false;
 let generating = false;
@@ -405,6 +414,24 @@ async function loadPreset(id, enginePref) {
   const res = loadIntoWasm();
   if (res.error) throw new Error(res.error);
   const backendInfo = await maybePromoteToWebGpu(enginePref || 'auto', loadIntoWasm);
+
+  // If this preset is a Vision VLM (e.g. SmolVLM-256M), also fetch/cache & load its mmproj GGUF!
+  activeVisionInfo = null;
+  if (wasm.wasm_vision_unload) wasm.wasm_vision_unload();
+  if (preset.mmprojUrl) {
+    let mmBytes = await idbGet(preset.mmprojKey);
+    if (!mmBytes) {
+      self.postMessage({ type: 'progress', stage: 'downloading', loaded: 0, total: Math.round(preset.mmprojMB * 1048576), pct: 0 });
+      mmBytes = await fetchWithProgress(preset.mmprojUrl, Math.round(preset.mmprojMB * 1048576));
+      await idbPut(preset.mmprojKey, mmBytes);
+    }
+    self.postMessage({ type: 'progress', stage: 'compiling', loaded: mmBytes.byteLength, total: mmBytes.byteLength, pct: 100 });
+    withWasmBytes(mmBytes, (p, n) => wasm.wasm_vision_load_mmproj(p, n));
+    const vres = readResultJson();
+    if (!vres.ok) throw new Error('mmproj load failed: ' + (vres.error || 'unknown'));
+    activeVisionInfo = vres;
+  }
+
   const loadMs = performance.now() - t0;
   const cachedKeys = await idbKeys();
   activeModelId = id;
@@ -415,6 +442,7 @@ async function loadPreset(id, enginePref) {
     id,
     label: preset.name,
     model: res,
+    vision: activeVisionInfo,
     loadMs,
     fromCache,
     cachedKeys,
@@ -830,6 +858,205 @@ async function embedTextBatch(reqId, texts) {
   self.postMessage({ type: 'embed_result', reqId, dim, vectors, backend: activeBackend });
 }
 
+async function startVisionChat(msg) {
+  if (!wasm) throw new Error('WASM not initialized');
+  if (!activeVisionInfo) throw new Error('Load SmolVLM-256M (Vision VLM) first to chat with images.');
+  abortRequested = false;
+  generating = true;
+
+  const tEnc = performance.now();
+  const rgb = new Uint8Array(msg.rgbBytes);
+  withWasmBytes(rgb, (p, _n) => wasm.wasm_vision_encode_rgb(p, msg.width, msg.height));
+  const encRes = readResultJson();
+  if (encRes.error) {
+    generating = false;
+    self.postMessage({ type: 'error', error: encRes.error });
+    return;
+  }
+  const encMs = performance.now() - tEnc;
+  const nImg = encRes.n_tokens;
+  const dim = encRes.dim;
+  const fPtr = wasm.wasm_gpu_f32_ptr();
+  const imgF32 = new Float32Array(wasm.memory.buffer, fPtr, nImg * dim).slice();
+
+  const qBytes = te.encode(msg.user || 'Describe this image concisely.');
+  withWasmBytes(qBytes, (p, n) => wasm.wasm_vision_format_prompt(p, n));
+  const fmt = readResultJson();
+  if (fmt.error) {
+    generating = false;
+    self.postMessage({ type: 'error', error: fmt.error });
+    return;
+  }
+  const prefixIds = fmt.prefix || [];
+  const suffixIds = fmt.suffix || [];
+  const temp = Math.max(0.0, msg.temp ?? 0.0);
+  const maxTokens = Math.min(256, Math.max(1, msg.maxTokens || 96));
+  let rng = BigInt(Math.max(1, msg.seed || 42));
+
+  if (activeBackend === 'webgpu' && gpuEngine) {
+    const tPre = performance.now();
+    const pre = await gpuEngine.prefillMultimodal(prefixIds, imgF32, nImg, suffixIds);
+    const prefillMs = performance.now() - tPre;
+    const recent = suffixIds.slice();
+    let pos = prefixIds.length + nImg + suffixIds.length;
+    let sampled = self.sampleTokenJs(pre.logits, recent, temp, 40, 0.9, 1.08, rng);
+    rng = sampled.rng;
+    let nextTok = sampled.token;
+    wasm.wasm_tok_decode_one(nextTok);
+    let dec = readResultJson();
+    const kvBytes = gpuEngine.kvBytesActive();
+    self.postMessage({
+      type: 'prefill',
+      prompt_tokens: pos,
+      kv_reused: 0,
+      new_prefill: pos,
+      kv_bytes: kvBytes,
+      done: !!dec.stop,
+      prefillMs: prefillMs + encMs,
+      visionEncMs: encMs,
+      visionTokens: nImg,
+      backend: 'webgpu',
+    });
+    const tDec = performance.now();
+    let generated = 0;
+    while (!abortRequested && !dec.stop && generated < maxTokens) {
+      recent.push(nextTok);
+      generated += 1;
+      const decodeMs = performance.now() - tDec;
+      const decodeTps = generated > 1 ? ((generated - 1) / Math.max(decodeMs / 1000, 1e-6)) : 0;
+      self.postMessage({ type: 'token', token: dec.token, generated, decodeTps, kvBytes: gpuEngine.kvBytesActive(), backend: 'webgpu' });
+      if (generated >= maxTokens || pos >= gpuEngine.maxSeq) break;
+      const logits = await gpuEngine.forwardTokenLogits(nextTok, pos);
+      pos += 1;
+      sampled = self.sampleTokenJs(logits, recent, temp, 40, 0.9, 1.08, rng);
+      rng = sampled.rng;
+      nextTok = sampled.token;
+      wasm.wasm_tok_decode_one(nextTok);
+      dec = readResultJson();
+      await new Promise((r) => setTimeout(r, 0));
+    }
+    generating = false;
+    const decodeMs = performance.now() - tDec;
+    const decodeTps = generated > 1 ? ((generated - 1) / Math.max(decodeMs / 1000, 1e-6)) : (generated / Math.max(decodeMs / 1000, 1e-6));
+    self.postMessage({ type: 'done', generated, decodeMs, decodeTps, kvBytes: gpuEngine.kvBytesActive(), stopped: abortRequested, backend: 'webgpu', visionEncMs: encMs });
+  } else {
+    const preU32 = new Uint32Array(prefixIds);
+    const sufU32 = new Uint32Array(suffixIds);
+    const pPtr = wasm.wasm_alloc(Math.max(4, preU32.byteLength));
+    const sPtr = wasm.wasm_alloc(Math.max(4, sufU32.byteLength));
+    if (preU32.byteLength) new Uint32Array(wasm.memory.buffer, pPtr, preU32.length).set(preU32);
+    if (sufU32.byteLength) new Uint32Array(wasm.memory.buffer, sPtr, sufU32.length).set(sufU32);
+    const tPre = performance.now();
+    try {
+      wasm.wasm_chat_begin_multimodal(pPtr, preU32.length, nImg, sPtr, sufU32.length, maxTokens, temp, msg.seed || 42);
+    } finally {
+      wasm.wasm_free(pPtr, Math.max(4, preU32.byteLength));
+      wasm.wasm_free(sPtr, Math.max(4, sufU32.byteLength));
+    }
+    const pre = readResultJson();
+    const prefillMs = performance.now() - tPre;
+    if (pre.error) {
+      generating = false;
+      self.postMessage({ type: 'error', error: pre.error });
+      return;
+    }
+    self.postMessage({ type: 'prefill', ...pre, prefillMs: prefillMs + encMs, visionEncMs: encMs, visionTokens: nImg, backend: 'wasm' });
+    const tDec = performance.now();
+    let generated = 0;
+    let lastKv = pre.kv_bytes;
+    function stepV() {
+      if (abortRequested) {
+        generating = false;
+        const decodeMs = performance.now() - tDec;
+        self.postMessage({ type: 'done', generated, decodeMs, decodeTps: generated / Math.max(decodeMs / 1000, 1e-6), kvBytes: lastKv, stopped: true, backend: 'wasm' });
+        return;
+      }
+      wasm.wasm_chat_step();
+      const st = readResultJson();
+      if (st.done || st.error) {
+        generating = false;
+        const decodeMs = performance.now() - tDec;
+        self.postMessage({ type: 'done', generated, decodeMs, decodeTps: generated / Math.max(decodeMs / 1000, 1e-6), kvBytes: st.kv_bytes || lastKv, stopped: false, backend: 'wasm' });
+        return;
+      }
+      generated = st.generated || (generated + 1);
+      lastKv = st.kv_bytes || lastKv;
+      const decodeMs = performance.now() - tDec;
+      self.postMessage({ type: 'token', token: st.token, generated, decodeTps: generated / Math.max(decodeMs / 1000, 1e-6), kvBytes: lastKv, backend: 'wasm' });
+      if (st.finished_after) {
+        generating = false;
+        self.postMessage({ type: 'done', generated, decodeMs, decodeTps: generated / Math.max(decodeMs / 1000, 1e-6), kvBytes: lastKv, stopped: false, backend: 'wasm' });
+        return;
+      }
+      setTimeout(stepV, 0);
+    }
+    setTimeout(stepV, 0);
+  }
+}
+
+async function runAgentStep(msg) {
+  if (!wasm) throw new Error('WASM not initialized');
+  const parts = [msg.system || ''];
+  for (const pair of (msg.history || [])) parts.push(`${pair[0]}\x1f${pair[1]}`);
+  parts.push(msg.user || '');
+  const payloadBytes = te.encode(parts.join('\x1e'));
+  const maxTokens = Math.min(160, Math.max(16, msg.maxTokens || 96));
+  const temp = 0.0;
+  let rng = BigInt(42);
+  let outText = '';
+  let generated = 0;
+  const t0 = performance.now();
+
+  if (activeBackend === 'webgpu' && gpuEngine) {
+    const nIds = withWasmBytes(payloadBytes, (p, n) => wasm.wasm_tok_encode_turns(p, n));
+    const idPtr = wasm.wasm_gpu_u32_ptr();
+    const promptIds = Array.from(new Uint32Array(wasm.memory.buffer, idPtr, nIds));
+    const pre = await gpuEngine.prefillIncremental(promptIds);
+    const recent = promptIds.slice();
+    let pos = promptIds.length;
+    let sampled = self.sampleTokenJs(pre.logits, recent, temp, 40, 0.9, 1.08, rng);
+    rng = sampled.rng;
+    let nextTok = sampled.token;
+    wasm.wasm_tok_decode_one(nextTok);
+    let dec = readResultJson();
+    while (!dec.stop && generated < maxTokens) {
+      outText += dec.token;
+      recent.push(nextTok);
+      generated += 1;
+      if (generated >= maxTokens || pos >= gpuEngine.maxSeq) break;
+      const logits = await gpuEngine.forwardTokenLogits(nextTok, pos);
+      pos += 1;
+      sampled = self.sampleTokenJs(logits, recent, temp, 40, 0.9, 1.08, rng);
+      rng = sampled.rng;
+      nextTok = sampled.token;
+      wasm.wasm_tok_decode_one(nextTok);
+      dec = readResultJson();
+    }
+  } else {
+    withWasmBytes(payloadBytes, (p, n) => wasm.wasm_chat_begin_turns(p, n, maxTokens, temp, 42));
+    const pre = readResultJson();
+    if (!pre.done && !pre.error) {
+      for (let i = 0; i < maxTokens; i++) {
+        wasm.wasm_chat_step();
+        const st = readResultJson();
+        if (st.done || st.error) break;
+        outText += st.token;
+        generated += 1;
+        if (st.finished_after) break;
+      }
+    }
+  }
+  const ms = Math.max(performance.now() - t0, 1);
+  self.postMessage({
+    type: 'agent_step_result',
+    reqId: msg.reqId,
+    text: outText.trim(),
+    generated,
+    decodeTps: generated / (ms / 1000),
+    backend: activeBackend,
+  });
+}
+
 self.onmessage = async (ev) => {
   const msg = ev.data || {};
   try {
@@ -849,6 +1076,10 @@ self.onmessage = async (ev) => {
       await embedActiveModelToChain(msg.chunkKb, msg.difficulty, msg.lastPrompt, msg.lastReply);
     } else if (msg.type === 'embed_batch') {
       await embedTextBatch(msg.reqId, msg.texts || []);
+    } else if (msg.type === 'vision_chat') {
+      if (!generating) await startVisionChat(msg);
+    } else if (msg.type === 'agent_step') {
+      await runAgentStep(msg);
     } else if (msg.type === 'chat') {
       if (!generating) await startChat(msg);
     } else if (msg.type === 'stop') {

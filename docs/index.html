@@ -136,6 +136,9 @@
   .rag-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; }
   .rag-pills { display: flex; gap: 5px; flex-wrap: wrap; }
   .rag-doc-pill { font-family: var(--mono); font-size: 10.5px; padding: 2px 7px; border-radius: 6px; background: rgba(52, 211, 153, 0.1); border: 1px solid rgba(52, 211, 153, 0.32); color: var(--emerald); }
+  .agent-step { font-family: var(--mono); font-size: 11px; padding: 5px 8px; margin: 4px 0; border-radius: 7px; background: rgba(14, 165, 233, 0.08); border-left: 3px solid var(--cyan); color: #cbd5e1; white-space: pre-wrap; }
+  .vis-preview { display: none; align-items: center; gap: 8px; padding: 6px 8px; margin-bottom: 8px; border-radius: 9px; background: rgba(167, 139, 250, 0.09); border: 1px solid rgba(167, 139, 250, 0.38); font-family: var(--mono); font-size: 11px; color: #ddd6fe; }
+  .vis-preview img { width: 42px; height: 42px; object-fit: cover; border-radius: 6px; border: 1px solid var(--border); }
   .msg.sys { align-self: center; font-family: var(--mono); font-size: 12px; color: var(--muted); background: transparent; padding: 4px; }
   .msg .meta { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-top: 6px; }
 
@@ -165,8 +168,8 @@
       <div class="brand">
         <div class="logo">{-1}</div>
         <div>
-          <h1>bitnet-tryte <span id="ver" style="color:var(--cyan);font-family:var(--mono);font-size:15px;">v0.16.0</span></h1>
-          <div class="subtitle">Zero-Dependency Pure-Rust 1.58-Bit BitNet, WebGPU Sparse MoE &amp; 103-Model Hub &middot; In-Browser Document RAG + Ed25519 <code>.tchain</code></div>
+          <h1>bitnet-tryte <span id="ver" style="color:var(--cyan);font-family:var(--mono);font-size:15px;">v0.17.0</span></h1>
+          <div class="subtitle">Zero-Dependency Pure-Rust 1.58-Bit BitNet, WebGPU Sparse MoE, Multimodal Vision (<code>SmolVLM</code>) &amp; 105-Model Hub &middot; PDF/Folder RAG + Agent + <code>.tchain</code> Vaults</div>
         </div>
       </div>
       <div class="links">
@@ -199,6 +202,9 @@
         </p>
         <div class="row">
           <select id="preset-select" style="flex:1;min-width:200px;">
+            <optgroup label="Multimodal Vision VLM (Image + Text)">
+              <option value="smolvlm-256m">HuggingFace SmolVLM-256M-Instruct (167 MB + 99 MB mmproj — Vision VLM)</option>
+            </optgroup>
             <optgroup label="Ultra-Fast Edge (105–323 MB)">
               <option value="smollm2-135m">SmolLM2-135M-Instruct Q4_K_M (105 MB — Ultra-Fast)</option>
               <option value="gemma-3-270m">Google Gemma-3-270M-IT Q4_K_M (241 MB — GeGLU + QK-Norm)</option>
@@ -252,9 +258,10 @@
           <button class="btn" id="btn-load-hf" disabled style="padding:7px 10px;font-size:12px;">Pull HF</button>
         </div>
         <details style="margin:6px 0 10px;font-size:11.5px;color:var(--muted);">
-          <summary style="cursor:pointer;color:var(--cyan);font-family:var(--mono);">All 103 CLI &amp; .tchain HuggingFace Presets across 21+ Labs (click to view)</summary>
+          <summary style="cursor:pointer;color:var(--cyan);font-family:var(--mono);">All 105 CLI &amp; .tchain HuggingFace Presets across 21+ Labs (click to view)</summary>
           <div style="margin-top:6px;padding:8px 10px;background:var(--bg);border:1px solid var(--border);border-radius:8px;font-family:var(--mono);line-height:1.55;">
             <div><b style="color:var(--emerald);">1.58b Ternary (5):</b> <code>bitnet-2b</code>, <code>falcon3-1b-1.58bit</code>, <code>falcon3-3b-1.58bit</code>, <code>falcon3-7b-1.58bit</code>, <code>falcon3-10b-1.58bit</code></div>
+            <div><b style="color:#c4b5fd;">Multimodal Vision VLM (2):</b> <code>smolvlm-256m</code>, <code>smolvlm-500m</code> (paired SigLIP <code>mmproj</code>)</div>
             <div><b style="color:var(--amber);">Sparse MoE (9):</b> <code>granite-3.1-1b-a400m-q2k</code>, <code>granite-3.1-1b-a400m</code>, <code>granite-3.1-3b-a800m</code>, <code>olmoe-1b-7b-q2k</code>, <code>olmoe-1b-7b</code>, <code>qwen3-30b-a3b-q2k</code>, <code>qwen3-30b-a3b</code>, <code>qwen3-30b-a3b-2507</code>, <code>mixtral-8x7b</code></div>
             <div><b style="color:var(--cyan);">Browser/Edge (15):</b> <code>smollm2-135m</code>, <code>gemma-3-270m</code>, <code>smollm2-360m</code>, <code>qwen3-0.6b-q2k</code>, <code>danube3-500m</code>, <code>qwen2.5-0.5b-q2k</code>, <code>bitnet-large-0.7b</code>, <code>tinyllama-q2k</code>, <code>qwen3-0.6b</code>, <code>qwen2.5-coder-0.5b</code>, <code>qwen2.5-0.5b</code>, <code>llama-3.2-1b-q2k</code>, <code>dolphin-3.0-1b-q2k</code>, <code>olmo-2-1b-q2k</code>, <code>gemma-3-1b-q2k</code></div>
             <div><b style="color:var(--text);">Compact Chat (14):</b> <code>tinyllama-1.1b</code>, <code>dolphin-3.0-1b</code>, <code>gemma-3-1b</code>, <code>llama-3.2-1b</code>, <code>olmo-2-1b</code>, <code>eurollm-1.7b</code>, <code>smollm2-1.7b</code>, <code>falcon3-1b</code>, <code>qwen2.5-1.5b</code>, <code>internlm2.5-1.8b</code>, <code>salamandra-2b</code>, <code>exaone-3.5-2.4b</code>, <code>smollm3-3b</code>, <code>dolphin-3.0-3b</code></div>
@@ -291,29 +298,43 @@
         <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
           <h2 style="margin:0;">2. Streaming Local Chat <span id="active-model-pill" style="font-family:var(--mono);font-size:12px;color:var(--emerald);font-weight:500;"></span></h2>
           <div style="display:flex;gap:6px;align-items:center;">
-            <label style="font-size:11.5px;color:var(--muted);">Temp <input id="chat-temp" type="number" step="0.1" min="0" max="1.5" value="0.2" style="width:58px;padding:4px 6px;font-size:12px;" /></label>
-            <label style="font-size:11.5px;color:var(--muted);">Max <input id="chat-max" type="number" min="16" max="512" value="128" style="width:62px;padding:4px 6px;font-size:12px;" /></label>
+            <label style="font-size:11.5px;color:var(--muted);">Temp <input id="chat-temp" type="number" step="0.1" min="0" max="1.5" value="0.2" style="width:54px;padding:4px 5px;font-size:12px;" /></label>
+            <label style="font-size:11.5px;color:var(--muted);">Max <input id="chat-max" type="number" min="16" max="512" value="128" style="width:58px;padding:4px 5px;font-size:12px;" /></label>
+            <label style="font-size:11px;color:var(--cyan);display:inline-flex;align-items:center;gap:4px;cursor:pointer;" title="Run multi-step local tool calling (calc, list_files, read_file, search_text, verify_tchain) in Browser Tab 1"><input id="agent-mode-toggle" type="checkbox" /> &#x1F916; Agent</label>
             <label style="font-size:11px;color:var(--emerald);display:inline-flex;align-items:center;gap:4px;cursor:pointer;" title="Automatically append a verified Ed25519 .tchain inference receipt to each reply"><input id="auto-sign-chain" type="checkbox" checked /> Sign .tchain</label>
-            <button class="btn" id="btn-chat-reset" style="padding:5px 10px;font-size:12px;">Reset KV</button>
+            <button class="btn" id="btn-chat-reset" style="padding:5px 9px;font-size:12px;">Reset KV</button>
           </div>
         </div>
         <div class="rag-bar" id="rag-bar">
           <div class="rag-top">
-            <span style="font-weight:600;color:var(--cyan);">&#x1F4C4; Chat With Your Files <span id="rag-status" style="font-family:var(--mono);font-weight:400;font-size:11px;color:var(--muted);">(100% Local RAG · drop .txt/.md/.rs/.py/.json)</span></span>
+            <span style="font-weight:600;color:var(--cyan);">&#x1F4C4; Files / Folder / PDF RAG &amp; Vaults <span id="rag-status" style="font-family:var(--mono);font-weight:400;font-size:11px;color:var(--muted);">(100% Local · drop files, folders, .pdf, or .tchain vault)</span></span>
             <div style="display:flex;gap:5px;flex-wrap:wrap;">
-              <input type="file" id="rag-file-input" multiple accept=".txt,.md,.rs,.py,.js,.ts,.json,.csv,.toml,.c,.h,.html" style="display:none;" />
-              <button class="btn" id="btn-rag-add" style="padding:4px 9px;font-size:11.5px;" disabled>+ Add Files</button>
-              <button class="btn" id="btn-rag-sample" style="padding:4px 9px;font-size:11.5px;" disabled title="Load a sample technical brief to test GPU/WASM dense RAG retrieval immediately">Load Sample Doc</button>
-              <button class="btn" id="btn-rag-clear" style="padding:4px 9px;font-size:11.5px;display:none;">Clear</button>
+              <input type="file" id="rag-file-input" multiple accept=".txt,.md,.pdf,.rs,.py,.js,.ts,.json,.csv,.toml,.c,.h,.html" style="display:none;" />
+              <input type="file" id="rag-folder-input" webkitdirectory directory multiple style="display:none;" />
+              <input type="file" id="rag-vault-input" accept=".tchain" style="display:none;" />
+              <button class="btn" id="btn-rag-add" style="padding:4px 8px;font-size:11px;" disabled>+ Files/PDF</button>
+              <button class="btn" id="btn-rag-folder" style="padding:4px 8px;font-size:11px;" disabled>+ Folder</button>
+              <button class="btn" id="btn-rag-sample" style="padding:4px 8px;font-size:11px;" disabled title="Load a sample technical brief to test instant batched WebGPU dense RAG">Sample Doc</button>
+              <button class="btn" id="btn-rag-save-vault" style="padding:4px 8px;font-size:11px;display:none;" title="Pack &amp; Ed25519-sign your RAG vector index into a portable .tchain Knowledge Vault">&#x26D3; Save Vault</button>
+              <button class="btn" id="btn-rag-load-vault" style="padding:4px 8px;font-size:11px;" disabled title="Load &amp; verify a .tchain RAG Knowledge Vault with zero re-indexing">Load Vault</button>
+              <button class="btn" id="btn-rag-clear" style="padding:4px 8px;font-size:11px;display:none;">Clear</button>
             </div>
           </div>
           <div class="rag-pills" id="rag-pills" style="display:none;"></div>
         </div>
+        <div class="vis-preview" id="vis-preview">
+          <img id="vis-thumb" alt="Attached vision image" />
+          <span id="vis-label" style="flex:1;">Image attached</span>
+          <button class="btn" id="btn-vis-clear" style="padding:3px 8px;font-size:11px;">Remove</button>
+        </div>
         <div class="chat-box" id="chat-box">
-          <div class="msg sys">Load SmolLM2-135M (105 MB), IBM Granite-3.1-1B-A400M Sparse MoE (489 MB), Qwen2.5-0.5B (491 MB), or click Demo to run full-model WebGPU WGSL or WASM simd128 chat + local Document RAG.</div>
+          <div class="msg sys">Load SmolVLM-256M (Vision VLM), SmolLM2-135M (105 MB), or IBM Granite-3.1-1B-A400M Sparse MoE (489 MB) for batched WebGPU chat, Vision, PDF/Folder RAG, .tchain Knowledge Vaults &amp; Autonomous Agent Mode.</div>
         </div>
         <div class="row" style="margin-bottom:4px;">
-          <input id="chat-input" type="text" placeholder="Ask anything (e.g. Explain balanced ternary computing in two sentences.)" style="flex:1;min-width:200px;font-family:var(--sans);" disabled />
+          <input type="file" id="vis-file-input" accept="image/*" style="display:none;" />
+          <button class="btn" id="btn-vis-add" style="padding:7px 9px;font-size:12px;" disabled title="Attach an image (PNG/JPEG/WebP) for SmolVLM Vision VLM">&#x1F4F7; Img</button>
+          <button class="btn" id="btn-vis-sample" style="padding:7px 9px;font-size:11.5px;display:none;" title="Attach a crisp 512x512 test image (red square on blue sky) for instant VLM testing">Sample Img</button>
+          <input id="chat-input" type="text" placeholder="Ask anything, chat with files/PDFs, or attach an image for SmolVLM..." style="flex:1;min-width:180px;font-family:var(--sans);" disabled />
           <button class="btn primary" id="btn-chat-send" disabled>Send</button>
           <button class="btn danger" id="btn-chat-stop" style="display:none;">Stop</button>
         </div>
@@ -452,8 +473,14 @@
   let lastRagCitations = [];
   let ragChunks = [];
   let ragDocNames = [];
+  const ragDocTextMap = new Map();
+  let ragEmbedDim = 0;
+  let activeVisionLoaded = false;
+  let pendingVision = null; // { name, width, height, rgbBytes, dataUrl }
   let embedReqSeq = 1;
   const embedPending = new Map();
+  let agentReqSeq = 1;
+  const agentPending = new Map();
   let codeBlockSeq = 1;
   const codeBlockStore = new Map();
   const te = new TextEncoder();
@@ -608,25 +635,62 @@
   function updateRagUi() {
     const pills = $('rag-pills');
     const clearBtn = $('btn-rag-clear');
+    const saveBtn = $('btn-rag-save-vault');
     if (!ragChunks.length) {
       pills.style.display = 'none';
       pills.innerHTML = '';
       clearBtn.style.display = 'none';
-      $('rag-status').textContent = '(100% Local RAG · drop .txt/.md/.rs/.py/.json)';
+      if (saveBtn) saveBtn.style.display = 'none';
+      $('rag-status').textContent = '(100% Local · drop files, folders, .pdf, or .tchain vault)';
       return;
     }
     pills.style.display = 'flex';
     clearBtn.style.display = 'inline-block';
+    if (saveBtn) saveBtn.style.display = 'inline-block';
     const counts = new Map();
     for (const c of ragChunks) counts.set(c.source, (counts.get(c.source) || 0) + 1);
     pills.innerHTML = '';
     for (const [name, cnt] of counts.entries()) {
       const span = document.createElement('span');
       span.className = 'rag-doc-pill';
-      span.textContent = `${name} (${cnt} chunks)`;
+      span.textContent = `${name} (${cnt})`;
       pills.appendChild(span);
     }
-    $('rag-status').textContent = `(${ragChunks.length} chunks indexed locally — dense GPU/WASM + lexical hybrid)`;
+    $('rag-status').textContent = `(${ragChunks.length} chunks · ${counts.size} file(s) indexed locally — batched dense + lexical)`;
+  }
+
+  function extractPdfTextViaWasm(u8) {
+    if (!wasm || !wasm.wasm_extract_pdf_text) return '';
+    const ptr = wasm.wasm_alloc(u8.byteLength || 1);
+    try {
+      new Uint8Array(wasm.memory.buffer, ptr, u8.byteLength).set(u8);
+      wasm.wasm_extract_pdf_text(ptr, u8.byteLength);
+      const res = readResultJson();
+      return res.ok ? (res.text || '') : '';
+    } finally {
+      wasm.wasm_free(ptr, u8.byteLength || 1);
+    }
+  }
+
+  async function readUploadedFilesToDocs(fileList) {
+    const docs = [];
+    const skipExt = /\.(png|jpg|jpeg|gif|webp|wasm|exe|gguf|tchain|zip|tar|gz|bin|ico|mp4|mp3|pdf\.bak)$/i;
+    for (const f of Array.from(fileList || []).slice(0, 24)) {
+      const rel = f.webkitRelativePath || f.name;
+      if (/(\/|^)(\.git|node_modules|target|dist)\//i.test(rel)) continue;
+      if (/\.pdf$/i.test(f.name)) {
+        const u8 = new Uint8Array(await f.arrayBuffer());
+        const txt = extractPdfTextViaWasm(u8);
+        if (txt.trim()) docs.push({ name: rel, text: txt });
+        continue;
+      }
+      if (skipExt.test(f.name) || f.size > 1048576 || f.size === 0) continue;
+      const txt = await f.text();
+      if (txt && !txt.slice(0, 256).includes('\u0000')) {
+        docs.push({ name: rel, text: txt });
+      }
+    }
+    return docs;
   }
 
   async function indexRagDocuments(docs) {
@@ -636,15 +700,18 @@
     }
     const newChunks = [];
     for (const d of docs) {
+      ragDocTextMap.set(d.name, d.text);
       newChunks.push(...chunkDocument(d.name, d.text));
     }
     if (!newChunks.length) return;
-    $('rag-status').textContent = `(Embedding ${newChunks.length} chunks locally...)`;
+    $('rag-status').textContent = `(Embedding ${newChunks.length} chunks on batched GPU/WASM...)`;
     $('btn-rag-add').disabled = true;
+    $('btn-rag-folder').disabled = true;
     $('btn-rag-sample').disabled = true;
     try {
       const t0 = performance.now();
       const res = await embedBatchViaWorker(newChunks.map((c) => c.text));
+      ragEmbedDim = res.dim || ragEmbedDim;
       for (let i = 0; i < newChunks.length; i++) {
         newChunks[i].vec = res.vectors[i] || [];
       }
@@ -652,14 +719,264 @@
       for (const d of docs) if (!ragDocNames.includes(d.name)) ragDocNames.push(d.name);
       updateRagUi();
       const ms = performance.now() - t0;
-      const bLabel = res.backend === 'webgpu' ? 'WebGPU' : 'WASM';
-      appendMsg('sys', `Indexed ${newChunks.length} chunk(s) from ${docs.map((d) => d.name).join(', ')} (${res.dim}-dim ${bLabel} embeddings in ${ms.toFixed(0)} ms). Ask questions about your files!`);
+      const bLabel = res.backend === 'webgpu' ? 'Batched WebGPU' : 'WASM';
+      appendMsg('sys', `Indexed ${newChunks.length} chunk(s) from ${docs.length} file(s) (${res.dim}-dim ${bLabel} embeddings in ${ms.toFixed(0)} ms).`);
     } catch (err) {
       appendMsg('sys', 'RAG embedding error: ' + err.message);
       updateRagUi();
     } finally {
       $('btn-rag-add').disabled = !modelLoaded;
+      $('btn-rag-folder').disabled = !modelLoaded;
       $('btn-rag-sample').disabled = !modelLoaded;
+    }
+  }
+
+  function safeEvalCalcJs(expr) {
+    const s = String(expr || '').trim();
+    const toks = [];
+    let i = 0;
+    while (i < s.length) {
+      const c = s[i];
+      if (/\s/.test(c)) { i++; continue; }
+      if ('+-*/^()'.includes(c)) { toks.push(c); i++; continue; }
+      if (/[0-9.]/.test(c)) {
+        let j = i;
+        while (j < s.length && /[0-9.]/.test(s[j])) j++;
+        const n = Number(s.slice(i, j));
+        if (!Number.isFinite(n)) throw new Error('bad number');
+        toks.push(n);
+        i = j;
+        continue;
+      }
+      throw new Error(`unexpected char '${c}'`);
+    }
+    let p = 0;
+    const parseExpr = () => {
+      let v = parseTerm();
+      while (toks[p] === '+' || toks[p] === '-') {
+        const op = toks[p++];
+        const r = parseTerm();
+        v = op === '+' ? v + r : v - r;
+      }
+      return v;
+    };
+    const parseTerm = () => {
+      let v = parsePow();
+      while (toks[p] === '*' || toks[p] === '/') {
+        const op = toks[p++];
+        const r = parsePow();
+        if (op === '/' && Math.abs(r) < 1e-15) throw new Error('division by zero');
+        v = op === '*' ? v * r : v / r;
+      }
+      return v;
+    };
+    const parsePow = () => {
+      const b = parseUnary();
+      if (toks[p] === '^') { p++; return Math.pow(b, parsePow()); }
+      return b;
+    };
+    const parseUnary = () => {
+      if (toks[p] === '+') { p++; return parseUnary(); }
+      if (toks[p] === '-') { p++; return -parseUnary(); }
+      if (typeof toks[p] === 'number') return toks[p++];
+      if (toks[p] === '(') {
+        p++;
+        const v = parseExpr();
+        if (toks[p] !== ')') throw new Error('missing )');
+        p++;
+        return v;
+      }
+      throw new Error('bad expression');
+    };
+    const val = parseExpr();
+    if (p !== toks.length) throw new Error('trailing tokens');
+    return val;
+  }
+
+  function executeBrowserAgentTool(name, args) {
+    args = args || {};
+    if (name === 'calc') {
+      const expr = String(args.expression || '');
+      const val = safeEvalCalcJs(expr);
+      return `${expr} = ${Number.isInteger(val) ? val : val.toFixed(6)}`;
+    }
+    if (name === 'list_files') {
+      const names = Array.from(ragDocTextMap.keys());
+      return names.length ? names.join('\n') : '(no files uploaded in Tab 1 yet)';
+    }
+    if (name === 'read_file') {
+      const target = String(args.path || '');
+      const txt = ragDocTextMap.get(target) || Array.from(ragDocTextMap.entries()).find(([k]) => k.endsWith(target))?.[1];
+      if (!txt) return `File not found: ${target}`;
+      const lines = txt.split('\n');
+      const s = Math.max(1, Number(args.start_line) || 1);
+      const e = Math.min(lines.length, Math.max(s, Number(args.end_line) || s + 40));
+      return lines.slice(s - 1, e).map((l, idx) => `${s + idx}: ${l}`).join('\n');
+    }
+    if (name === 'search_text') {
+      const q = String(args.query || '').toLowerCase();
+      const collapsed = q.replace(/\s+/g, '');
+      const hits = [];
+      for (const [fname, txt] of ragDocTextMap.entries()) {
+        const lines = txt.split('\n');
+        for (let idx = 0; idx < lines.length; idx++) {
+          const low = lines[idx].toLowerCase();
+          if (low.includes(q) || (collapsed.length >= 4 && low.includes(collapsed))) {
+            hits.push(`${fname}:${idx + 1}: ${lines[idx].trim().slice(0, 120)}`);
+            if (hits.length >= 15) break;
+          }
+        }
+      }
+      return hits.length ? hits.join('\n') : `No matches for '${args.query}'`;
+    }
+    if (name === 'verify_tchain') {
+      if (!wasm || !activeChainBytes) return 'No active .tchain in memory yet (mine or sign a receipt first).';
+      const ptr = wasm.wasm_alloc(activeChainBytes.byteLength);
+      try {
+        new Uint8Array(wasm.memory.buffer, ptr, activeChainBytes.byteLength).set(activeChainBytes);
+        wasm.wasm_chain_inspect_verify(ptr, activeChainBytes.byteLength);
+        const r = readResultJson();
+        return `valid=${r.valid} blocks=${r.block_count} models=${r.model_count} receipts=${r.receipt_count} signed_receipts=${r.signed_receipts} tip=${(r.tip_hash || '').slice(0, 16)}`;
+      } finally {
+        wasm.wasm_free(ptr, activeChainBytes.byteLength);
+      }
+    }
+    return `Unknown tool: ${name}`;
+  }
+
+  function requestAgentStep(system, history, user, maxTokens = 96) {
+    return new Promise((resolve, reject) => {
+      const reqId = agentReqSeq++;
+      agentPending.set(reqId, { resolve, reject });
+      worker.postMessage({ type: 'agent_step', reqId, system, history, user, maxTokens });
+    });
+  }
+
+  function extractJsonToolCall(text) {
+    const s = String(text || '');
+    const lb = s.indexOf('{');
+    const rb = s.lastIndexOf('}');
+    if (lb >= 0 && rb > lb) {
+      try {
+        const obj = JSON.parse(s.slice(lb, rb + 1));
+        if (obj && typeof obj.name === 'string') return obj;
+      } catch (_) {}
+    }
+    // Fallback for ultra-compact 135M models that emit function-call style `calc("(42 * 17) + 19")`
+    const mCalc = s.match(/\bcalc\s*\(\s*["'`]?([0-9+\-*/^().\s]+)["'`]?\s*\)/i);
+    if (mCalc) return { name: 'calc', arguments: { expression: mCalc[1].trim() } };
+    const mSearch = s.match(/\bsearch_text\s*\(\s*["'`]([^"'`]+)["'`]\s*\)/i);
+    if (mSearch) return { name: 'search_text', arguments: { query: mSearch[1].trim() } };
+    const mRead = s.match(/\bread_file\s*\(\s*["'`]([^"'`]+)["'`]\s*\)/i);
+    if (mRead) return { name: 'read_file', arguments: { path: mRead[1].trim() } };
+    if (/\blist_files\s*\(/i.test(s)) return { name: 'list_files', arguments: {} };
+    if (/\bverify_tchain\s*\(/i.test(s)) return { name: 'verify_tchain', arguments: {} };
+    return null;
+  }
+
+  async function runBrowserAgent(prompt) {
+    lastUserPrompt = prompt;
+    appendMsg('user', prompt);
+    $('btn-chat-send').disabled = true;
+    $('btn-load-preset').disabled = true;
+
+    const msgEl = appendMsg('assistant', '🤖 Thinking...');
+    const bodyEl = msgEl._bodyEl;
+    bodyEl.innerHTML = '';
+    const stepsWrap = document.createElement('div');
+    bodyEl.appendChild(stepsWrap);
+    const ansWrap = document.createElement('div');
+    bodyEl.appendChild(ansWrap);
+
+    const sys = [
+      'You are an in-browser autonomous agent.',
+      'Available tools (reply ONLY with valid JSON {"name":"<tool>","arguments":{...}}):',
+      '- calc({"expression":"(42 * 17) + 19"}): Exact arithmetic calculator.',
+      '- list_files({}): List uploaded Tab 1 files.',
+      '- read_file({"path":"name"}): Read lines from an uploaded file.',
+      '- search_text({"query":"term"}): Search uploaded files.',
+      '- verify_tchain({}): Verify the active Ed25519 .tchain ledger.',
+      '- final_answer({"answer":"..."}): Deliver the final verified answer.',
+    ].join('\n');
+
+    const aHist = [];
+    const seen = new Set();
+    let curUser = prompt;
+    let finalText = '';
+    let totalTok = 0;
+    let lastTps = 0;
+    let lastBackend = 'webgpu';
+
+    try {
+      for (let step = 1; step <= 3; step++) {
+        $('chat-telemetry').textContent = `[Agent] Step ${step}/3...`;
+        const res = await requestAgentStep(sys, aHist, curUser, 96);
+        totalTok += res.generated || 0;
+        lastTps = res.decodeTps || lastTps;
+        lastBackend = res.backend || lastBackend;
+        const call = extractJsonToolCall(res.text || '');
+        if (!call) {
+          finalText = res.text || '';
+          break;
+        }
+        if (call.name === 'final_answer') {
+          finalText = String((call.arguments && call.arguments.answer) || res.text);
+          break;
+        }
+        const sig = `${call.name}:${JSON.stringify(call.arguments || {})}`;
+        if (seen.has(sig)) break;
+        seen.add(sig);
+
+        let toolOut = '';
+        try {
+          toolOut = executeBrowserAgentTool(call.name, call.arguments);
+        } catch (err) {
+          toolOut = 'ERROR: ' + err.message;
+        }
+        const card = document.createElement('div');
+        card.className = 'agent-step';
+        card.textContent = `🤖 [Step ${step}] ${call.name}(${JSON.stringify(call.arguments || {})})\n→ ${toolOut}`;
+        stepsWrap.appendChild(card);
+        $('chat-box').scrollTop = $('chat-box').scrollHeight;
+
+        aHist.push([curUser, res.text]);
+        curUser = `[Tool result (${call.name})]:\n${toolOut}\n\nNow call final_answer({"answer":"..."}) with the concise verified answer.`;
+      }
+      if (!finalText) {
+        const synth = await requestAgentStep(
+          'Summarize the exact verified answer concisely in 1-2 sentences based strictly on the tool result.',
+          aHist,
+          `${curUser}\nProvide ONLY the concise verified final answer.`,
+          96
+        );
+        totalTok += synth.generated || 0;
+        lastTps = synth.decodeTps || lastTps;
+        finalText = synth.text || '(done)';
+      }
+      ansWrap.innerHTML = renderMarkdown(finalText);
+      const foot = document.createElement('div');
+      foot.className = 'msg-foot';
+      const st = document.createElement('span');
+      st.textContent = `Agent (${lastBackend === 'webgpu' ? 'WebGPU' : 'WASM'}) · ${totalTok} tok · ${lastTps.toFixed(1)} tok/s`;
+      foot.appendChild(st);
+      if ($('auto-sign-chain') && $('auto-sign-chain').checked && wasm) {
+        const rep = signReplyIntoChain(activeModelIdStr, prompt, finalText, 32, Math.max(1, totalTok));
+        const rcpt = rep && rep.receipts && rep.receipts.length ? rep.receipts[rep.receipts.length - 1] : null;
+        if (rcpt && rep.valid) {
+          const badge = document.createElement('span');
+          badge.className = 'rcpt-badge';
+          badge.textContent = `⛓ #${rcpt.height} · out=${rcpt.output_sha256.slice(0, 10)}.. ✓Ed25519`;
+          foot.appendChild(badge);
+        }
+      }
+      msgEl.appendChild(foot);
+      $('chat-telemetry').textContent = `[Agent] Completed (${totalTok} tok, ${lastTps.toFixed(1)} tok/s)`;
+    } catch (err) {
+      ansWrap.textContent = 'Agent error: ' + err.message;
+    } finally {
+      $('btn-chat-send').disabled = false;
+      $('btn-load-preset').disabled = false;
+      $('chat-box').scrollTop = $('chat-box').scrollHeight;
     }
   }
 
@@ -782,6 +1099,12 @@
           embedPending.delete(m.reqId);
           pending.resolve(m);
         }
+      } else if (m.type === 'agent_step_result') {
+        const pending = agentPending.get(m.reqId);
+        if (pending) {
+          agentPending.delete(m.reqId);
+          pending.resolve(m);
+        }
       } else if (m.type === 'loaded') {
         $('prog-wrap').style.display = 'none';
         $('btn-load-preset').disabled = false;
@@ -789,19 +1112,28 @@
         $('btn-load-hf').disabled = false;
         $('btn-chain-embed-active').disabled = false;
         $('btn-rag-add').disabled = false;
+        $('btn-rag-folder').disabled = false;
         $('btn-rag-sample').disabled = false;
+        $('btn-rag-load-vault').disabled = false;
         modelLoaded = true;
         activeModelIsDemo = (m.id === 'demo-tq1');
         activeModelIdStr = m.id || m.label || 'browser-model';
+        activeVisionLoaded = !!(m.vision && m.vision.ok);
+        pendingVision = null;
+        $('vis-preview').style.display = 'none';
+        $('btn-vis-add').disabled = !activeVisionLoaded;
+        $('btn-vis-sample').style.display = activeVisionLoaded ? 'inline-block' : 'none';
         chatHistory = [];
         ragChunks = [];
         ragDocNames = [];
+        ragDocTextMap.clear();
         updateRagUi();
         updateCacheLabel(m.cachedKeys);
         showGgufSummary(m.model.summary, m.model);
         const isGpu = m.backend === 'webgpu';
         const qTag = m.quantLabel || 'Q4_32';
-        const backendBadge = isGpu ? `WebGPU ${qTag}` : 'WASM simd128';
+        const visTag = activeVisionLoaded ? ' + SigLIP Vision' : '';
+        const backendBadge = isGpu ? `WebGPU ${qTag}${visTag}` : `WASM simd128${visTag}`;
         $('active-model-pill').textContent = `· ${m.label} [${backendBadge}]`;
         $('chat-input').disabled = false;
         $('btn-chat-send').disabled = false;
@@ -811,7 +1143,8 @@
           ? `${(m.vramBytes / 1048576).toFixed(1)} MB GPU VRAM (${qTag}), F32 KV`
           : `${((m.model.tmac_kb + m.model.emb_kb) / 1024).toFixed(1)} MB WASM RAM, Q8 KV`;
         const fbNote = m.fallbackReason ? ` (WebGPU fallback: ${m.fallbackReason})` : '';
-        appendMsg('sys', `Ready [${backendBadge}]: ${m.label} (${srcTag}, loaded in ${(m.loadMs / 1000).toFixed(2)} s, ${memSummary})${fbNote}.`);
+        const vNote = activeVisionLoaded ? ` · mmproj loaded (${m.vision.image_size}×${m.vision.image_size} -> 64 visual tokens)` : '';
+        appendMsg('sys', `Ready [${backendBadge}]: ${m.label} (${srcTag}, loaded in ${(m.loadMs / 1000).toFixed(2)} s, ${memSummary})${vNote}${fbNote}.`);
       } else if (m.type === 'chain_embedded') {
         activeChainBytes = new Uint8Array(m.chainBytes);
         mainChainSynced = false;
@@ -899,13 +1232,17 @@
       } else if (m.type === 'error') {
         for (const [, p] of embedPending.entries()) p.reject(new Error(m.error));
         embedPending.clear();
+        for (const [, p] of agentPending.entries()) p.reject(new Error(m.error));
+        agentPending.clear();
         $('prog-wrap').style.display = 'none';
         $('btn-load-preset').disabled = false;
         $('btn-load-demo').disabled = false;
         $('btn-load-hf').disabled = false;
         $('btn-chain-embed-active').disabled = !modelLoaded;
         $('btn-rag-add').disabled = !modelLoaded;
+        $('btn-rag-folder').disabled = !modelLoaded;
         $('btn-rag-sample').disabled = !modelLoaded;
+        $('btn-rag-load-vault').disabled = !modelLoaded;
         $('btn-chat-send').disabled = !modelLoaded;
         $('btn-chat-stop').style.display = 'none';
         appendMsg('sys', 'Error: ' + m.error);
@@ -945,14 +1282,82 @@
 
   $('btn-rag-add').addEventListener('click', () => $('rag-file-input').click());
   $('rag-file-input').addEventListener('change', async (e) => {
-    const files = Array.from(e.target.files || []);
+    const docs = await readUploadedFilesToDocs(e.target.files);
     e.target.value = '';
-    if (!files.length) return;
-    const docs = [];
-    for (const f of files.slice(0, 8)) {
-      docs.push({ name: f.name, text: await f.text() });
+    if (docs.length) await indexRagDocuments(docs);
+  });
+  $('btn-rag-folder').addEventListener('click', () => $('rag-folder-input').click());
+  $('rag-folder-input').addEventListener('change', async (e) => {
+    const docs = await readUploadedFilesToDocs(e.target.files);
+    e.target.value = '';
+    if (docs.length) await indexRagDocuments(docs);
+  });
+  $('btn-rag-save-vault').addEventListener('click', () => {
+    if (!wasm || !ragChunks.length) return;
+    const payloadObj = {
+      vault_id: `browser-vault-${ragDocNames.length}docs`,
+      model_id: activeModelIdStr || 'browser-model',
+      dim: ragEmbedDim || (ragChunks[0].vec ? ragChunks[0].vec.length : 0),
+      chunks: ragChunks.map((c) => ({
+        source: c.source,
+        start_line: 1,
+        end_line: 1,
+        text: c.text,
+        vec: c.vec || [],
+      })),
+    };
+    const u8 = te.encode(JSON.stringify(payloadObj));
+    const ptr = wasm.wasm_alloc(u8.byteLength);
+    let rep;
+    try {
+      new Uint8Array(wasm.memory.buffer, ptr, u8.byteLength).set(u8);
+      wasm.wasm_chain_save_rag_vault(ptr, u8.byteLength);
+      rep = readResultJson();
+      const cp = wasm.wasm_chain_bytes_ptr();
+      const cl = wasm.wasm_chain_bytes_len();
+      if (cl > 0) {
+        activeChainBytes = new Uint8Array(wasm.memory.buffer, cp, cl).slice();
+        mainChainSynced = true;
+        ['btn-chain-tamper', 'btn-chain-dl'].forEach((id) => { $(id).disabled = !rep.valid; });
+        renderChainReport(rep, `Saved Ed25519 .tchain RAG Vault (${ragChunks.length} chunks)`);
+        const blob = new Blob([activeChainBytes], { type: 'application/octet-stream' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = 'bitnet-tryte-rag-vault.tchain';
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+        appendMsg('sys', `⛓ Saved Ed25519-signed .tchain RAG Vault (${ragChunks.length} chunks, ${(cl / 1024).toFixed(1)} KB, valid=${rep.valid}).`);
+      }
+    } finally {
+      wasm.wasm_free(ptr, u8.byteLength);
     }
-    await indexRagDocuments(docs);
+  });
+  $('btn-rag-load-vault').addEventListener('click', () => $('rag-vault-input').click());
+  $('rag-vault-input').addEventListener('change', async (e) => {
+    const f = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (!f || !wasm) return;
+    const buf = new Uint8Array(await f.arrayBuffer());
+    const ptr = wasm.wasm_alloc(buf.byteLength);
+    try {
+      new Uint8Array(wasm.memory.buffer, ptr, buf.byteLength).set(buf);
+      wasm.wasm_chain_load_rag_vault(ptr, buf.byteLength);
+      const r = readResultJson();
+      if (!r.valid) {
+        appendMsg('sys', 'RAG Vault verification failed: ' + (r.error || 'invalid chain'));
+        return;
+      }
+      ragChunks = (r.chunks || []).map((c, idx) => {
+        ragDocTextMap.set(c.source, (ragDocTextMap.get(c.source) || '') + '\n' + c.text);
+        return { source: c.source, chunkId: `${c.source}#${idx + 1}`, text: c.text, vec: c.vec || [] };
+      });
+      ragEmbedDim = r.dim || 0;
+      ragDocNames = Array.from(new Set(ragChunks.map((c) => c.source)));
+      updateRagUi();
+      appendMsg('sys', `⛓ Loaded verified .tchain RAG Vault '${r.vault_id}' (${r.chunk_count} chunks, ${r.dim}-dim, Ed25519=${r.signed}, 0 ms re-indexing)!`);
+    } finally {
+      wasm.wasm_free(ptr, buf.byteLength);
+    }
   });
   $('btn-rag-sample').addEventListener('click', async () => {
     const sampleDoc = {
@@ -976,6 +1381,7 @@
   $('btn-rag-clear').addEventListener('click', () => {
     ragChunks = [];
     ragDocNames = [];
+    ragDocTextMap.clear();
     updateRagUi();
     appendMsg('sys', 'Cleared local RAG document index.');
   });
@@ -985,18 +1391,104 @@
   ragBar.addEventListener('drop', async (e) => {
     e.preventDefault();
     ragBar.style.borderColor = 'var(--border)';
-    const files = Array.from(e.dataTransfer.files || []);
-    if (!files.length) return;
-    const docs = [];
-    for (const f of files.slice(0, 8)) docs.push({ name: f.name, text: await f.text() });
-    await indexRagDocuments(docs);
+    const docs = await readUploadedFilesToDocs(e.dataTransfer.files);
+    if (docs.length) await indexRagDocuments(docs);
+  });
+
+  // Multimodal Vision Image Attachment (canvas RGBA -> RGB512 for SmolVLM mmproj!)
+  function attachCanvasAsVisionImage(canvas, name) {
+    const ctx = canvas.getContext('2d');
+    const rgba = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+    const rgb = new Uint8Array(canvas.width * canvas.height * 3);
+    for (let i = 0, j = 0; i < rgba.length; i += 4, j += 3) {
+      rgb[j] = rgba[i];
+      rgb[j + 1] = rgba[i + 1];
+      rgb[j + 2] = rgba[i + 2];
+    }
+    const dataUrl = canvas.toDataURL('image/png');
+    pendingVision = { name, width: canvas.width, height: canvas.height, rgbBytes: rgb, dataUrl };
+    $('vis-thumb').src = dataUrl;
+    $('vis-label').textContent = `📷 ${name} (${canvas.width}×${canvas.height}) attached — ask SmolVLM anything about it!`;
+    $('vis-preview').style.display = 'flex';
+  }
+  $('btn-vis-add').addEventListener('click', () => $('vis-file-input').click());
+  $('vis-file-input').addEventListener('change', (e) => {
+    const f = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (!f) return;
+    const img = new Image();
+    img.onload = () => {
+      const cv = document.createElement('canvas');
+      cv.width = 512; cv.height = 512;
+      cv.getContext('2d').drawImage(img, 0, 0, 512, 512);
+      attachCanvasAsVisionImage(cv, f.name);
+      URL.revokeObjectURL(img.src);
+    };
+    img.src = URL.createObjectURL(f);
+  });
+  $('btn-vis-sample').addEventListener('click', () => {
+    const cv = document.createElement('canvas');
+    cv.width = 512; cv.height = 512;
+    const ctx = cv.getContext('2d');
+    // Crisp high-contrast daylight scene: blue sky, green grass, bright yellow sun, red house!
+    ctx.fillStyle = '#38bdf8'; ctx.fillRect(0, 0, 512, 340);
+    ctx.fillStyle = '#22c55e'; ctx.fillRect(0, 340, 512, 172);
+    ctx.fillStyle = '#facc15'; ctx.beginPath(); ctx.arc(410, 95, 52, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#ef4444'; ctx.fillRect(150, 230, 190, 145);
+    ctx.fillStyle = '#7c2d12'; ctx.beginPath(); ctx.moveTo(130, 230); ctx.lineTo(245, 130); ctx.lineTo(360, 230); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#fde047'; ctx.fillRect(225, 305, 42, 70);
+    attachCanvasAsVisionImage(cv, 'sample-house-scene.png');
+    if (!$('chat-input').value) $('chat-input').value = 'Describe the objects and colors in this image in one sentence.';
+  });
+  $('btn-vis-clear').addEventListener('click', () => {
+    pendingVision = null;
+    $('vis-preview').style.display = 'none';
   });
 
   async function sendChat() {
     const prompt = $('chat-input').value.trim();
     if (!prompt || !modelLoaded) return;
-    lastUserPrompt = prompt;
     $('chat-input').value = '';
+
+    // 1. In-Browser Autonomous Agent Mode
+    if ($('agent-mode-toggle') && $('agent-mode-toggle').checked && !pendingVision) {
+      await runBrowserAgent(prompt);
+      return;
+    }
+
+    // 2. Multimodal Vision Chat (SmolVLM-256M + SigLIP mmproj)
+    if (pendingVision && activeVisionLoaded) {
+      const vis = pendingVision;
+      pendingVision = null;
+      $('vis-preview').style.display = 'none';
+      lastUserPrompt = `[Image: ${vis.name}] ${prompt}`;
+      const uDiv = appendMsg('user', prompt);
+      const thumb = document.createElement('img');
+      thumb.src = vis.dataUrl;
+      thumb.style.cssText = 'display:block;max-width:160px;border-radius:8px;margin-top:6px;border:1px solid var(--border);';
+      uDiv.appendChild(thumb);
+      $('btn-chat-send').disabled = true;
+      $('btn-load-preset').disabled = true;
+      $('btn-chat-stop').style.display = 'inline-block';
+      $('chat-telemetry').textContent = 'Encoding image via SigLIP mmproj (512×512 -> 64 visual tokens)...';
+      activeAssistantText = '';
+      activeAssistantEl = appendMsg('assistant', '...');
+      activeAssistantBodyEl = activeAssistantEl._bodyEl;
+      const copyBuf = vis.rgbBytes.slice().buffer;
+      worker.postMessage({
+        type: 'vision_chat',
+        rgbBytes: copyBuf,
+        width: vis.width,
+        height: vis.height,
+        user: prompt,
+        maxTokens: parseInt($('chat-max').value, 10) || 96,
+        temp: parseFloat($('chat-temp').value) || 0.0,
+        seed: 42,
+      }, [copyBuf]);
+      return;
+    }
+
+    lastUserPrompt = prompt;
     appendMsg('user', prompt);
     $('btn-chat-send').disabled = true;
     $('btn-load-preset').disabled = true;
