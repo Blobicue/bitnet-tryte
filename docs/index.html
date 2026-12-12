@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>bitnet-tryte — Zero-Dependency Browser LLM (WASM simd128 + WebGPU)</title>
+<title>bitnet-tryte v0.18.0 — Zero-Dep 1.58-Bit BitNet, Multimodal Vision &amp; Whisper Voice Studio</title>
 <style>
   :root {
     --bg: #080b11;
@@ -168,8 +168,8 @@
       <div class="brand">
         <div class="logo">{-1}</div>
         <div>
-          <h1>bitnet-tryte <span id="ver" style="color:var(--cyan);font-family:var(--mono);font-size:15px;">v0.17.0</span></h1>
-          <div class="subtitle">Zero-Dependency Pure-Rust 1.58-Bit BitNet, WebGPU Sparse MoE, Multimodal Vision (<code>SmolVLM</code>) &amp; 105-Model Hub &middot; PDF/Folder RAG + Agent + <code>.tchain</code> Vaults</div>
+          <h1>bitnet-tryte <span id="ver" style="color:var(--cyan);font-family:var(--mono);font-size:15px;">v0.18.0</span></h1>
+          <div class="subtitle">Zero-Dependency Pure-Rust 1.58-Bit BitNet, WebGPU Sparse MoE, Multimodal Vision (<code>SmolVLM</code>), Whisper Voice STT/TTS &amp; 105-Model Hub &middot; Speculative Decoding + MCP + <code>.tchain</code> Vaults</div>
         </div>
       </div>
       <div class="links">
@@ -327,14 +327,30 @@
           <span id="vis-label" style="flex:1;">Image attached</span>
           <button class="btn" id="btn-vis-clear" style="padding:3px 8px;font-size:11px;">Remove</button>
         </div>
+        <div id="cam-panel" style="display:none;align-items:center;gap:10px;padding:8px 10px;margin-bottom:8px;border-radius:10px;background:rgba(56,189,248,0.08);border:1px solid rgba(56,189,248,0.4);">
+          <video id="cam-video" autoplay playsinline muted style="width:128px;height:96px;object-fit:cover;border-radius:8px;border:1px solid var(--border);background:#000;"></video>
+          <div style="flex:1;font-size:12px;color:#cbd5e1;">
+            <div style="font-weight:600;color:var(--cyan);margin-bottom:4px;">Live Webcam Snapshot (512&times;512)</div>
+            <div style="font-size:11px;color:var(--muted);">Frames stay 100% local inside your browser tab &rarr; SigLIP + SmolVLM.</div>
+          </div>
+          <button class="btn primary" id="btn-cam-snap" style="padding:6px 10px;font-size:12px;">&#x1F4F8; Capture</button>
+          <button class="btn" id="btn-cam-close" style="padding:6px 10px;font-size:12px;">Close</button>
+        </div>
         <div class="chat-box" id="chat-box">
-          <div class="msg sys">Load SmolVLM-256M (Vision VLM), SmolLM2-135M (105 MB), or IBM Granite-3.1-1B-A400M Sparse MoE (489 MB) for batched WebGPU chat, Vision, PDF/Folder RAG, .tchain Knowledge Vaults &amp; Autonomous Agent Mode.</div>
+          <div class="msg sys">Load SmolVLM-256M (Vision VLM), SmolLM2-135M (105 MB), or IBM Granite-3.1-1B-A400M Sparse MoE (489 MB) for batched WebGPU chat, Webcam Vision, Whisper Voice STT/TTS, PDF/Folder RAG &amp; .tchain Knowledge Vaults.</div>
         </div>
         <div class="row" style="margin-bottom:4px;">
           <input type="file" id="vis-file-input" accept="image/*" style="display:none;" />
+          <input type="file" id="voice-wav-input" accept=".wav,audio/wav" style="display:none;" />
           <button class="btn" id="btn-vis-add" style="padding:7px 9px;font-size:12px;" disabled title="Attach an image (PNG/JPEG/WebP) for SmolVLM Vision VLM">&#x1F4F7; Img</button>
-          <button class="btn" id="btn-vis-sample" style="padding:7px 9px;font-size:11.5px;display:none;" title="Attach a crisp 512x512 test image (red square on blue sky) for instant VLM testing">Sample Img</button>
-          <input id="chat-input" type="text" placeholder="Ask anything, chat with files/PDFs, or attach an image for SmolVLM..." style="flex:1;min-width:180px;font-family:var(--sans);" disabled />
+          <button class="btn" id="btn-vis-cam" style="padding:7px 9px;font-size:12px;" disabled title="Capture a live webcam frame locally for SmolVLM Vision">&#x1F3A5; Cam</button>
+          <button class="btn" id="btn-vis-sample" style="padding:7px 9px;font-size:11.5px;display:none;" title="Attach a crisp 512x512 test image for instant VLM testing">Sample Img</button>
+          <button class="btn" id="btn-voice-mic" style="padding:7px 9px;font-size:12px;" disabled title="Record speech via microphone and transcribe 100% locally with Whisper-Tiny (43 MB WASM)">&#x1F3A4; Voice</button>
+          <button class="btn" id="btn-voice-wav" style="padding:7px 9px;font-size:12px;" disabled title="Transcribe any local .wav audio file with zero-crate Whisper-Tiny in WASM">&#x1F3B5; WAV</button>
+          <label style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:var(--muted);cursor:pointer;padding:0 4px;" title="Speak assistant replies aloud using browser SpeechSynthesis">
+            <input type="checkbox" id="tts-mode-toggle" /> &#x1F50A; TTS
+          </label>
+          <input id="chat-input" type="text" placeholder="Ask anything, speak via Whisper Voice, or snap a webcam photo for SmolVLM..." style="flex:1;min-width:160px;font-family:var(--sans);" disabled />
           <button class="btn primary" id="btn-chat-send" disabled>Send</button>
           <button class="btn danger" id="btn-chat-stop" style="display:none;">Stop</button>
         </div>
@@ -1070,8 +1086,29 @@
         $('btn-load-preset').disabled = false;
         $('btn-load-demo').disabled = false;
         $('btn-load-hf').disabled = false;
+        $('btn-voice-mic').disabled = false;
+        $('btn-voice-wav').disabled = false;
         if (m.webgpu && m.webgpu.available) {
           $('gpu-status').textContent = `Full-Model WGSL Ready (${m.webgpu.adapterName || 'GPU'})`;
+        }
+      } else if (m.type === 'whisper_ready') {
+        $('prog-wrap').style.display = 'none';
+        if (m.cachedKeys) updateCacheLabel(m.cachedKeys);
+        const src = m.fromCache ? 'from IndexedDB cache' : 'downloaded + cached (43.5 MB)';
+        appendMsg('sys', `🎤 Whisper-Tiny.en (Q8_0) ready ${src} — 100% local WASM Speech-to-Text.`);
+      } else if (m.type === 'whisper_result') {
+        $('prog-wrap').style.display = 'none';
+        $('btn-voice-mic').disabled = false;
+        $('btn-voice-wav').disabled = false;
+        const txt = (m.text || '').trim();
+        const rtf = m.audioSec > 0 ? (m.audioSec / Math.max(m.elapsedMs / 1000, 1e-6)).toFixed(2) : '0.00';
+        $('chat-telemetry').textContent = `[Whisper-Tiny WASM] Transcribed ${m.audioSec.toFixed(2)}s audio in ${(m.elapsedMs / 1000).toFixed(2)}s (${rtf}× realtime, ${m.tokens} tok)`;
+        if (txt) {
+          appendMsg('sys', `🎤 Whisper transcript: "${txt}"`);
+          $('chat-input').value = txt;
+          if (modelLoaded) sendChat();
+        } else {
+          appendMsg('sys', '🎤 Whisper detected silence / no speech.');
         }
       } else if (m.type === 'progress') {
         $('prog-wrap').style.display = 'block';
@@ -1122,6 +1159,7 @@
         pendingVision = null;
         $('vis-preview').style.display = 'none';
         $('btn-vis-add').disabled = !activeVisionLoaded;
+        $('btn-vis-cam').disabled = !activeVisionLoaded;
         $('btn-vis-sample').style.display = activeVisionLoaded ? 'inline-block' : 'none';
         chatHistory = [];
         ragChunks = [];
@@ -1176,6 +1214,13 @@
         const finalReply = activeAssistantText.trim();
         if (finalReply && !activeModelIsDemo) {
           chatHistory.push([lastUserPrompt, finalReply]);
+        }
+        if (finalReply && $('tts-mode-toggle') && $('tts-mode-toggle').checked && 'speechSynthesis' in window) {
+          try {
+            window.speechSynthesis.cancel();
+            const utt = new SpeechSynthesisUtterance(finalReply.replace(/[`*_#>\[\]]/g, ' '));
+            window.speechSynthesis.speak(utt);
+          } catch (_) {}
         }
         const tag = m.stopped ? ' (stopped)' : '';
         const bTag = m.backend === 'webgpu' ? 'WebGPU' : 'WASM';
@@ -1443,6 +1488,131 @@
   $('btn-vis-clear').addEventListener('click', () => {
     pendingVision = null;
     $('vis-preview').style.display = 'none';
+  });
+
+  // Live Webcam Snapshot for SmolVLM Vision (100% local getUserMedia -> 512x512 canvas)
+  let activeCamStream = null;
+  function stopWebcam() {
+    if (activeCamStream) {
+      for (const t of activeCamStream.getTracks()) t.stop();
+      activeCamStream = null;
+    }
+    const vid = $('cam-video');
+    if (vid) vid.srcObject = null;
+    $('cam-panel').style.display = 'none';
+  }
+  $('btn-vis-cam').addEventListener('click', async () => {
+    if (activeCamStream) { stopWebcam(); return; }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      appendMsg('sys', 'Webcam API unavailable in this browser context (requires HTTPS or localhost).');
+      return;
+    }
+    try {
+      activeCamStream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 512 }, height: { ideal: 512 } } });
+      $('cam-video').srcObject = activeCamStream;
+      $('cam-panel').style.display = 'flex';
+    } catch (err) {
+      appendMsg('sys', 'Webcam access declined or unavailable: ' + err.message);
+    }
+  });
+  $('btn-cam-snap').addEventListener('click', () => {
+    const vid = $('cam-video');
+    if (!vid || !vid.videoWidth) return;
+    const cv = document.createElement('canvas');
+    cv.width = 512; cv.height = 512;
+    cv.getContext('2d').drawImage(vid, 0, 0, 512, 512);
+    attachCanvasAsVisionImage(cv, 'webcam-snapshot.png');
+    stopWebcam();
+    if (!$('chat-input').value) $('chat-input').value = 'Describe what you see in this webcam snapshot.';
+  });
+  $('btn-cam-close').addEventListener('click', stopWebcam);
+
+  // Zero-Crate Whisper-Tiny Voice Mode (Mic recording -> 16 kHz PCM + .wav file transcription)
+  let micRecording = false;
+  let micStream = null;
+  let micCtx = null;
+  let micProc = null;
+  let micChunks = [];
+  let micSampleRate = 48000;
+
+  function resampleTo16k(chunks, srcRate) {
+    let total = 0;
+    for (const c of chunks) total += c.length;
+    const mono = new Float32Array(total);
+    let off = 0;
+    for (const c of chunks) { mono.set(c, off); off += c.length; }
+    if (srcRate === 16000) return mono;
+    const outLen = Math.max(1, Math.round(mono.length * 16000 / srcRate));
+    const out = new Float32Array(outLen);
+    const ratio = srcRate / 16000;
+    for (let i = 0; i < outLen; i++) {
+      const pos = i * ratio;
+      const idx = Math.floor(pos);
+      const frac = pos - idx;
+      const a = mono[Math.min(idx, mono.length - 1)];
+      const b = mono[Math.min(idx + 1, mono.length - 1)];
+      out[i] = a + (b - a) * frac;
+    }
+    return out;
+  }
+
+  $('btn-voice-mic').addEventListener('click', async () => {
+    if (!micRecording) {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        appendMsg('sys', 'Microphone API unavailable (requires HTTPS/localhost). Use 🎵 WAV to transcribe a local .wav file!');
+        return;
+      }
+      try {
+        micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        micCtx = new AudioCtx();
+        micSampleRate = micCtx.sampleRate || 48000;
+        const src = micCtx.createMediaStreamSource(micStream);
+        micProc = micCtx.createScriptProcessor(4096, 1, 1);
+        micChunks = [];
+        micProc.onaudioprocess = (ev) => {
+          if (!micRecording) return;
+          micChunks.push(new Float32Array(ev.inputBuffer.getChannelData(0)));
+        };
+        src.connect(micProc);
+        micProc.connect(micCtx.destination);
+        micRecording = true;
+        $('btn-voice-mic').textContent = '⏹ Stop Mic';
+        $('btn-voice-mic').classList.add('danger');
+        $('chat-telemetry').textContent = '🎤 Recording local audio... click Stop Mic to transcribe via Whisper-Tiny WASM.';
+      } catch (err) {
+        appendMsg('sys', 'Microphone access declined or unavailable: ' + err.message);
+      }
+    } else {
+      micRecording = false;
+      $('btn-voice-mic').textContent = '🎤 Voice';
+      $('btn-voice-mic').classList.remove('danger');
+      if (micProc) { try { micProc.disconnect(); } catch (_) {} micProc = null; }
+      if (micCtx) { try { await micCtx.close(); } catch (_) {} micCtx = null; }
+      if (micStream) { for (const t of micStream.getTracks()) t.stop(); micStream = null; }
+      const pcm16k = resampleTo16k(micChunks, micSampleRate);
+      micChunks = [];
+      if (pcm16k.length < 1600) {
+        appendMsg('sys', 'Recording too short (< 0.1 s).');
+        return;
+      }
+      $('btn-voice-mic').disabled = true;
+      $('btn-voice-wav').disabled = true;
+      $('chat-telemetry').textContent = `Transcribing ${(pcm16k.length / 16000).toFixed(2)}s audio locally with Whisper-Tiny (WASM)...`;
+      worker.postMessage({ type: 'transcribe_pcm16k', pcmBytes: pcm16k.buffer, reqId: Date.now() }, [pcm16k.buffer]);
+    }
+  });
+
+  $('btn-voice-wav').addEventListener('click', () => $('voice-wav-input').click());
+  $('voice-wav-input').addEventListener('change', async (e) => {
+    const f = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (!f) return;
+    $('btn-voice-mic').disabled = true;
+    $('btn-voice-wav').disabled = true;
+    $('chat-telemetry').textContent = `Transcribing ${f.name} locally with Whisper-Tiny (WASM)...`;
+    const buf = await f.arrayBuffer();
+    worker.postMessage({ type: 'transcribe_wav', wavBytes: buf, reqId: Date.now() }, [buf]);
   });
 
   async function sendChat() {

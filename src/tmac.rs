@@ -724,6 +724,20 @@ impl Q8Matrix {
         Self { rows, cols, blocks_per_row: bpr, qs, scales }
     }
 
+    /// Dequantize a single `Q8_0` row (`cols` elements) into `dst`.
+    pub fn dequant_row(&self, row: usize, dst: &mut [f32]) {
+        let base_blk = row * self.blocks_per_row;
+        let base_q = row * self.cols;
+        for b in 0..self.blocks_per_row {
+            let s = self.scales[base_blk + b];
+            let q = &self.qs[base_q + b * 32..base_q + (b + 1) * 32];
+            let out = &mut dst[b * 32..(b + 1) * 32];
+            for i in 0..32 {
+                out[i] = (q[i] as f32) * s;
+            }
+        }
+    }
+
     pub fn packed_bytes(&self) -> usize {
         self.qs.len() + self.scales.len() * 4
     }

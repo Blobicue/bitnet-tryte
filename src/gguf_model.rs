@@ -607,6 +607,31 @@ impl ForwardScratch {
 }
 
 /// Token sampling hyperparameters (`temperature == 0.0` uses deterministic greedy argmax).
+/// Telemetry returned by [`GgufBitnetModel::speculative_generate_greedy`].
+#[derive(Debug, Clone)]
+pub struct SpeculativeStats {
+    pub text: String,
+    pub generated_ids: Vec<u32>,
+    pub accepted_draft: usize,
+    pub total_draft: usize,
+    pub rounds: usize,
+    pub elapsed_s: f64,
+}
+
+impl SpeculativeStats {
+    pub fn tokens_per_sec(&self) -> f64 {
+        self.generated_ids.len() as f64 / self.elapsed_s.max(1e-6)
+    }
+
+    pub fn acceptance_rate(&self) -> f64 {
+        if self.total_draft == 0 {
+            0.0
+        } else {
+            self.accepted_draft as f64 / self.total_draft as f64
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct SamplerConfig {
     pub temperature: f32,
@@ -1986,6 +2011,243 @@ impl GgufBitnetModel {
         let mut sc = ForwardScratch::new(&self.cfg);
         self.forward_token_pooled(token_id, pos, cache, &mut sc, &pool, true);
         sc.logits
+    }
+
+    /// Compute logits for a single hidden state vector `x_vec` (`len = d_model`) into `dst_logits`.
+    fn project_hidden_to_logits(&self, x_vec: &[f32], xn_tmp: &mut [f32], dst_logits: &mut [f32], pool: &TmacPool) {
+        let d = self.cfg.d_model;
+        rms_norm_weighted(x_vec, &self.output_norm, self.cfg.rms_eps, xn_tmp);
+        if let Some(head) = &self.lm_head {
+            pool.linear_gemv(head, xn_tmp, dst_logits);
+        } else {
+            match &self.token_embd {
+                EmbeddingTable::F16(v_emb) => {
+                    pool.gemv_f16(v_emb, self.cfg.vocab_size, d, xn_tmp, dst_logits);
+                }
+                EmbeddingTable::Q8(q_emb) => {
+                    pool.gemv_q8(q_emb, xn_tmp, dst_logits);
+                }
+            }
+        }
+        if self.cfg.logit_scale > 0.0 && self.cfg.logit_scale != 1.0 {
+            let inv = 1.0 / self.cfg.logit_scale;
+            for l in dst_logits.iter_mut() {
+                *l *= inv;
+            }
+        }
+        if self.cfg.final_logit_softcap > 0.0 {
+            let cap = self.cfg.final_logit_softcap;
+            for l in dst_logits.iter_mut() {
+                *l = cap * (*l / cap).tanh();
+            }
+        }
+    }
+
+    /// Batched forward pass over `tokens` returning final-layer hidden states `[batch * d_model]`
+    /// (so Speculative Decoding can project `lm_head` lazily and stop on the first draft mismatch!).
+    pub fn forward_batch_hidden(
+        &self,
+        tokens: &[u32],
+        base_pos: usize,
+        cache: &mut GgufKvCache,
+        sc: &mut ForwardScratch,
+        pool: &TmacPool,
+    ) -> Vec<f32> {
+        let batch = tokens.len();
+        if batch == 0 {
+            return Vec::new();
+        }
+        let d = self.cfg.d_model;
+        let mut x = vec![0.0f32; batch * d];
+        for (b, &tok) in tokens.iter().enumerate() {
+            let tid = (tok as usize).min(self.cfg.vocab_size - 1);
+            let dst = &mut x[b * d..(b + 1) * d];
+            match &self.token_embd {
+                EmbeddingTable::F16(v_emb) => {
+                    let emb_row = &v_emb[tid * d..(tid + 1) * d];
+                    for i in 0..d {
+                        dst[i] = f16_to_f32(emb_row[i]);
+                    }
+                }
+                EmbeddingTable::Q8(q_emb) => q_emb.dequant_row(tid, dst),
+            }
+            if self.cfg.embed_scale != 1.0 {
+                let s = self.cfg.embed_scale;
+                for val in dst.iter_mut() {
+                    *val *= s;
+                }
+            }
+            cache.tokens.push(tok);
+        }
+        self.forward_embeddings_batch_inner(&mut x, batch, base_pos, cache, sc, pool, false, None);
+        x
+    }
+
+    /// Batched forward pass over `tokens` returning argmax greedy next-token predictions for EVERY
+    /// position `0..tokens.len()`.
+    pub fn forward_batch_greedy_preds(
+        &self,
+        tokens: &[u32],
+        base_pos: usize,
+        cache: &mut GgufKvCache,
+        sc: &mut ForwardScratch,
+        pool: &TmacPool,
+    ) -> Vec<u32> {
+        let batch = tokens.len();
+        if batch == 0 {
+            return Vec::new();
+        }
+        let d = self.cfg.d_model;
+        let x = self.forward_batch_hidden(tokens, base_pos, cache, sc, pool);
+        let mut preds = Vec::with_capacity(batch);
+        let mut xn_tmp = vec![0.0f32; d];
+        for b in 0..batch {
+            self.project_hidden_to_logits(&x[b * d..(b + 1) * d], &mut xn_tmp, &mut sc.logits, pool);
+            let mut best_i = 0usize;
+            let mut best_v = f32::NEG_INFINITY;
+            for (i, &v) in sc.logits.iter().enumerate() {
+                if v > best_v {
+                    best_v = v;
+                    best_i = i;
+                }
+            }
+            preds.push(best_i as u32);
+        }
+        preds
+    }
+
+    /// Mathematically exact greedy Speculative Decoding: drafts `lookahead` tokens per round with
+    /// `draft` and verifies all `lookahead + 1` positions in ONE batched GEMM forward pass of `self`,
+    /// with lazy early-exit LM-head projection (avoids projecting rejected tail positions!).
+    pub fn speculative_generate_greedy(
+        &self,
+        draft: &GgufBitnetModel,
+        prompt_ids: &[u32],
+        max_tokens: usize,
+        lookahead: usize,
+        pool: &TmacPool,
+        mut on_token: impl FnMut(&str),
+    ) -> SpeculativeStats {
+        let k = lookahead.clamp(1, 12);
+        let d = self.cfg.d_model;
+        let mut t_cache = GgufKvCache::new_with_mode(self.cfg.n_layers, KvQuantMode::Q8);
+        let mut d_cache = GgufKvCache::new_with_mode(draft.cfg.n_layers, KvQuantMode::Q8);
+        let mut t_sc = ForwardScratch::new(&self.cfg);
+        let mut d_sc = ForwardScratch::new(&draft.cfg);
+        let mut xn_tmp = vec![0.0f32; d];
+
+        self.prefill_incremental(prompt_ids, &mut t_cache, &mut t_sc, pool);
+        draft.prefill_incremental(prompt_ids, &mut d_cache, &mut d_sc, pool);
+
+        let greedy = |logits: &[f32]| -> u32 {
+            let mut bi = 0usize;
+            let mut bv = f32::NEG_INFINITY;
+            for (i, &v) in logits.iter().enumerate() {
+                if v > bv {
+                    bv = v;
+                    bi = i;
+                }
+            }
+            bi as u32
+        };
+
+        let mut cur_tok = greedy(&t_sc.logits);
+        let mut generated_ids = Vec::new();
+        let mut text = String::new();
+        let mut accepted_draft = 0usize;
+        let mut total_draft = 0usize;
+        let mut rounds = 0usize;
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let t0 = std::time::Instant::now();
+        while generated_ids.len() < max_tokens {
+            if self.tokenizer.is_stop_token(cur_tok) {
+                break;
+            }
+            let piece = self.tokenizer.decode_token(cur_tok);
+            on_token(&piece);
+            text.push_str(&piece);
+            generated_ids.push(cur_tok);
+            if generated_ids.len() >= max_tokens {
+                break;
+            }
+
+            rounds += 1;
+            let base_pos = t_cache.seq_len();
+            let remain = max_tokens - generated_ids.len();
+            let step_k = k.min(remain);
+
+            // 1. Draft `step_k` candidate tokens sequentially on fast draft model
+            d_cache.truncate(base_pos);
+            let mut draft_toks = Vec::with_capacity(step_k);
+            let mut d_in = cur_tok;
+            for j in 0..step_k {
+                draft.forward_token_pooled(d_in, base_pos + j, &mut d_cache, &mut d_sc, pool, true);
+                let dt = greedy(&d_sc.logits);
+                draft_toks.push(dt);
+                d_in = dt;
+                if self.tokenizer.is_stop_token(dt) {
+                    break;
+                }
+            }
+            total_draft += draft_toks.len();
+
+            // 2. Verify `[cur_tok, draft_0, ..., draft_{m-1}]` in ONE batched GEMM forward pass on target!
+            let mut verify_in = Vec::with_capacity(1 + draft_toks.len());
+            verify_in.push(cur_tok);
+            verify_in.extend_from_slice(&draft_toks);
+            let hidden = self.forward_batch_hidden(&verify_in, base_pos, &mut t_cache, &mut t_sc, pool);
+
+            // 3. Lazy LM-head projection: accept exact matching prefix and stop immediately on first mismatch!
+            let mut n_acc = 0usize;
+            self.project_hidden_to_logits(&hidden[0..d], &mut xn_tmp, &mut t_sc.logits, pool);
+            let mut next_tok = greedy(&t_sc.logits);
+            for j in 0..draft_toks.len() {
+                if next_tok == draft_toks[j] {
+                    let tok = draft_toks[j];
+                    n_acc += 1;
+                    accepted_draft += 1;
+                    if self.tokenizer.is_stop_token(tok) {
+                        next_tok = tok;
+                        break;
+                    }
+                    let pc = self.tokenizer.decode_token(tok);
+                    on_token(&pc);
+                    text.push_str(&pc);
+                    generated_ids.push(tok);
+                    if generated_ids.len() >= max_tokens {
+                        break;
+                    }
+                    // Only project bonus/next position after confirming draft_toks[j] matched!
+                    self.project_hidden_to_logits(
+                        &hidden[(j + 1) * d..(j + 2) * d],
+                        &mut xn_tmp,
+                        &mut t_sc.logits,
+                        pool,
+                    );
+                    next_tok = greedy(&t_sc.logits);
+                } else {
+                    break;
+                }
+            }
+            // Rollback both KV caches to exact accepted length (`base_pos + 1 + n_acc`)
+            let keep_len = base_pos + 1 + n_acc;
+            t_cache.truncate(keep_len);
+            d_cache.truncate(keep_len);
+            cur_tok = next_tok;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let elapsed_s = t0.elapsed().as_secs_f64().max(1e-6);
+        #[cfg(target_arch = "wasm32")]
+        let elapsed_s = 1e-6;
+        SpeculativeStats {
+            text,
+            generated_ids,
+            accepted_draft,
+            total_draft,
+            rounds,
+            elapsed_s,
+        }
     }
 
     /// Compute an L2-normalized mean-pooled dense embedding vector (`len = d_model`) for `text`,

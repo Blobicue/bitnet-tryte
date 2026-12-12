@@ -162,6 +162,9 @@ let activeBackend = 'wasm';
 let activeModelId = null;
 let activeModelLabel = null;
 let activeVisionInfo = null;
+let whisperLoaded = false;
+const WHISPER_TINY_URL = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en-q8_0.bin';
+const WHISPER_IDB_KEY = 'whisper-tiny-en-q8_0';
 let activeLocalBytes = null;
 let abortRequested = false;
 let generating = false;
@@ -1057,6 +1060,78 @@ async function runAgentStep(msg) {
   });
 }
 
+async function loadWhisper() {
+  await initWasm();
+  if (whisperLoaded) {
+    self.postMessage({ type: 'whisper_ready', fromCache: true, cachedKeys: await idbKeys() });
+    return;
+  }
+  let bytes = await idbGet(WHISPER_IDB_KEY);
+  let fromCache = true;
+  if (!bytes) {
+    fromCache = false;
+    self.postMessage({ type: 'progress', stage: 'downloading', loaded: 0, total: 43550795, pct: 0 });
+    bytes = await fetchWithProgress(WHISPER_TINY_URL, 43550795);
+    self.postMessage({ type: 'progress', stage: 'caching', loaded: bytes.byteLength, total: bytes.byteLength, pct: 100 });
+    await idbPut(WHISPER_IDB_KEY, bytes);
+  }
+  self.postMessage({ type: 'progress', stage: 'compiling', loaded: bytes.byteLength, total: bytes.byteLength, pct: 100 });
+  const t0 = performance.now();
+  withWasmBytes(bytes, (p, n) => wasm.wasm_whisper_load(p, n));
+  const res = readResultJson();
+  if (!res.loaded) throw new Error(res.error || 'Whisper load failed');
+  whisperLoaded = true;
+  const cachedKeys = await idbKeys();
+  self.postMessage({
+    type: 'whisper_ready',
+    meta: res,
+    fromCache,
+    loadMs: performance.now() - t0,
+    cachedKeys,
+  });
+}
+
+async function transcribePcm16k(pcmBuf, reqId) {
+  await loadWhisper();
+  const f32 = new Float32Array(pcmBuf);
+  const byteLen = f32.byteLength;
+  const ptr = wasm.wasm_alloc(Math.max(4, byteLen));
+  const t0 = performance.now();
+  try {
+    if (byteLen > 0) new Float32Array(wasm.memory.buffer, ptr, f32.length).set(f32);
+    wasm.wasm_whisper_transcribe_pcm16k(ptr, f32.length);
+  } finally {
+    wasm.wasm_free(ptr, Math.max(4, byteLen));
+  }
+  const res = readResultJson();
+  if (res.error) throw new Error(res.error);
+  self.postMessage({
+    type: 'whisper_result',
+    reqId,
+    text: res.text || '',
+    audioSec: res.audio_sec || (f32.length / 16000),
+    tokens: res.tokens || 0,
+    elapsedMs: performance.now() - t0,
+  });
+}
+
+async function transcribeWav(wavBuf, reqId) {
+  await loadWhisper();
+  const u8 = new Uint8Array(wavBuf);
+  const t0 = performance.now();
+  withWasmBytes(u8, (p, n) => wasm.wasm_whisper_transcribe_wav(p, n));
+  const res = readResultJson();
+  if (res.error) throw new Error(res.error);
+  self.postMessage({
+    type: 'whisper_result',
+    reqId,
+    text: res.text || '',
+    audioSec: res.audio_sec || 0,
+    tokens: res.tokens || 0,
+    elapsedMs: performance.now() - t0,
+  });
+}
+
 self.onmessage = async (ev) => {
   const msg = ev.data || {};
   try {
@@ -1078,6 +1153,12 @@ self.onmessage = async (ev) => {
       await embedTextBatch(msg.reqId, msg.texts || []);
     } else if (msg.type === 'vision_chat') {
       if (!generating) await startVisionChat(msg);
+    } else if (msg.type === 'load_whisper') {
+      await loadWhisper();
+    } else if (msg.type === 'transcribe_pcm16k') {
+      await transcribePcm16k(msg.pcmBytes, msg.reqId);
+    } else if (msg.type === 'transcribe_wav') {
+      await transcribeWav(msg.wavBytes, msg.reqId);
     } else if (msg.type === 'agent_step') {
       await runAgentStep(msg);
     } else if (msg.type === 'chat') {

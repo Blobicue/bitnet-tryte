@@ -27,6 +27,7 @@ use crate::gguf_model::{
 use crate::hub::{find_local_preset, resolve_model_arg, PRESETS};
 use crate::json::{json_escape, parse_json, JsonObjectState, JsonValue};
 use crate::tmac::{TmacMatrix, TmacPool};
+use crate::vision::{base64_decode, format_smolvlm_image_prompt, ClipVisionModel, RgbImage};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -43,6 +44,7 @@ pub struct ServerConfig {
     pub kv_mode: KvQuantMode,
     pub q8_head: bool,
     pub initial_alias: String,
+    pub mmproj_path: Option<PathBuf>,
     pub chain_path: Option<PathBuf>,
     pub signing_key: Option<Ed25519Keypair>,
     pub default_system: String,
@@ -51,6 +53,7 @@ pub struct ServerConfig {
 
 struct EngineState {
     model: GgufBitnetModel,
+    vision: Option<ClipVisionModel>,
     model_id: String,
     active_alias: String,
     load_ms: f64,
@@ -981,6 +984,40 @@ fn handle_embeddings(
     }
 }
 
+/// Extract the first attached image from OpenAI `messages[].content[].image_url.url`
+/// (`data:image/...;base64,...`) or Ollama `messages[].images[0]` base64 payload.
+fn extract_first_image_from_messages(messages: &[JsonValue]) -> Option<(Result<RgbImage, String>, String)> {
+    let mut last_user_text = String::new();
+    let mut found_img: Option<Result<RgbImage, String>> = None;
+    for msg in messages {
+        if msg.get("role").and_then(|v| v.as_str()) != Some("user") {
+            continue;
+        }
+        last_user_text = msg.get("content").map(extract_content_text).unwrap_or_default();
+        if let Some(arr) = msg.get("content").and_then(|c| c.as_array()) {
+            for part in arr {
+                if part.get("type").and_then(|v| v.as_str()) == Some("image_url") {
+                    let url = part
+                        .get("image_url")
+                        .and_then(|iu| iu.get("url").and_then(|u| u.as_str()).or_else(|| iu.as_str()))
+                        .unwrap_or("");
+                    if let Some((_, b64)) = url.split_once(";base64,") {
+                        found_img = Some(base64_decode(b64).and_then(|raw| RgbImage::decode_bytes(&raw)));
+                    } else if !url.is_empty() && std::path::Path::new(url).is_file() {
+                        found_img = Some(RgbImage::load_file(std::path::Path::new(url)));
+                    }
+                }
+            }
+        }
+        if let Some(imgs) = msg.get("images").and_then(|v| v.as_array()) {
+            if let Some(b64) = imgs.first().and_then(|v| v.as_str()) {
+                found_img = Some(base64_decode(b64).and_then(|raw| RgbImage::decode_bytes(&raw)));
+            }
+        }
+    }
+    found_img.map(|res| (res, last_user_text))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_generation(
     srv: &SharedServer,
@@ -1017,20 +1054,82 @@ fn run_generation(
     } else {
         (raw_prompt.unwrap_or("").to_string(), Vec::new())
     };
-    let prompt_ids = st.model.tokenizer.encode(&prompt_owned, true);
-    if prompt_ids.is_empty() {
-        return send_json(stream, "400 Bad Request", r#"{"error":{"message":"empty prompt"}}"#);
-    }
-
     let engine = &mut *st;
     let resp_model_id = engine.active_alias.clone();
+
+    // Multimodal OpenAI `image_url` / Ollama `images` path when `mmproj` vision encoder is loaded!
+    let mut multimodal_used = false;
+    let mut prompt_ids: Vec<u32> = Vec::new();
+    let mut reused_toks = 0usize;
+    let mut new_prefill_toks = 0usize;
     let t_pre = Instant::now();
-    let (reused_toks, new_prefill_toks) = engine.model.prefill_incremental(
-        &prompt_ids,
-        &mut engine.cache,
-        &mut engine.scratch,
-        &engine.pool,
-    );
+
+    if let Some(msgs) = chat_messages {
+        if let Some((img_res, user_q)) = extract_first_image_from_messages(msgs) {
+            let img = match img_res {
+                Ok(im) => im,
+                Err(e) => {
+                    let msg = format!("{{\"error\":{{\"message\":{}}}}}", json_escape(&format!("image decode failed: {e}")));
+                    return send_json(stream, "400 Bad Request", &msg);
+                }
+            };
+            let Some(vision) = engine.vision.as_ref() else {
+                return send_json(
+                    stream,
+                    "400 Bad Request",
+                    r#"{"error":{"message":"image_url received but server has no mmproj vision encoder loaded (launch with `bitnet-tryte serve smolvlm-256m` or `--mmproj <file.gguf>`)"}}"#,
+                );
+            };
+            let (vis_embs, n_vis, proj_dim) = vision.encode_image(&img, &engine.pool);
+            if proj_dim != engine.model.cfg.d_model {
+                return send_json(
+                    stream,
+                    "400 Bad Request",
+                    r#"{"error":{"message":"mmproj projection dim does not match active text model d_model"}}"#,
+                );
+            }
+            let q_clean = if user_q.trim().is_empty() { "Describe this image concisely." } else { user_q.trim() };
+            let (prefix_ids, suffix_ids) = format_smolvlm_image_prompt(&engine.model.tokenizer, q_clean);
+            engine.cache.clear();
+            if !prefix_ids.is_empty() {
+                engine.model.forward_batch_pooled(&prefix_ids, 0, &mut engine.cache, &mut engine.scratch, &engine.pool, false);
+            }
+            engine.model.forward_embeddings_prefill(&vis_embs, n_vis, &mut engine.cache, &mut engine.scratch, &engine.pool, false);
+            let suf_base = engine.cache.tokens.len();
+            let mut off = 0usize;
+            while off < suffix_ids.len() {
+                let chunk = (suffix_ids.len() - off).min(16);
+                let is_last = off + chunk == suffix_ids.len();
+                engine.model.forward_batch_pooled(
+                    &suffix_ids[off..off + chunk],
+                    suf_base + off,
+                    &mut engine.cache,
+                    &mut engine.scratch,
+                    &engine.pool,
+                    is_last,
+                );
+                off += chunk;
+            }
+            new_prefill_toks = prefix_ids.len() + n_vis + suffix_ids.len();
+            prompt_ids = suffix_ids;
+            multimodal_used = true;
+        }
+    }
+
+    if !multimodal_used {
+        prompt_ids = engine.model.tokenizer.encode(&prompt_owned, true);
+        if prompt_ids.is_empty() {
+            return send_json(stream, "400 Bad Request", r#"{"error":{"message":"empty prompt"}}"#);
+        }
+        let (r_t, n_t) = engine.model.prefill_incremental(
+            &prompt_ids,
+            &mut engine.cache,
+            &mut engine.scratch,
+            &engine.pool,
+        );
+        reused_toks = r_t;
+        new_prefill_toks = n_t;
+    }
     let prefill_s = t_pre.elapsed().as_secs_f64();
     let prefill_tps = new_prefill_toks as f64 / prefill_s.max(1e-9);
     srv.kv_len.store(engine.cache.seq_len(), Ordering::Relaxed);
@@ -1056,7 +1155,7 @@ fn run_generation(
 
     let mut rng = sampler.seed;
     let mut recent = prompt_ids.clone();
-    let mut pos = prompt_ids.len();
+    let mut pos = engine.cache.seq_len();
     let mut json_st = if json_mode { Some(JsonObjectState::new()) } else { None };
     let mut next_tok = if let Some(jst) = &json_st {
         let (tok, nst) = sample_token_json(&engine.scratch.logits, &recent, sampler, &mut rng, &engine.model, jst);
@@ -1637,6 +1736,25 @@ pub fn run_server(model: GgufBitnetModel, cfg: ServerConfig) -> io::Result<()> {
     println!("  Memory   : loaded in {:.1} ms | T-MAC: {:.1} MB + Embd: {:.1} MB = {:.1} MB total", cfg.load_ms, tmac_mb, emb_mb, tmac_mb + emb_mb);
     println!("  Ready    : listening on http://{addr} (Ctrl+C to stop)\n");
 
+    let vision = match &cfg.mmproj_path {
+        Some(mp) => match ClipVisionModel::load(mp) {
+            Ok(v) => {
+                println!(
+                    "  Vision   : {} ({}x{} -> {} visual tokens, OpenAI `image_url` ready!)",
+                    v.cfg.name,
+                    v.cfg.image_size,
+                    v.cfg.image_size,
+                    (v.cfg.image_size / v.cfg.patch_size / v.cfg.scale_factor.max(1)).pow(2)
+                );
+                Some(v)
+            }
+            Err(e) => {
+                eprintln!("Warning: failed to load mmproj {}: {e}", mp.display());
+                None
+            }
+        },
+        None => None,
+    };
     let scratch = ForwardScratch::new(&model.cfg);
     let cache = GgufKvCache::new_with_mode(model.cfg.n_layers, cfg.kv_mode);
     let pool = TmacPool::new(cfg.threads);
@@ -1652,6 +1770,7 @@ pub fn run_server(model: GgufBitnetModel, cfg: ServerConfig) -> io::Result<()> {
         req_counter: AtomicU64::new(0),
         engine: Mutex::new(EngineState {
             model,
+            vision,
             model_id,
             active_alias,
             load_ms: cfg.load_ms,

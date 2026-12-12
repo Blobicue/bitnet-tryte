@@ -1453,6 +1453,16 @@ fn download_with_curl(url: &str, filename: &str, label: &str, size_hint_mb: Opti
     Ok(final_path)
 }
 
+/// Download any auxiliary model asset (e.g., Whisper GGML weights) into the local cache via `curl`.
+pub fn download_cached_asset(
+    url: &str,
+    filename: &str,
+    label: &str,
+    size_hint_mb: Option<usize>,
+) -> io::Result<PathBuf> {
+    download_with_curl(url, filename, label, size_hint_mb)
+}
+
 /// Download a built-in preset OR direct `hf:owner/repo:file.gguf` / HTTPS URL atomically via `curl`.
 pub fn pull_preset(alias_or_hf: &str) -> io::Result<PathBuf> {
     if let Some(preset) = find_preset(alias_or_hf) {

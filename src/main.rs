@@ -19,17 +19,19 @@ use bitnet_tryte::gguf_model::{
     GgufBitnetModel, GgufKvCache, KvQuantMode, LoadOptions, SamplerConfig,
 };
 use bitnet_tryte::hub::{
-    find_local_preset, find_preset, list_cached_gguf_files, mmproj_spec_for_preset, parse_hf_spec,
-    print_hf_search, print_presets_table, print_presets_table_filtered, pull_preset,
-    resolve_model_arg, PRESETS,
+    download_cached_asset, find_local_preset, find_preset, list_cached_gguf_files,
+    mmproj_spec_for_preset, parse_hf_spec, print_hf_search, print_presets_table,
+    print_presets_table_filtered, pull_preset, resolve_model_arg, PRESETS,
 };
 use bitnet_tryte::json::{parse_json, JsonObjectState};
+use bitnet_tryte::mcp::{run_mcp_stdio, McpContext};
 use bitnet_tryte::rag::{
     agent_allowed_tools, agent_system_prompt, execute_agent_tool, RagIndex,
 };
 use bitnet_tryte::server::{extract_tool_calls, run_server, sample_token_json, ServerConfig};
 use bitnet_tryte::term;
 use bitnet_tryte::vision::{format_smolvlm_image_prompt, ClipVisionModel, RgbImage};
+use bitnet_tryte::whisper::{WhisperModel, WHISPER_TINY_EN_FILENAME, WHISPER_TINY_EN_URL};
 use bitnet_tryte::kernel::{
     gemm_ws_batched, gemv_f32_dense, gemv_i8_dense, gemv_packed_byte5, gemv_zero_skip,
 };
@@ -68,10 +70,13 @@ fn print_help() {
     println!("  {}  {}", term::bold_cyan("search <query>         "), "Live search HuggingFace Hub GGUF repositories & quants (0 crates)");
     println!("  {}  {}", term::bold_cyan("pull <preset|hf:...>   "), "Download any preset or hf:<owner>/<repo>:<file.gguf> to local cache");
     println!("  {}  {}", term::bold_cyan("run <preset|hf:|gguf>  "), "Auto-pull & launch styled chat REPL (or pass --image / --prompt TEXT)");
-    println!("  {}  {}", term::bold_cyan("vision <img> \"<q>\"     "), "Zero-crate multimodal VLM image chat (SmolVLM-256M/500M + mmproj)");
+    println!("  {}  {}", term::bold_cyan("vision <img> \"<q>\"     "), "Zero-crate multimodal VLM image chat (JPEG/PNG/BMP/PPM + SmolVLM)");
+    println!("  {}  {}", term::bold_cyan("transcribe <audio.wav> "), "Zero-crate Whisper-Tiny speech-to-text (WAV -> exact English text)");
+    println!("  {}  {}", term::bold_cyan("spec <tgt> --draft <d> "), "Exact greedy speculative decoding (batched GEMM K-token verify)");
+    println!("  {}  {}", term::bold_cyan("mcp [--dir .] [--vault]"), "Zero-dep JSON-RPC 2.0 stdio MCP server for IDE/agent tool calls");
     println!("  {}  {}", term::bold_cyan("rag <path|--vault> <q> "), "Local hybrid RAG over files/folders/PDFs + signed .tchain RAG Vaults");
     println!("  {}  {}", term::bold_cyan("agent \"<task>\"         "), "Zero-dep local coding agent (list/read/search/calc/verify_tchain tools)");
-    println!("  {}  {}", term::bold_cyan("serve [model] [--chain]"), "Multi-Model OpenAI & Ollama HTTP Router + signed .tchain receipts");
+    println!("  {}  {}", term::bold_cyan("serve [model] [--mmproj]"), "Multi-Model OpenAI (image_url!) & Ollama Router + signed .tchain");
     println!();
     term::print_divider("Model Blockchain (.tchain)");
     println!("  {}  {}", term::bold_violet("chain init <f.tchain>  "), "Create a SHA-256/Merkle .tchain ledger [--difficulty 8] [--with-demo]");
@@ -625,6 +630,7 @@ fn cmd_serve(args: &[String]) {
     let mut threads = default_threads();
     let mut chain_path: Option<std::path::PathBuf> = None;
     let mut key_path: Option<std::path::PathBuf> = None;
+    let mut mmproj_arg: Option<String> = None;
     let mut default_system = "You are a helpful, concise AI assistant.".to_string();
     let mut i = 0;
     while i < args.len() {
@@ -633,6 +639,7 @@ fn cmd_serve(args: &[String]) {
             "--port" if i + 1 < args.len() => { port = args[i + 1].parse().expect("invalid port"); i += 2; }
             "--chain" if i + 1 < args.len() => { chain_path = Some(std::path::PathBuf::from(&args[i + 1])); i += 2; }
             "--key" if i + 1 < args.len() => { key_path = Some(std::path::PathBuf::from(&args[i + 1])); i += 2; }
+            "--mmproj" if i + 1 < args.len() => { mmproj_arg = Some(args[i + 1].clone()); i += 2; }
             "--q8-head" => { q8_head_override = Some(true); i += 1; }
             "--f16-head" => { q8_head_override = Some(false); i += 1; }
             "--q8-kv" => { kv_mode = KvQuantMode::Q8; i += 1; }
@@ -665,6 +672,16 @@ fn cmd_serve(args: &[String]) {
     let path = resolved.as_path();
     let q8_head = q8_head_override.unwrap_or_else(|| preset.map(|p| p.recommend_q8_head).unwrap_or(false));
     let initial_alias = preset.map(|p| p.alias.to_string()).unwrap_or_else(|| chosen.clone());
+    let mmproj_path = if let Some(ref ms) = mmproj_arg {
+        Some(resolve_model_arg(ms, true).unwrap_or_else(|e| {
+            eprintln!("Error resolving --mmproj '{ms}': {e}");
+            std::process::exit(1);
+        }).0)
+    } else if let Some(auto_mm) = mmproj_spec_for_preset(&initial_alias) {
+        resolve_model_arg(auto_mm, true).ok().map(|(p, _)| p)
+    } else {
+        None
+    };
     let t_load = Instant::now();
     let model = GgufBitnetModel::load_with_options(path, LoadOptions { q8_head })
         .expect("failed to load GGUF model");
@@ -680,6 +697,7 @@ fn cmd_serve(args: &[String]) {
             initial_alias,
             chain_path,
             signing_key,
+            mmproj_path,
             default_system,
             load_ms,
         },
@@ -2598,6 +2616,267 @@ fn cmd_agent(args: &[String]) {
     println!("{answer_text}");
 }
 
+fn cmd_spec(args: &[String]) {
+    if args.is_empty() {
+        eprintln!(
+            "Usage: bitnet-tryte spec <target_model> --draft <draft_model> [--prompt TEXT] [--lookahead 5] [--max-tokens 64] [--verify-exact] [--threads N]"
+        );
+        std::process::exit(2);
+    }
+    let target_spec = args[0].clone();
+    let mut draft_spec: Option<String> = None;
+    let mut prompt = "Explain balanced ternary computing in two concise sentences.".to_string();
+    let mut lookahead = 4usize;
+    let mut max_tokens = 64usize;
+    let mut verify_exact = false;
+    let mut threads = default_threads();
+    let mut raw_prompt = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--draft" | "-d" if i + 1 < args.len() => { draft_spec = Some(args[i + 1].clone()); i += 2; }
+            "--prompt" | "-p" if i + 1 < args.len() => { prompt = args[i + 1].clone(); i += 2; }
+            "--lookahead" | "-k" if i + 1 < args.len() => { lookahead = args[i + 1].parse().unwrap_or(4).clamp(1, 16); i += 2; }
+            "--max-tokens" | "-n" if i + 1 < args.len() => { max_tokens = args[i + 1].parse().unwrap_or(64).clamp(1, 512); i += 2; }
+            "--threads" if i + 1 < args.len() => { threads = args[i + 1].parse().unwrap_or(threads); i += 2; }
+            "--verify-exact" => { verify_exact = true; i += 1; }
+            "--raw" => { raw_prompt = true; i += 1; }
+            _ => { i += 1; }
+        }
+    }
+    let draft_spec = draft_spec.unwrap_or_else(|| {
+        if target_spec.contains("gemma") {
+            "gemma-3-270m".to_string()
+        } else {
+            "smollm2-135m".to_string()
+        }
+    });
+
+    let (tgt_path, tgt_preset) = resolve_model_arg(&target_spec, true).unwrap_or_else(|e| {
+        eprintln!("Error resolving target model '{target_spec}': {e}");
+        std::process::exit(1);
+    });
+    let (dft_path, dft_preset) = resolve_model_arg(&draft_spec, true).unwrap_or_else(|e| {
+        eprintln!("Error resolving draft model '{draft_spec}': {e}");
+        std::process::exit(1);
+    });
+
+    let t_load = Instant::now();
+    let tgt_q8 = tgt_preset.map(|p| p.recommend_q8_head).unwrap_or(true);
+    let dft_q8 = dft_preset.map(|p| p.recommend_q8_head).unwrap_or(true);
+    let target = GgufBitnetModel::load_with_options(&tgt_path, LoadOptions { q8_head: tgt_q8 })
+        .unwrap_or_else(|e| { eprintln!("Failed to load target GGUF: {e}"); std::process::exit(1); });
+    let draft = GgufBitnetModel::load_with_options(&dft_path, LoadOptions { q8_head: dft_q8 })
+        .unwrap_or_else(|e| { eprintln!("Failed to load draft GGUF: {e}"); std::process::exit(1); });
+    let pool = TmacPool::new(threads);
+
+    if target.cfg.vocab_size != draft.cfg.vocab_size {
+        eprintln!(
+            "Warning: target vocab ({}) != draft vocab ({}); speculative decoding requires a matching tokenizer family (e.g. gemma-3-1b + gemma-3-270m).",
+            target.cfg.vocab_size, draft.cfg.vocab_size
+        );
+    }
+
+    let formatted = if raw_prompt {
+        prompt.clone()
+    } else {
+        target.tokenizer.format_chat_prompt("You are a helpful, concise AI assistant.", &[], &prompt)
+    };
+    let prompt_ids = target.tokenizer.encode(&formatted, true);
+
+    term::print_card(
+        &format!("{} {}", term::bold_cyan("bitnet-tryte Speculative"), term::dim("· Exact Batched-GEMM Speculative Decoding")),
+        &[
+            format!("{} {} ({}L, d={})", term::dim("Target   :"), term::emerald(&target_spec), target.cfg.n_layers, target.cfg.d_model),
+            format!("{} {} ({}L, d={}) · K={lookahead}", term::dim("Draft    :"), term::cyan(&draft_spec), draft.cfg.n_layers, draft.cfg.d_model),
+            format!("{} {:.2} s · {} threads · {} prompt tokens", term::dim("Loaded   :"), t_load.elapsed().as_secs_f64(), threads, prompt_ids.len()),
+        ],
+    );
+
+    println!();
+    term::print_divider("Speculative Output");
+    let stats = target.speculative_generate_greedy(
+        &draft,
+        &prompt_ids,
+        max_tokens,
+        lookahead,
+        &pool,
+        |piece| {
+            print!("{piece}");
+            let _ = io::stdout().flush();
+        },
+    );
+    println!();
+    let spec_ids = &stats.generated_ids;
+    let spec_ms = stats.elapsed_s * 1000.0;
+    let spec_tps = spec_ids.len() as f64 / stats.elapsed_s.max(1e-9);
+    let accept_pct = if stats.total_draft > 0 {
+        100.0 * stats.accepted_draft as f64 / stats.total_draft as f64
+    } else {
+        0.0
+    };
+    println!(
+        "\n{}",
+        term::dim(&format!(
+            "[Speculative · {} tok in {:.0} ms ({:.2} tok/s) · accepted {}/{} ({:.1}%) · {} target rounds]",
+            spec_ids.len(), spec_ms, spec_tps,
+            stats.accepted_draft, stats.total_draft, accept_pct, stats.rounds
+        ))
+    );
+
+    if verify_exact {
+        let mut cache = GgufKvCache::new_with_mode(target.cfg.n_layers, KvQuantMode::Q8);
+        let mut sc = ForwardScratch::new(&target.cfg);
+        target.prefill_incremental(&prompt_ids, &mut cache, &mut sc, &pool);
+        let t_base = Instant::now();
+        let mut base_ids = Vec::with_capacity(max_tokens);
+        let mut next_tok = sc
+            .logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i as u32)
+            .unwrap_or(0);
+        let mut pos = prompt_ids.len();
+        for step in 0..max_tokens {
+            if target.tokenizer.is_stop_token(next_tok) {
+                break;
+            }
+            base_ids.push(next_tok);
+            if step + 1 >= max_tokens {
+                break;
+            }
+            target.forward_token_pooled(next_tok, pos, &mut cache, &mut sc, &pool, true);
+            pos += 1;
+            next_tok = sc
+                .logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, _)| i as u32)
+                .unwrap_or(0);
+        }
+        let base_ms = t_base.elapsed().as_secs_f64() * 1000.0;
+        let base_tps = base_ids.len() as f64 / (base_ms / 1000.0).max(1e-9);
+        let speedup = spec_tps / base_tps.max(1e-9);
+        let exact = *spec_ids == base_ids;
+        let mut matching = 0usize;
+        for (a, b) in spec_ids.iter().zip(base_ids.iter()) {
+            if a == b { matching += 1; } else { break; }
+        }
+        println!(
+            "{} Baseline greedy: {} tok in {:.0} ms ({:.2} tok/s) | Speedup: {:.2}x | Exact parity: {} ({}/{})",
+            if exact { term::bold_emerald("✓") } else { term::bold_amber("!") },
+            base_ids.len(),
+            base_ms,
+            base_tps,
+            speedup,
+            if exact { "100% BIT-EXACT" } else { "DIFF" },
+            matching,
+            base_ids.len().max(spec_ids.len()),
+        );
+    }
+}
+
+fn cmd_transcribe(args: &[String]) {
+    if args.is_empty() {
+        eprintln!(
+            "Usage: bitnet-tryte transcribe <audio.wav> [--model path/ggml-tiny.en-q8_0.bin] [--threads N]"
+        );
+        std::process::exit(2);
+    }
+    let wav_path = Path::new(&args[0]);
+    let mut model_arg: Option<String> = None;
+    let mut threads = default_threads();
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model" | "-m" if i + 1 < args.len() => { model_arg = Some(args[i + 1].clone()); i += 2; }
+            "--threads" if i + 1 < args.len() => { threads = args[i + 1].parse().unwrap_or(threads); i += 2; }
+            _ => { i += 1; }
+        }
+    }
+
+    let model_path = if let Some(ref m) = model_arg {
+        std::path::PathBuf::from(m)
+    } else {
+        download_cached_asset(
+            WHISPER_TINY_EN_URL,
+            WHISPER_TINY_EN_FILENAME,
+            "Whisper Tiny.en (Q8_0)",
+            Some(44),
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("Failed to download/locate Whisper model: {e}");
+            std::process::exit(1);
+        })
+    };
+
+    let t_load = Instant::now();
+    let whisper = WhisperModel::load(&model_path).unwrap_or_else(|e| {
+        eprintln!("Failed to load Whisper GGML '{}': {e}", model_path.display());
+        std::process::exit(1);
+    });
+    let wav_bytes = std::fs::read(wav_path).unwrap_or_else(|e| {
+        eprintln!("Failed to read WAV '{}': {e}", wav_path.display());
+        std::process::exit(1);
+    });
+    let pool = TmacPool::new(threads);
+
+    term::print_card(
+        &format!("{} {}", term::bold_cyan("bitnet-tryte Voice"), term::dim("· Zero-Crate Whisper-Tiny Speech-to-Text")),
+        &[
+            format!("{} {} ({}L enc / {}L dec, {:.2} s)", term::dim("Model :"), term::emerald(model_path.file_name().and_then(|s| s.to_str()).unwrap_or("whisper")), whisper.hp.n_audio_layer, whisper.hp.n_text_layer, t_load.elapsed().as_secs_f64()),
+            format!("{} {} ({} B)", term::dim("Audio :"), wav_path.display(), wav_bytes.len()),
+        ],
+    );
+
+    let res = whisper.transcribe_wav_bytes(&wav_bytes, &pool).unwrap_or_else(|e| {
+        eprintln!("Transcription error: {e}");
+        std::process::exit(1);
+    });
+    println!();
+    term::print_divider("Transcript");
+    println!("{}", res.text);
+    println!(
+        "\n{}",
+        term::dim(&format!(
+            "[Whisper-Tiny · audio={:.2}s · mel={:.0}ms · enc={:.0}ms · dec={:.0}ms · {} tokens · {:.2}x realtime]",
+            res.audio_sec,
+            res.mel_ms,
+            res.encode_ms,
+            res.decode_ms,
+            res.tokens.len(),
+            res.audio_sec / ((res.mel_ms + res.encode_ms + res.decode_ms) / 1000.0).max(1e-9)
+        ))
+    );
+}
+
+fn cmd_mcp(args: &[String]) {
+    let mut root_dir = std::path::PathBuf::from(".");
+    let mut vault_path: Option<std::path::PathBuf> = None;
+    let mut model_spec = default_local_model_spec();
+    let mut whisper_path: Option<std::path::PathBuf> = None;
+    let mut threads = default_threads();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" | "-d" if i + 1 < args.len() => { root_dir = std::path::PathBuf::from(&args[i + 1]); i += 2; }
+            "--vault" if i + 1 < args.len() => { vault_path = Some(std::path::PathBuf::from(&args[i + 1])); i += 2; }
+            "--model" | "-m" if i + 1 < args.len() => { model_spec = args[i + 1].clone(); i += 2; }
+            "--whisper" if i + 1 < args.len() => { whisper_path = Some(std::path::PathBuf::from(&args[i + 1])); i += 2; }
+            "--threads" if i + 1 < args.len() => { threads = args[i + 1].parse().unwrap_or(threads); i += 2; }
+            _ => { i += 1; }
+        }
+    }
+    let mut ctx = McpContext::new(root_dir, vault_path, model_spec, whisper_path, threads);
+    if let Err(e) = run_mcp_stdio(&mut ctx) {
+        eprintln!("MCP stdio error: {e}");
+        std::process::exit(1);
+    }
+}
+
 fn main() {
     term::init();
     let args: Vec<String> = env::args().skip(1).collect();
@@ -2609,6 +2888,9 @@ fn main() {
         "ui" | "menu" | "dashboard" => cmd_ui(),
         "models" | "list" => print_presets_table_filtered(args.get(1).map(|s| s.as_str())),
         "vision" | "vlm" => cmd_vision(&args[1..]),
+        "transcribe" | "stt" | "whisper" => cmd_transcribe(&args[1..]),
+        "spec" | "speculative" => cmd_spec(&args[1..]),
+        "mcp" => cmd_mcp(&args[1..]),
         "rag" => cmd_rag(&args[1..]),
         "agent" => cmd_agent(&args[1..]),
         "search" => {

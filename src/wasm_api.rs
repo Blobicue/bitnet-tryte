@@ -15,6 +15,7 @@ use crate::tmac::{gemv_tmac, TmacMatrix, TmacPool};
 use crate::tokenizer::BpeTokenizer;
 use crate::transformer::verify_trytevm_parity;
 use crate::vision::{extract_pdf_text, format_smolvlm_image_prompt, ClipVisionModel, RgbImage};
+use crate::whisper::WhisperModel;
 use std::cell::RefCell;
 
 struct BenchState {
@@ -61,6 +62,7 @@ thread_local! {
     static GPU_F32_BUF: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
     static CHAIN_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static VISION_MODEL: RefCell<Option<ClipVisionModel>> = const { RefCell::new(None) };
+    static WHISPER_MODEL: RefCell<Option<WhisperModel>> = const { RefCell::new(None) };
 }
 
 fn set_result(s: String) -> usize {
@@ -1709,4 +1711,88 @@ pub unsafe extern "C" fn wasm_chain_load_rag_vault(ptr: *const u8, len: usize) -
         }
         Err(e) => set_result(format!("{{\"valid\":false,\"error\":{}}}", json_escape(&e.to_string()))),
     }
+}
+
+/// Load a `whisper.cpp` GGML audio model (`ggml-tiny.en-q8_0.bin`) into WASM memory for 100% local Voice STT.
+#[no_mangle]
+pub unsafe extern "C" fn wasm_whisper_load(ptr: *const u8, len: usize) -> usize {
+    let slice = std::slice::from_raw_parts(ptr, len);
+    match WhisperModel::from_bytes(slice) {
+        Ok(w) => {
+            let meta = format!(
+                "{{\"loaded\":true,\"audio_state\":{},\"audio_layers\":{},\"text_layers\":{},\"mels\":{},\"vocab\":{}}}",
+                w.hp.n_audio_state,
+                w.hp.n_audio_layer,
+                w.hp.n_text_layer,
+                w.hp.n_mels,
+                w.hp.n_vocab,
+            );
+            WHISPER_MODEL.with(|cell| *cell.borrow_mut() = Some(w));
+            set_result(meta)
+        }
+        Err(e) => set_result(format!("{{\"loaded\":false,\"error\":{}}}", json_escape(&e.to_string()))),
+    }
+}
+
+/// Transcribe mono 16 kHz f32 PCM samples (`ptr` points to `n_samples` `f32` values in `[-1, 1]`).
+#[no_mangle]
+pub unsafe extern "C" fn wasm_whisper_transcribe_pcm16k(ptr: *const f32, n_samples: usize) -> usize {
+    let pcm = std::slice::from_raw_parts(ptr, n_samples);
+    WHISPER_MODEL.with(|cell| {
+        let guard = cell.borrow();
+        let Some(w) = guard.as_ref() else {
+            return set_result(r#"{"error":"no Whisper model loaded"}"#.into());
+        };
+        let pool = TmacPool::new(1);
+        let res = w.transcribe_pcm_16k(pcm, &pool);
+        set_result(format!(
+            "{{\"text\":{},\"audio_sec\":{:.3},\"tokens\":{}}}",
+            json_escape(&res.text),
+            res.audio_sec,
+            res.tokens.len(),
+        ))
+    })
+}
+
+/// Transcribe a raw `.wav` file byte buffer (16-bit/8-bit PCM or 32-bit float, mono/stereo, any sample rate).
+#[no_mangle]
+pub unsafe extern "C" fn wasm_whisper_transcribe_wav(ptr: *const u8, len: usize) -> usize {
+    let wav = std::slice::from_raw_parts(ptr, len);
+    WHISPER_MODEL.with(|cell| {
+        let guard = cell.borrow();
+        let Some(w) = guard.as_ref() else {
+            return set_result(r#"{"error":"no Whisper model loaded"}"#.into());
+        };
+        let pool = TmacPool::new(1);
+        match w.transcribe_wav_bytes(wav, &pool) {
+            Ok(res) => set_result(format!(
+                "{{\"text\":{},\"audio_sec\":{:.3},\"tokens\":{}}}",
+                json_escape(&res.text),
+                res.audio_sec,
+                res.tokens.len(),
+            )),
+            Err(e) => set_result(format!("{{\"error\":{}}}", json_escape(&e))),
+        }
+    })
+}
+
+/// Report active SigLIP vision encoder metadata (for WebGPU / WASM multimodal status).
+#[no_mangle]
+pub extern "C" fn wasm_vision_status() -> usize {
+    VISION_MODEL.with(|cell| {
+        let guard = cell.borrow();
+        if let Some(v) = guard.as_ref() {
+            set_result(format!(
+                "{{\"loaded\":true,\"name\":{},\"image_size\":{},\"patch_size\":{},\"layers\":{},\"d_model\":{},\"proj_dim\":{}}}",
+                json_escape(&v.cfg.name),
+                v.cfg.image_size,
+                v.cfg.patch_size,
+                v.cfg.n_layers,
+                v.cfg.d_model,
+                v.cfg.projection_dim,
+            ))
+        } else {
+            set_result(r#"{"loaded":false}"#.into())
+        }
+    })
 }

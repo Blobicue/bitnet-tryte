@@ -13,6 +13,8 @@ pub mod gguf_model;
 pub mod hub;
 pub mod json;
 pub mod kernel;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod mcp;
 pub mod quantize;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod rag;
@@ -27,3 +29,4 @@ pub mod transformer;
 pub mod vision;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm_api;
+pub mod whisper;

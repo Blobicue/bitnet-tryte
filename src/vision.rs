@@ -325,17 +325,415 @@ impl RgbImage {
         Self::decode_bytes(&bytes)
     }
 
-    /// Decode PNG, BMP (24/32-bit), or PPM (`P6`/`P3`) from raw bytes (`0` crates).
+    /// Decode PNG, Baseline JPEG, BMP (24/32-bit), or PPM (`P6`/`P3`) from raw bytes (`0` crates).
     pub fn decode_bytes(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
             Self::decode_png(bytes)
+        } else if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+            Self::decode_jpeg(bytes)
         } else if bytes.len() >= 54 && &bytes[0..2] == b"BM" {
             Self::decode_bmp(bytes)
         } else if bytes.len() >= 3 && (&bytes[0..2] == b"P6" || &bytes[0..2] == b"P3") {
             Self::decode_ppm(bytes)
         } else {
-            Err("unsupported image format (supported natively: PNG, BMP, PPM; browser also decodes JPEG/WebP via canvas)".into())
+            Err("unsupported image format (supported natively: JPEG, PNG, BMP, PPM)".into())
         }
+    }
+
+    /// Pure-Rust zero-crate Baseline DCT JPEG (`SOF0`) decoder (YCbCr 4:4:4, 4:2:2, 4:2:0 & Grayscale).
+    fn decode_jpeg(bytes: &[u8]) -> Result<Self, String> {
+        const ZIGZAG: [usize; 64] = [
+            0, 1, 8, 16, 9, 2, 3, 10,
+            17, 24, 32, 25, 18, 11, 4, 5,
+            12, 19, 26, 33, 40, 48, 41, 34,
+            27, 20, 13, 6, 7, 14, 21, 28,
+            35, 42, 49, 56, 57, 50, 43, 36,
+            29, 22, 15, 23, 30, 37, 44, 51,
+            58, 59, 52, 45, 38, 31, 39, 46,
+            53, 60, 61, 54, 47, 55, 62, 63,
+        ];
+
+        #[derive(Clone, Default)]
+        struct JpegHuff {
+            symbols: Vec<u8>,
+            max_code: [i32; 16],
+            val_offset: [i32; 16],
+            valid: bool,
+        }
+        impl JpegHuff {
+            fn build(counts: [u8; 16], symbols: Vec<u8>) -> Self {
+                let mut max_code = [-1i32; 16];
+                let mut val_offset = [0i32; 16];
+                let mut code = 0i32;
+                let mut idx = 0i32;
+                for i in 0..16 {
+                    let cnt = counts[i] as i32;
+                    if cnt > 0 {
+                        val_offset[i] = idx - code;
+                        idx += cnt;
+                        code += cnt;
+                        max_code[i] = code - 1;
+                    }
+                    code <<= 1;
+                }
+                Self { symbols, max_code, val_offset, valid: true }
+            }
+        }
+
+        #[derive(Clone, Copy, Default)]
+        struct Comp {
+            id: u8,
+            h_samp: usize,
+            v_samp: usize,
+            qt_id: usize,
+            dc_id: usize,
+            ac_id: usize,
+            dc_pred: i32,
+        }
+
+        let mut qtables = [[1u16; 64]; 4];
+        let mut dc_huff: [JpegHuff; 4] = Default::default();
+        let mut ac_huff: [JpegHuff; 4] = Default::default();
+        let mut width = 0usize;
+        let mut height = 0usize;
+        let mut comps: Vec<Comp> = Vec::new();
+        let mut restart_interval = 0usize;
+        let mut pos = 2usize;
+
+        while pos + 1 < bytes.len() {
+            if bytes[pos] != 0xFF {
+                pos += 1;
+                continue;
+            }
+            while pos < bytes.len() && bytes[pos] == 0xFF {
+                pos += 1;
+            }
+            if pos >= bytes.len() {
+                break;
+            }
+            let marker = bytes[pos];
+            pos += 1;
+            if marker == 0xD9 {
+                break; // EOI
+            }
+            if marker == 0x00 || (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
+                continue;
+            }
+            if pos + 2 > bytes.len() {
+                return Err("truncated JPEG marker length".into());
+            }
+            let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+            if seg_len < 2 || pos + seg_len > bytes.len() {
+                return Err("invalid JPEG segment length".into());
+            }
+            let seg = &bytes[pos + 2..pos + seg_len];
+            pos += seg_len;
+
+            match marker {
+                0xDB => {
+                    // DQT
+                    let mut p = 0;
+                    while p < seg.len() {
+                        let pq_tq = seg[p];
+                        p += 1;
+                        let prec = pq_tq >> 4;
+                        let tq = (pq_tq & 0x0F) as usize;
+                        if tq >= 4 {
+                            return Err("invalid JPEG DQT id".into());
+                        }
+                        if prec == 0 {
+                            if p + 64 > seg.len() { return Err("truncated DQT".into()); }
+                            for i in 0..64 {
+                                qtables[tq][i] = seg[p + i] as u16;
+                            }
+                            p += 64;
+                        } else {
+                            if p + 128 > seg.len() { return Err("truncated 16-bit DQT".into()); }
+                            for i in 0..64 {
+                                qtables[tq][i] = u16::from_be_bytes([seg[p + i * 2], seg[p + i * 2 + 1]]);
+                            }
+                            p += 128;
+                        }
+                    }
+                }
+                0xC4 => {
+                    // DHT
+                    let mut p = 0;
+                    while p < seg.len() {
+                        let tc_th = seg[p];
+                        p += 1;
+                        let tc = tc_th >> 4;
+                        let th = (tc_th & 0x0F) as usize;
+                        if th >= 4 || p + 16 > seg.len() {
+                            return Err("invalid JPEG DHT".into());
+                        }
+                        let mut counts = [0u8; 16];
+                        counts.copy_from_slice(&seg[p..p + 16]);
+                        p += 16;
+                        let total: usize = counts.iter().map(|&c| c as usize).sum();
+                        if p + total > seg.len() {
+                            return Err("truncated JPEG DHT symbols".into());
+                        }
+                        let tbl = JpegHuff::build(counts, seg[p..p + total].to_vec());
+                        p += total;
+                        if tc == 0 { dc_huff[th] = tbl; } else { ac_huff[th] = tbl; }
+                    }
+                }
+                0xDD => {
+                    if seg.len() >= 2 {
+                        restart_interval = u16::from_be_bytes([seg[0], seg[1]]) as usize;
+                    }
+                }
+                0xC0 | 0xC1 => {
+                    // SOF0 Baseline DCT (and SOF1 Extended Sequential)
+                    if seg.len() < 6 { return Err("truncated JPEG SOF".into()); }
+                    let prec = seg[0];
+                    if prec != 8 { return Err(format!("JPEG {prec}-bit precision unsupported")); }
+                    height = u16::from_be_bytes([seg[1], seg[2]]) as usize;
+                    width = u16::from_be_bytes([seg[3], seg[4]]) as usize;
+                    let ncomp = seg[5] as usize;
+                    if (ncomp != 1 && ncomp != 3) || seg.len() < 6 + ncomp * 3 {
+                        return Err(format!("unsupported JPEG component count {ncomp}"));
+                    }
+                    comps.clear();
+                    for c in 0..ncomp {
+                        let id = seg[6 + c * 3];
+                        let hv = seg[6 + c * 3 + 1];
+                        let qt_id = (seg[6 + c * 3 + 2] as usize).min(3);
+                        comps.push(Comp {
+                            id,
+                            h_samp: ((hv >> 4) as usize).max(1),
+                            v_samp: ((hv & 0x0F) as usize).max(1),
+                            qt_id,
+                            dc_id: 0,
+                            ac_id: 0,
+                            dc_pred: 0,
+                        });
+                    }
+                }
+                0xC2 => return Err("progressive JPEG (SOF2) not supported natively (convert to baseline JPEG or PNG)".into()),
+                0xDA => {
+                    // SOS -> decode scan!
+                    if width == 0 || height == 0 || comps.is_empty() {
+                        return Err("JPEG SOS before SOF0".into());
+                    }
+                    let ns = seg[0] as usize;
+                    if seg.len() < 1 + ns * 2 {
+                        return Err("truncated JPEG SOS".into());
+                    }
+                    for i in 0..ns {
+                        let cid = seg[1 + i * 2];
+                        let td_ta = seg[2 + i * 2];
+                        if let Some(c) = comps.iter_mut().find(|x| x.id == cid) {
+                            c.dc_id = ((td_ta >> 4) as usize).min(3);
+                            c.ac_id = ((td_ta & 0x0F) as usize).min(3);
+                        }
+                    }
+
+                    struct JpegBits<'a> {
+                        data: &'a [u8],
+                        pos: usize,
+                        buf: u32,
+                        cnt: i32,
+                    }
+                    impl<'a> JpegBits<'a> {
+                        fn fill(&mut self, n: i32) {
+                            while self.cnt < n {
+                                let b = if self.pos < self.data.len() {
+                                    let v = self.data[self.pos];
+                                    self.pos += 1;
+                                    if v == 0xFF {
+                                        if self.pos < self.data.len() && self.data[self.pos] == 0x00 {
+                                            self.pos += 1;
+                                            0xFF
+                                        } else {
+                                            // Marker encountered — rewind and pad with zeros
+                                            self.pos = self.pos.saturating_sub(1);
+                                            0x00
+                                        }
+                                    } else {
+                                        v
+                                    }
+                                } else {
+                                    0
+                                };
+                                self.buf = (self.buf << 8) | (b as u32);
+                                self.cnt += 8;
+                            }
+                        }
+                        fn read_bits(&mut self, n: i32) -> i32 {
+                            if n == 0 { return 0; }
+                            self.fill(n);
+                            self.cnt -= n;
+                            ((self.buf >> self.cnt) & ((1u32 << n) - 1)) as i32
+                        }
+                        fn decode_huff(&mut self, h: &JpegHuff) -> Result<u8, String> {
+                            if !h.valid { return Err("missing JPEG Huffman table".into()); }
+                            let mut code = 0i32;
+                            for i in 0..16 {
+                                code = (code << 1) | self.read_bits(1);
+                                if h.max_code[i] >= 0 && code <= h.max_code[i] {
+                                    let idx = (code + h.val_offset[i]) as usize;
+                                    return h.symbols.get(idx).copied().ok_or_else(|| "JPEG huff idx OOB".into());
+                                }
+                            }
+                            Err("invalid JPEG Huffman code".into())
+                        }
+                        fn extend(val: i32, bits: i32) -> i32 {
+                            if bits == 0 { return 0; }
+                            let half = 1 << (bits - 1);
+                            if val < half { val - ((1 << bits) - 1) } else { val }
+                        }
+                        fn skip_restart(&mut self) {
+                            self.buf = 0;
+                            self.cnt = 0;
+                            while self.pos + 1 < self.data.len() {
+                                if self.data[self.pos] == 0xFF && (0xD0..=0xD7).contains(&self.data[self.pos + 1]) {
+                                    self.pos += 2;
+                                    break;
+                                }
+                                if self.data[self.pos] != 0xFF {
+                                    break;
+                                }
+                                self.pos += 1;
+                            }
+                        }
+                    }
+
+                    // Precompute 8x8 cosine table for exact separable IDCT
+                    let mut cos_tbl = [[0.0f32; 8]; 8];
+                    for u in 0..8 {
+                        let cu = if u == 0 { std::f32::consts::FRAC_1_SQRT_2 } else { 1.0 };
+                        for x in 0..8 {
+                            cos_tbl[u][x] = 0.5 * cu * (((2 * x + 1) * u) as f32 * std::f32::consts::PI / 16.0).cos();
+                        }
+                    }
+                    let idct_8x8 = |coeff: &[f32; 64], out: &mut [f32; 64]| {
+                        let mut tmp = [0.0f32; 64];
+                        for y in 0..8 {
+                            for x in 0..8 {
+                                let mut s = 0.0f32;
+                                for u in 0..8 {
+                                    s += coeff[y * 8 + u] * cos_tbl[u][x];
+                                }
+                                tmp[y * 8 + x] = s;
+                            }
+                        }
+                        for x in 0..8 {
+                            for y in 0..8 {
+                                let mut s = 0.0f32;
+                                for v in 0..8 {
+                                    s += tmp[v * 8 + x] * cos_tbl[v][y];
+                                }
+                                out[y * 8 + x] = (s + 128.0).clamp(0.0, 255.0);
+                            }
+                        }
+                    };
+
+                    let max_h = comps.iter().map(|c| c.h_samp).max().unwrap_or(1);
+                    let max_v = comps.iter().map(|c| c.v_samp).max().unwrap_or(1);
+                    let mcu_w = max_h * 8;
+                    let mcu_h = max_v * 8;
+                    let mcu_cols = width.div_ceil(mcu_w);
+                    let mcu_rows = height.div_ceil(mcu_h);
+
+                    let mut jb = JpegBits { data: bytes, pos, buf: 0, cnt: 0 };
+                    let mut rgb = vec![0u8; width * height * 3];
+                    let mut mcu_count = 0usize;
+
+                    for my in 0..mcu_rows {
+                        for mx in 0..mcu_cols {
+                            if restart_interval > 0 && mcu_count > 0 && (mcu_count % restart_interval) == 0 {
+                                jb.skip_restart();
+                                for c in &mut comps {
+                                    c.dc_pred = 0;
+                                }
+                            }
+                            let mut comp_planes: Vec<Vec<f32>> = Vec::with_capacity(comps.len());
+                            for ci in 0..comps.len() {
+                                let hs = comps[ci].h_samp;
+                                let vs = comps[ci].v_samp;
+                                let qt = &qtables[comps[ci].qt_id];
+                                let mut plane = vec![128.0f32; hs * 8 * vs * 8];
+                                for by in 0..vs {
+                                    for bx in 0..hs {
+                                        let mut zz = [0i32; 64];
+                                        let dc_len = jb.decode_huff(&dc_huff[comps[ci].dc_id])? as i32;
+                                        let diff = JpegBits::extend(jb.read_bits(dc_len), dc_len);
+                                        comps[ci].dc_pred += diff;
+                                        zz[0] = comps[ci].dc_pred;
+
+                                        let mut k = 1usize;
+                                        while k < 64 {
+                                            let rs = jb.decode_huff(&ac_huff[comps[ci].ac_id])?;
+                                            if rs == 0x00 {
+                                                break; // EOB
+                                            }
+                                            let run = (rs >> 4) as usize;
+                                            let size = (rs & 0x0F) as i32;
+                                            if rs == 0xF0 {
+                                                k += 16;
+                                                continue;
+                                            }
+                                            k += run;
+                                            if k >= 64 {
+                                                break;
+                                            }
+                                            zz[k] = JpegBits::extend(jb.read_bits(size), size);
+                                            k += 1;
+                                        }
+                                        let mut deq = [0.0f32; 64];
+                                        for i in 0..64 {
+                                            deq[ZIGZAG[i]] = (zz[i] * (qt[i] as i32)) as f32;
+                                        }
+                                        let mut block = [0.0f32; 64];
+                                        idct_8x8(&deq, &mut block);
+                                        for py in 0..8 {
+                                            let dst_off = (by * 8 + py) * (hs * 8) + bx * 8;
+                                            plane[dst_off..dst_off + 8].copy_from_slice(&block[py * 8..py * 8 + 8]);
+                                        }
+                                    }
+                                }
+                                comp_planes.push(plane);
+                            }
+
+                            // Write MCU pixels into output RGB
+                            for dy in 0..mcu_h {
+                                let y = my * mcu_h + dy;
+                                if y >= height { continue; }
+                                for dx in 0..mcu_w {
+                                    let x = mx * mcu_w + dx;
+                                    if x >= width { continue; }
+                                    let o = (y * width + x) * 3;
+                                    if comps.len() == 1 {
+                                        let v = comp_planes[0][dy * (comps[0].h_samp * 8) + dx].round().clamp(0.0, 255.0) as u8;
+                                        rgb[o] = v; rgb[o + 1] = v; rgb[o + 2] = v;
+                                    } else {
+                                        let sample = |ci: usize| -> f32 {
+                                            let hs = comps[ci].h_samp;
+                                            let vs = comps[ci].v_samp;
+                                            let sx = (dx * hs) / max_h;
+                                            let sy = (dy * vs) / max_v;
+                                            comp_planes[ci][sy * (hs * 8) + sx]
+                                        };
+                                        let yv = sample(0);
+                                        let cb = sample(1) - 128.0;
+                                        let cr = sample(2) - 128.0;
+                                        rgb[o] = (yv + 1.402 * cr).round().clamp(0.0, 255.0) as u8;
+                                        rgb[o + 1] = (yv - 0.344_136 * cb - 0.714_136 * cr).round().clamp(0.0, 255.0) as u8;
+                                        rgb[o + 2] = (yv + 1.772 * cb).round().clamp(0.0, 255.0) as u8;
+                                    }
+                                }
+                            }
+                            mcu_count += 1;
+                        }
+                    }
+                    return Ok(Self { width, height, data: rgb });
+                }
+                _ => {}
+            }
+        }
+        Err("JPEG missing SOS scan data".into())
     }
 
     fn decode_png(bytes: &[u8]) -> Result<Self, String> {
@@ -1324,6 +1722,31 @@ impl ClipVisionModel {
     }
 }
 
+/// Zero-dependency RFC 4648 Base64 decoder (used for OpenAI `data:image/...;base64,...` URLs).
+pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' | b'\r' | b'\n' | b' ' | b'\t' => continue,
+            _ => return Err(format!("invalid base64 byte 0x{b:02X}")),
+        };
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
 /// Format exact SmolVLM / Idefics3 single-image prompt token IDs `(prefix_ids, suffix_ids)`
 /// wrapping the projected visual embeddings (`[64 × d_model]`).
 pub fn format_smolvlm_image_prompt(tok: &BpeTokenizer, question: &str) -> (Vec<u32>, Vec<u32>) {
@@ -1451,5 +1874,28 @@ mod tests {
         assert_eq!(&y[0..8], &[0.0, 100.0, 1.0, 101.0, 10.0, 110.0, 11.0, 111.0]);
         // Output token (1,1) gathers (2,2), (2,3), (3,2), (3,3)
         assert_eq!(&y[24..32], &[22.0, 122.0, 23.0, 123.0, 32.0, 132.0, 33.0, 133.0]);
+    }
+
+    #[test]
+    fn test_base64_and_jpeg_minimal_baseline_decode() {
+        assert_eq!(base64_decode("SGVsbG8gVHJ5dGUh").unwrap(), b"Hello Tryte!");
+        // Minimal valid 8x8 grayscale Baseline DCT JPEG (SOI + DQT + SOF0 + DHT + SOS + EOI)
+        let mut jpg = vec![0xFF, 0xD8];
+        // DQT table 0: all 1s
+        jpg.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
+        jpg.extend_from_slice(&[1u8; 64]);
+        // SOF0: 8-bit, 8x8, 1 component (id=1, 1x1, qt=0)
+        jpg.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x0B, 8, 0, 8, 0, 8, 1, 1, 0x11, 0]);
+        // DHT DC table 0: 1 symbol (0x00) of bit-length 1 (code '0')
+        jpg.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x00, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00]);
+        // DHT AC table 0: 1 symbol (0x00 = EOB) of bit-length 1 (code '0')
+        jpg.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00]);
+        // SOS: 1 component id=1, dc=0 ac=0, Ss=0 Se=63 AhAl=0, scan data 0x00 (DC=0 + AC EOB) + EOI
+        jpg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 1, 1, 0x00, 0, 63, 0, 0x00, 0xFF, 0xD9]);
+        let img = RgbImage::decode_bytes(&jpg).unwrap();
+        assert_eq!((img.width, img.height), (8, 8));
+        // DC=0 -> level-shifted 128 gray across all 64 pixels!
+        assert_eq!(img.data[0], 128);
+        assert_eq!(img.data[191], 128);
     }
 }
