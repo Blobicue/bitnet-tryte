@@ -414,9 +414,11 @@ unsafe fn eval_q8_row_range_neon_dotprod(
             a0 = vdotq_s32(a0, vld1q_s8(wp0.add(48)), x3);
             a1 = vdotq_s32(a1, vld1q_s8(wp1.add(48)), x3);
 
+            let p = vpaddq_s32(a0, a1);
+            let p2 = vpaddq_s32(p, p);
             let xs = *xs_base.add(b);
-            s0 += (vaddvq_s32(a0) as f32) * (*ws0.add(b) * xs);
-            s1 += (vaddvq_s32(a1) as f32) * (*ws1.add(b) * xs);
+            s0 += (vgetq_lane_s32::<0>(p2) as f32) * (*ws0.add(b) * xs);
+            s1 += (vgetq_lane_s32::<1>(p2) as f32) * (*ws1.add(b) * xs);
 
             wp0 = wp0.add(64);
             wp1 = wp1.add(64);
@@ -829,6 +831,8 @@ struct Q32InputVec {
     scales: Vec<f32>,
     /// Exact float sum of each 32-element activation block (for `Q4_K` `- min * sum(x)` term).
     sums: Vec<f32>,
+    /// Exact `i32` sum of each 16-element quantized activation sub-block (for `Q2_K` `- dmin * m * sum(q_x)`).
+    q_sums_16: Vec<i32>,
 }
 
 impl Q32InputVec {
@@ -837,6 +841,7 @@ impl Q32InputVec {
         let mut quants = vec![0i8; x.len()];
         let mut scales = vec![0.0f32; nb];
         let mut sums = vec![0.0f32; nb];
+        let mut q_sums_16 = vec![0i32; nb * 2];
         for b in 0..nb {
             let off = b * 32;
             let mut amax = 0.0f32;
@@ -849,11 +854,22 @@ impl Q32InputVec {
             sums[b] = s;
             scales[b] = amax / 127.0;
             let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
-            for i in 0..32 {
-                quants[off + i] = (x[off + i] * inv).round().clamp(-127.0, 127.0) as i8;
+            let mut qs0 = 0i32;
+            for i in 0..16 {
+                let q = (x[off + i] * inv).round().clamp(-127.0, 127.0) as i8;
+                quants[off + i] = q;
+                qs0 += q as i32;
             }
+            let mut qs1 = 0i32;
+            for i in 16..32 {
+                let q = (x[off + i] * inv).round().clamp(-127.0, 127.0) as i8;
+                quants[off + i] = q;
+                qs1 += q as i32;
+            }
+            q_sums_16[b * 2] = qs0;
+            q_sums_16[b * 2 + 1] = qs1;
         }
-        Self { quants, scales, sums }
+        Self { quants, scales, sums, q_sums_16 }
     }
 }
 
@@ -1418,10 +1434,47 @@ unsafe fn eval_q8_mat_row_range_neon_dotprod(
 ) {
     use std::arch::aarch64::*;
     let bpr = mat.blocks_per_row;
+    let cols = mat.cols;
     let xq_base = xin.quants.as_ptr();
     let xs_base = xin.scales.as_ptr();
-    for r in row_start..row_end {
-        let mut wp = mat.qs.as_ptr().add(r * mat.cols);
+    let mut r = row_start;
+    while r + 2 <= row_end {
+        let mut wp0 = mat.qs.as_ptr().add(r * cols);
+        let mut wp1 = wp0.add(cols);
+        let ws0 = mat.scales.as_ptr().add(r * bpr);
+        let ws1 = ws0.add(bpr);
+        let mut xp = xq_base;
+        let mut s0 = 0.0f32;
+        let mut s1 = 0.0f32;
+        for b in 0..bpr {
+            let x0 = vld1q_s8(xp);
+            let x1 = vld1q_s8(xp.add(16));
+
+            let mut a0 = vdupq_n_s32(0);
+            let mut a1 = vdupq_n_s32(0);
+
+            a0 = vdotq_s32(a0, vld1q_s8(wp0), x0);
+            a1 = vdotq_s32(a1, vld1q_s8(wp1), x0);
+            a0 = vdotq_s32(a0, vld1q_s8(wp0.add(16)), x1);
+            a1 = vdotq_s32(a1, vld1q_s8(wp1.add(16)), x1);
+
+            let p = vpaddq_s32(a0, a1);
+            let p2 = vpaddq_s32(p, p);
+            let xs = *xs_base.add(b);
+            s0 += (vgetq_lane_s32::<0>(p2) as f32) * (*ws0.add(b) * xs);
+            s1 += (vgetq_lane_s32::<1>(p2) as f32) * (*ws1.add(b) * xs);
+
+            wp0 = wp0.add(32);
+            wp1 = wp1.add(32);
+            xp = xp.add(32);
+        }
+        let o = r - row_start;
+        out[o] = s0;
+        out[o + 1] = s1;
+        r += 2;
+    }
+    while r < row_end {
+        let mut wp = mat.qs.as_ptr().add(r * cols);
         let ws = mat.scales.as_ptr().add(r * bpr);
         let mut xp = xq_base;
         let mut sum = 0.0f32;
@@ -1434,6 +1487,7 @@ unsafe fn eval_q8_mat_row_range_neon_dotprod(
             xp = xp.add(32);
         }
         out[r - row_start] = sum;
+        r += 1;
     }
 }
 
@@ -1661,14 +1715,94 @@ unsafe fn eval_q2k_row_range_neon_dotprod(
     let sbpr = mat.super_blocks_per_row;
     let lut = f16_lut();
     let mask3 = vdupq_n_u8(3);
-    let ones = vdupq_n_s8(1);
     let zero = vdupq_n_s32(0);
     let xq_base = xin.quants.as_ptr();
     let xs_base = xin.scales.as_ptr();
-    for r in row_start..row_end {
-        let mut bp = mat.raw.as_ptr().add(r * sbpr * 84);
+    let xsum_base = xin.q_sums_16.as_ptr();
+    let row_bytes = sbpr * 84;
+    let mut r = row_start;
+    while r + 2 <= row_end {
+        let mut bp0 = mat.raw.as_ptr().add(r * row_bytes);
+        let mut bp1 = bp0.add(row_bytes);
         let mut xp = xq_base;
         let mut xsp = xs_base;
+        let mut xsump = xsum_base;
+        let mut sum0 = 0.0f32;
+        let mut sum1 = 0.0f32;
+        for _sb in 0..sbpr {
+            let scales0 = bp0;
+            let qp0 = bp0.add(16);
+            let d0 = *lut.get_unchecked(u16::from_le_bytes([*bp0.add(80), *bp0.add(81)]) as usize);
+            let dmin0 = *lut.get_unchecked(u16::from_le_bytes([*bp0.add(82), *bp0.add(83)]) as usize);
+
+            let scales1 = bp1;
+            let qp1 = bp1.add(16);
+            let d1 = *lut.get_unchecked(u16::from_le_bytes([*bp1.add(80), *bp1.add(81)]) as usize);
+            let dmin1 = *lut.get_unchecked(u16::from_le_bytes([*bp1.add(82), *bp1.add(83)]) as usize);
+
+            let mut is = 0usize;
+            let mut d_acc0 = 0.0f32;
+            let mut m_acc0 = 0.0f32;
+            let mut d_acc1 = 0.0f32;
+            let mut m_acc1 = 0.0f32;
+            for half in 0..2 {
+                let mut q0_a = vld1q_u8(qp0.add(half * 32));
+                let mut q0_b = vld1q_u8(qp0.add(half * 32 + 16));
+                let mut q1_a = vld1q_u8(qp1.add(half * 32));
+                let mut q1_b = vld1q_u8(qp1.add(half * 32 + 16));
+                for _j in 0..4 {
+                    let sc0_0 = *scales0.add(is);
+                    let sc0_1 = *scales0.add(is + 1);
+                    let sc1_0 = *scales1.add(is);
+                    let sc1_1 = *scales1.add(is + 1);
+                    is += 2;
+                    let x0 = vld1q_s8(xp);
+                    let x1 = vld1q_s8(xp.add(16));
+
+                    let a0_0 = vdotq_s32(zero, vreinterpretq_s8_u8(vandq_u8(q0_a, mask3)), x0);
+                    let a0_1 = vdotq_s32(zero, vreinterpretq_s8_u8(vandq_u8(q0_b, mask3)), x1);
+                    let a1_0 = vdotq_s32(zero, vreinterpretq_s8_u8(vandq_u8(q1_a, mask3)), x0);
+                    let a1_1 = vdotq_s32(zero, vreinterpretq_s8_u8(vandq_u8(q1_b, mask3)), x1);
+
+                    let p = vpaddq_s32(vpaddq_s32(a0_0, a0_1), vpaddq_s32(a1_0, a1_1));
+                    let xsum0 = *xsump;
+                    let xsum1 = *xsump.add(1);
+                    let xs_b = *xsp;
+
+                    let id0_0 = vgetq_lane_s32::<0>(p);
+                    let id0_1 = vgetq_lane_s32::<1>(p);
+                    let id1_0 = vgetq_lane_s32::<2>(p);
+                    let id1_1 = vgetq_lane_s32::<3>(p);
+
+                    d_acc0 += ((id0_0 * ((sc0_0 & 0x0F) as i32) + id0_1 * ((sc0_1 & 0x0F) as i32)) as f32) * xs_b;
+                    m_acc0 += ((xsum0 * ((sc0_0 >> 4) as i32) + xsum1 * ((sc0_1 >> 4) as i32)) as f32) * xs_b;
+                    d_acc1 += ((id1_0 * ((sc1_0 & 0x0F) as i32) + id1_1 * ((sc1_1 & 0x0F) as i32)) as f32) * xs_b;
+                    m_acc1 += ((xsum0 * ((sc1_0 >> 4) as i32) + xsum1 * ((sc1_1 >> 4) as i32)) as f32) * xs_b;
+
+                    q0_a = vshrq_n_u8::<2>(q0_a);
+                    q0_b = vshrq_n_u8::<2>(q0_b);
+                    q1_a = vshrq_n_u8::<2>(q1_a);
+                    q1_b = vshrq_n_u8::<2>(q1_b);
+                    xp = xp.add(32);
+                    xsp = xsp.add(1);
+                    xsump = xsump.add(2);
+                }
+            }
+            sum0 += d0 * d_acc0 - dmin0 * m_acc0;
+            sum1 += d1 * d_acc1 - dmin1 * m_acc1;
+            bp0 = bp0.add(84);
+            bp1 = bp1.add(84);
+        }
+        let o = r - row_start;
+        out[o] = sum0;
+        out[o + 1] = sum1;
+        r += 2;
+    }
+    while r < row_end {
+        let mut bp = mat.raw.as_ptr().add(r * row_bytes);
+        let mut xp = xq_base;
+        let mut xsp = xs_base;
+        let mut xsump = xsum_base;
         let mut sum = 0.0f32;
         for _sb in 0..sbpr {
             let scales = bp;
@@ -1690,9 +1824,9 @@ unsafe fn eval_q2k_row_range_neon_dotprod(
                     let x0 = vld1q_s8(xp);
                     let x1 = vld1q_s8(xp.add(16));
                     let idot0 = vaddvq_s32(vdotq_s32(zero, w0, x0));
-                    let xsum0 = vaddvq_s32(vdotq_s32(zero, ones, x0));
                     let idot1 = vaddvq_s32(vdotq_s32(zero, w1, x1));
-                    let xsum1 = vaddvq_s32(vdotq_s32(zero, ones, x1));
+                    let xsum0 = *xsump;
+                    let xsum1 = *xsump.add(1);
                     let xs_b = *xsp;
                     d_acc += ((idot0 * ((sc0 & 0x0F) as i32) + idot1 * ((sc1 & 0x0F) as i32)) as f32) * xs_b;
                     m_acc += ((xsum0 * ((sc0 >> 4) as i32) + xsum1 * ((sc1 >> 4) as i32)) as f32) * xs_b;
@@ -1700,12 +1834,14 @@ unsafe fn eval_q2k_row_range_neon_dotprod(
                     q1 = vshrq_n_u8::<2>(q1);
                     xp = xp.add(32);
                     xsp = xsp.add(1);
+                    xsump = xsump.add(2);
                 }
             }
             sum += d * d_acc - dmin * m_acc;
             bp = bp.add(84);
         }
         out[r - row_start] = sum;
+        r += 1;
     }
 }
 
@@ -1722,13 +1858,14 @@ unsafe fn eval_q2k_row_range_avx2(
     let sbpr = mat.super_blocks_per_row;
     let lut = f16_lut();
     let mask3 = _mm_set1_epi8(3);
-    let ones16 = _mm256_set1_epi16(1);
     let xq_base = xin.quants.as_ptr();
     let xs_base = xin.scales.as_ptr();
+    let xsum_base = xin.q_sums_16.as_ptr();
     for r in row_start..row_end {
         let mut bp = mat.raw.as_ptr().add(r * sbpr * 84);
         let mut xp = xq_base;
         let mut xsp = xs_base;
+        let mut xsump = xsum_base;
         let mut sum = 0.0f32;
         for _sb in 0..sbpr {
             let scales = bp;
@@ -1750,9 +1887,9 @@ unsafe fn eval_q2k_row_range_avx2(
                     let x0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(xp as *const __m128i));
                     let x1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(xp.add(16) as *const __m128i));
                     let idot0 = hsum256_epi32(_mm256_madd_epi16(w0, x0));
-                    let xsum0 = hsum256_epi32(_mm256_madd_epi16(ones16, x0));
                     let idot1 = hsum256_epi32(_mm256_madd_epi16(w1, x1));
-                    let xsum1 = hsum256_epi32(_mm256_madd_epi16(ones16, x1));
+                    let xsum0 = *xsump;
+                    let xsum1 = *xsump.add(1);
                     let xs_b = *xsp;
                     d_acc += ((idot0 * ((sc0 & 0x0F) as i32) + idot1 * ((sc1 & 0x0F) as i32)) as f32) * xs_b;
                     m_acc += ((xsum0 * ((sc0 >> 4) as i32) + xsum1 * ((sc1 >> 4) as i32)) as f32) * xs_b;
@@ -1760,6 +1897,7 @@ unsafe fn eval_q2k_row_range_avx2(
                     q1 = _mm_srli_epi16(q1, 2);
                     xp = xp.add(32);
                     xsp = xsp.add(1);
+                    xsump = xsump.add(2);
                 }
             }
             sum += d * d_acc - dmin * m_acc;
@@ -1781,14 +1919,15 @@ unsafe fn eval_q2k_row_range_wasm_simd128(
     let sbpr = mat.super_blocks_per_row;
     let lut = f16_lut();
     let mask3 = u8x16_splat(3);
-    let ones = i8x16_splat(1);
     let zero = i32x4_splat(0);
     let xq_base = xin.quants.as_ptr();
     let xs_base = xin.scales.as_ptr();
+    let xsum_base = xin.q_sums_16.as_ptr();
     for r in row_start..row_end {
         let mut bp = mat.raw.as_ptr().add(r * sbpr * 84);
         let mut xp = xq_base;
         let mut xsp = xs_base;
+        let mut xsump = xsum_base;
         let mut sum = 0.0f32;
         for _sb in 0..sbpr {
             let scales = bp;
@@ -1810,9 +1949,9 @@ unsafe fn eval_q2k_row_range_wasm_simd128(
                     let x0 = v128_load(xp as *const v128);
                     let x1 = v128_load(xp.add(16) as *const v128);
                     let idot0 = hsum_i32x4_wasm(dot16_i8_wasm_acc(zero, w0, x0));
-                    let xsum0 = hsum_i32x4_wasm(dot16_i8_wasm_acc(zero, ones, x0));
                     let idot1 = hsum_i32x4_wasm(dot16_i8_wasm_acc(zero, w1, x1));
-                    let xsum1 = hsum_i32x4_wasm(dot16_i8_wasm_acc(zero, ones, x1));
+                    let xsum0 = *xsump;
+                    let xsum1 = *xsump.add(1);
                     let xs_b = *xsp;
                     d_acc += ((idot0 * ((sc0 & 0x0F) as i32) + idot1 * ((sc1 & 0x0F) as i32)) as f32) * xs_b;
                     m_acc += ((xsum0 * ((sc0 >> 4) as i32) + xsum1 * ((sc1 >> 4) as i32)) as f32) * xs_b;
@@ -1820,6 +1959,7 @@ unsafe fn eval_q2k_row_range_wasm_simd128(
                     q1 = u8x16_shr(q1, 2);
                     xp = xp.add(32);
                     xsp = xsp.add(1);
+                    xsump = xsump.add(2);
                 }
             }
             sum += d * d_acc - dmin * m_acc;
@@ -1995,7 +2135,6 @@ unsafe fn eval_q2k_row_range_batched_neon_dotprod(
     let sbpr = mat.super_blocks_per_row;
     let lut = f16_lut();
     let mask03 = vdupq_n_u8(0x03);
-    let ones = vdupq_n_s8(1);
     let mut w_vecs = [vdupq_n_s8(0); 16];
     let mut dl = [0.0f32; 16];
     let mut ml = [0.0f32; 16];
@@ -2027,14 +2166,17 @@ unsafe fn eval_q2k_row_range_batched_neon_dotprod(
             }
             let q_off = sb * QK_K;
             let s_off = sb * 8;
+            let xsum_off = sb * 16;
             for k in 0..batch {
-                let xq = xins.get_unchecked(k).quants.as_ptr().add(q_off);
-                let xs = xins.get_unchecked(k).scales.as_ptr().add(s_off);
+                let xin = xins.get_unchecked(k);
+                let xq = xin.quants.as_ptr().add(q_off);
+                let xs = xin.scales.as_ptr().add(s_off);
+                let xsums = xin.q_sums_16.as_ptr().add(xsum_off);
                 let mut sb_sum = 0.0f32;
                 for ib in 0..16 {
                     let xv = vld1q_s8(xq.add(ib * 16));
                     let idot = vaddvq_s32(vdotq_s32(vdupq_n_s32(0), w_vecs[ib], xv));
-                    let xsum = vaddvq_s32(vdotq_s32(vdupq_n_s32(0), ones, xv));
+                    let xsum = *xsums.add(ib);
                     sb_sum += (dl[ib] * (idot as f32) - ml[ib] * (xsum as f32)) * *xs.add(ib / 2);
                 }
                 sums[k] += sb_sum;
@@ -2796,8 +2938,91 @@ unsafe fn eval_q4k_row_range_neon_dotprod(
     let xs_base = xin.scales.as_ptr();
     let xsum_base = xin.sums.as_ptr();
     let lut = f16_lut();
-    for r in row_start..row_end {
-        let mut bp = mat.raw.as_ptr().add(r * sbpr * 144);
+    let row_bytes = sbpr * 144;
+    let zero = vdupq_n_s32(0);
+    let mut r = row_start;
+    while r + 2 <= row_end {
+        let mut bp0 = mat.raw.as_ptr().add(r * row_bytes);
+        let mut bp1 = bp0.add(row_bytes);
+        let mut xp = xq_base;
+        let mut xsp = xs_base;
+        let mut xsump = xsum_base;
+        let mut sum0 = 0.0f32;
+        let mut sum1 = 0.0f32;
+        for _sb in 0..sbpr {
+            let d0 = *lut.get_unchecked(u16::from_le_bytes([*bp0, *bp0.add(1)]) as usize);
+            let dmin0 = *lut.get_unchecked(u16::from_le_bytes([*bp0.add(2), *bp0.add(3)]) as usize);
+            let sc_slice0 = std::slice::from_raw_parts(bp0.add(4), 12);
+            let mut qp0 = bp0.add(16);
+
+            let d1 = *lut.get_unchecked(u16::from_le_bytes([*bp1, *bp1.add(1)]) as usize);
+            let dmin1 = *lut.get_unchecked(u16::from_le_bytes([*bp1.add(2), *bp1.add(3)]) as usize);
+            let sc_slice1 = std::slice::from_raw_parts(bp1.add(4), 12);
+            let mut qp1 = bp1.add(16);
+
+            let mut d_acc0 = 0.0f32;
+            let mut m_acc0 = 0.0f32;
+            let mut d_acc1 = 0.0f32;
+            let mut m_acc1 = 0.0f32;
+
+            for chunk in 0..4 {
+                let is = chunk * 2;
+                let (s0_1, m0_1) = get_scale_min_k4(is, sc_slice0);
+                let (s0_2, m0_2) = get_scale_min_k4(is + 1, sc_slice0);
+                let (s1_1, m1_1) = get_scale_min_k4(is, sc_slice1);
+                let (s1_2, m1_2) = get_scale_min_k4(is + 1, sc_slice1);
+
+                let x0 = vld1q_s8(xp);
+                let x1 = vld1q_s8(xp.add(16));
+                let x2 = vld1q_s8(xp.add(32));
+                let x3 = vld1q_s8(xp.add(48));
+
+                let raw0_0 = vld1q_u8(qp0);
+                let raw0_1 = vld1q_u8(qp0.add(16));
+                let mut a0_1 = vdotq_s32(zero, vreinterpretq_s8_u8(vandq_u8(raw0_0, mask0f)), x0);
+                a0_1 = vdotq_s32(a0_1, vreinterpretq_s8_u8(vandq_u8(raw0_1, mask0f)), x1);
+                let mut a0_2 = vdotq_s32(zero, vreinterpretq_s8_u8(vshrq_n_u8::<4>(raw0_0)), x2);
+                a0_2 = vdotq_s32(a0_2, vreinterpretq_s8_u8(vshrq_n_u8::<4>(raw0_1)), x3);
+
+                let raw1_0 = vld1q_u8(qp1);
+                let raw1_1 = vld1q_u8(qp1.add(16));
+                let mut a1_1 = vdotq_s32(zero, vreinterpretq_s8_u8(vandq_u8(raw1_0, mask0f)), x0);
+                a1_1 = vdotq_s32(a1_1, vreinterpretq_s8_u8(vandq_u8(raw1_1, mask0f)), x1);
+                let mut a1_2 = vdotq_s32(zero, vreinterpretq_s8_u8(vshrq_n_u8::<4>(raw1_0)), x2);
+                a1_2 = vdotq_s32(a1_2, vreinterpretq_s8_u8(vshrq_n_u8::<4>(raw1_1)), x3);
+
+                let p = vpaddq_s32(vpaddq_s32(a0_1, a0_2), vpaddq_s32(a1_1, a1_2));
+                let pf = vcvtq_f32_s32(p);
+                let xs0 = *xsp;
+                let xs1 = *xsp.add(1);
+                let xm0 = *xsump;
+                let xm1 = *xsump.add(1);
+
+                d_acc0 += vgetq_lane_f32::<0>(pf) * ((s0_1 as f32) * xs0)
+                    + vgetq_lane_f32::<1>(pf) * ((s0_2 as f32) * xs1);
+                m_acc0 += (m0_1 as f32) * xm0 + (m0_2 as f32) * xm1;
+                d_acc1 += vgetq_lane_f32::<2>(pf) * ((s1_1 as f32) * xs0)
+                    + vgetq_lane_f32::<3>(pf) * ((s1_2 as f32) * xs1);
+                m_acc1 += (m1_1 as f32) * xm0 + (m1_2 as f32) * xm1;
+
+                qp0 = qp0.add(32);
+                qp1 = qp1.add(32);
+                xp = xp.add(64);
+                xsp = xsp.add(2);
+                xsump = xsump.add(2);
+            }
+            sum0 += d0 * d_acc0 - dmin0 * m_acc0;
+            sum1 += d1 * d_acc1 - dmin1 * m_acc1;
+            bp0 = bp0.add(144);
+            bp1 = bp1.add(144);
+        }
+        let o = r - row_start;
+        out[o] = sum0;
+        out[o + 1] = sum1;
+        r += 2;
+    }
+    while r < row_end {
+        let mut bp = mat.raw.as_ptr().add(r * row_bytes);
         let mut xp = xq_base;
         let mut xsp = xs_base;
         let mut xsump = xsum_base;
@@ -2842,6 +3067,7 @@ unsafe fn eval_q4k_row_range_neon_dotprod(
             bp = bp.add(144);
         }
         out[r - row_start] = sum;
+        r += 1;
     }
 }
 
@@ -3218,20 +3444,18 @@ unsafe fn eval_q6k_row_range_neon_dotprod(
                     );
 
                     let z = vdupq_n_s32(0);
-                    let d1 = vaddvq_s32(vdotq_s32(z, q1, vld1q_s8(xp.add(off))));
-                    let d2 = vaddvq_s32(vdotq_s32(z, q2, vld1q_s8(xp.add(32 + off))));
-                    let d3 = vaddvq_s32(vdotq_s32(z, q3, vld1q_s8(xp.add(64 + off))));
-                    let d4 = vaddvq_s32(vdotq_s32(z, q4, vld1q_s8(xp.add(96 + off))));
-
-                    let s1 = (*sc_h.add(seg) as i8) as f32;
-                    let s2 = (*sc_h.add(seg + 2) as i8) as f32;
-                    let s3 = (*sc_h.add(seg + 4) as i8) as f32;
-                    let s4 = (*sc_h.add(seg + 6) as i8) as f32;
-
-                    sb_acc += (d1 as f32) * (s1 * xs0)
-                        + (d2 as f32) * (s2 * xs1)
-                        + (d3 as f32) * (s3 * xs2)
-                        + (d4 as f32) * (s4 * xs3);
+                    let a1 = vdotq_s32(z, q1, vld1q_s8(xp.add(off)));
+                    let a2 = vdotq_s32(z, q2, vld1q_s8(xp.add(32 + off)));
+                    let a3 = vdotq_s32(z, q3, vld1q_s8(xp.add(64 + off)));
+                    let a4 = vdotq_s32(z, q4, vld1q_s8(xp.add(96 + off)));
+                    let dv = vcvtq_f32_s32(vpaddq_s32(vpaddq_s32(a1, a2), vpaddq_s32(a3, a4)));
+                    let sc_arr = [
+                        ((*sc_h.add(seg) as i8) as f32) * xs0,
+                        ((*sc_h.add(seg + 2) as i8) as f32) * xs1,
+                        ((*sc_h.add(seg + 4) as i8) as f32) * xs2,
+                        ((*sc_h.add(seg + 6) as i8) as f32) * xs3,
+                    ];
+                    sb_acc += vaddvq_f32(vmulq_f32(dv, vld1q_f32(sc_arr.as_ptr())));
                 }
                 xp = xp.add(128);
                 xsp = xsp.add(4);
@@ -4192,6 +4416,78 @@ impl LinearLayer {
         }
         (n_rows, cols_pad)
     }
+
+    /// Export a native 1.58-bit ternary (`Tmac` / `I2_S` / `TQ1_0` / `TQ2_0`) layer losslessly
+    /// into GPU `I2_256` format: `2` `u32` words per 32-weight block (`16` 2-bit codes `trit + 1 ∈ {0,1,2}`
+    /// per `u32`) + `1` `f32` scale per 256-weight super-block (`2.125 bits/weight`, `2.35×` smaller than `Q4_32`!).
+    /// Returns `Some((rows, cols_pad))` if ternary, or `None` for non-ternary quant formats.
+    pub fn export_i2_256(
+        &self,
+        dst_qs: &mut Vec<u32>,
+        dst_scales: &mut Vec<f32>,
+    ) -> Option<(usize, usize)> {
+        match self {
+            Self::Scaled(inner, s) => {
+                let res = inner.export_i2_256(dst_qs, dst_scales)?;
+                for sc in dst_scales.iter_mut() {
+                    *sc *= *s;
+                }
+                Some(res)
+            }
+            Self::Tmac(m) => {
+                let rows = m.rows;
+                let cols = m.cols;
+                let bpr = cols.div_ceil(Q32_BLOCK);
+                let cols_pad = bpr * Q32_BLOCK;
+                let sbpr = bpr.div_ceil(8);
+                let src_sbpr = cols / QK_K;
+                dst_qs.clear();
+                dst_scales.clear();
+                dst_qs.reserve(rows * bpr * 2);
+                dst_scales.reserve(rows * sbpr);
+
+                for r in 0..rows {
+                    let tile = r / TILE_ROWS;
+                    let r_local = r % TILE_ROWS;
+                    let tile_off = tile * m.quads * TILE_ROWS;
+                    for sb in 0..sbpr {
+                        let sc = match m.uniform_scale {
+                            Some(g) => g,
+                            None => m.block_scales[r * src_sbpr + sb.min(src_sbpr.saturating_sub(1))],
+                        };
+                        dst_scales.push(sc);
+                    }
+                    for b in 0..bpr {
+                        let c_base = b * 32;
+                        for wi in 0..2usize {
+                            let mut word = 0u32;
+                            for q_in_w in 0..4usize {
+                                let k = wi * 4 + q_in_w;
+                                let quad_idx = (c_base + k * 4) / 4;
+                                let byte = if quad_idx < m.quads {
+                                    m.data[tile_off + quad_idx * TILE_ROWS + r_local]
+                                } else {
+                                    pack_quad_tl1(0, 0, 0, 0)
+                                };
+                                let lo = byte & 0x0F;
+                                let hi = byte >> 4;
+                                let c0 = c_base + k * 4;
+                                let t0 = if c0 < cols { (lo % 3) as u32 } else { 1 };
+                                let t1 = if c0 + 1 < cols { (lo / 3) as u32 } else { 1 };
+                                let t2 = if c0 + 2 < cols { (hi % 3) as u32 } else { 1 };
+                                let t3 = if c0 + 3 < cols { (hi / 3) as u32 } else { 1 };
+                                let shift = q_in_w * 8;
+                                word |= (t0 | (t1 << 2) | (t2 << 4) | (t3 << 6)) << shift;
+                            }
+                            dst_qs.push(word);
+                        }
+                    }
+                }
+                Some((rows, cols_pad))
+            }
+            _ => None,
+        }
+    }
 }
 
 #[inline]
@@ -5073,6 +5369,75 @@ struct SharedPool {
 
 unsafe impl Sync for SharedPool {}
 
+#[inline]
+fn is_q32_linear(layer: &LinearLayer) -> bool {
+    match layer {
+        LinearLayer::Tmac(_) => false,
+        LinearLayer::Scaled(inner, _) => is_q32_linear(inner),
+        _ => true,
+    }
+}
+
+#[inline]
+fn eval_q32_linear_row_range(
+    layer: &LinearLayer,
+    xin: &Q32InputVec,
+    out: &mut [f32],
+    rs: usize,
+    re: usize,
+) {
+    match layer {
+        LinearLayer::Q4(m) => eval_q4_row_range(m, xin, out, rs, re),
+        LinearLayer::Q5(m) => eval_q5_row_range(m, xin, out, rs, re),
+        LinearLayer::Q2K(m) => eval_q2k_row_range(m, xin, out, rs, re),
+        LinearLayer::Q3K(m) => eval_q3k_row_range(m, xin, out, rs, re),
+        LinearLayer::Q4K(m) => eval_q4k_row_range(m, xin, out, rs, re),
+        LinearLayer::Q5K(m) => eval_q5k_row_range(m, xin, out, rs, re),
+        LinearLayer::Q6K(m) => eval_q6k_row_range(m, xin, out, rs, re),
+        LinearLayer::Q8(m) => eval_q8_mat_row_range(m, xin, out, rs, re),
+        LinearLayer::Scaled(inner, s) => {
+            eval_q32_linear_row_range(inner, xin, out, rs, re);
+            let sc = *s;
+            for v in out.iter_mut() {
+                *v *= sc;
+            }
+        }
+        LinearLayer::Tmac(_) => unreachable!("Tmac dispatched separately"),
+    }
+}
+
+#[inline]
+unsafe fn eval_q32_linear_row_range_batched(
+    layer: &LinearLayer,
+    xins: &[Q32InputVec],
+    out_ptr: *mut f32,
+    rs: usize,
+    re: usize,
+) {
+    match layer {
+        LinearLayer::Q4(m) => eval_q4_row_range_batched(m, xins, out_ptr, rs, re),
+        LinearLayer::Q5(m) => eval_q5_row_range_batched(m, xins, out_ptr, rs, re),
+        LinearLayer::Q2K(m) => eval_q2k_row_range_batched(m, xins, out_ptr, rs, re),
+        LinearLayer::Q3K(m) => eval_q3k_row_range_batched(m, xins, out_ptr, rs, re),
+        LinearLayer::Q4K(m) => eval_q4k_row_range_batched(m, xins, out_ptr, rs, re),
+        LinearLayer::Q5K(m) => eval_q5k_row_range_batched(m, xins, out_ptr, rs, re),
+        LinearLayer::Q6K(m) => eval_q6k_row_range_batched(m, xins, out_ptr, rs, re),
+        LinearLayer::Q8(m) => eval_q8_mat_row_range_batched(m, xins, out_ptr, rs, re),
+        LinearLayer::Scaled(inner, s) => {
+            eval_q32_linear_row_range_batched(inner, xins, out_ptr, rs, re);
+            let rows = inner.rows();
+            let sc = *s;
+            for k in 0..xins.len() {
+                let base = out_ptr.add(k * rows);
+                for r in rs..re {
+                    *base.add(r) *= sc;
+                }
+            }
+        }
+        LinearLayer::Tmac(_) => unreachable!("Tmac dispatched separately"),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PoolJobKind {
     Tmac,
@@ -5102,6 +5467,9 @@ enum PoolJobKind {
     Q6KBatched,
     Q8MatGemv,
     Q8MatBatched,
+    Q32LinearMulti,
+    Q32LinearBatchedMulti,
+    ParallelFor,
 }
 
 #[derive(Clone, Copy)]
@@ -5625,6 +5993,50 @@ impl TmacPool {
                                 }
                             }
                         }
+                        PoolJobKind::Q32LinearMulti => unsafe {
+                            let xin = &*(job.lut_ptr as *const Q32InputVec);
+                            for k in 0..job.n_mats {
+                                let layer = &*(job.mats[k] as *const LinearLayer);
+                                let rows = layer.rows();
+                                let rpt = rows.div_ceil(n);
+                                let rs = tid * rpt;
+                                let re = (rs + rpt).min(rows);
+                                if rs < re {
+                                    let out = std::slice::from_raw_parts_mut(
+                                        (job.outs[k] as *mut f32).add(rs),
+                                        re - rs,
+                                    );
+                                    eval_q32_linear_row_range(layer, xin, out, rs, re);
+                                }
+                            }
+                        },
+                        PoolJobKind::Q32LinearBatchedMulti => unsafe {
+                            let xins = std::slice::from_raw_parts(
+                                job.lut_ptr as *const Q32InputVec,
+                                job.batch,
+                            );
+                            for k in 0..job.n_mats {
+                                let layer = &*(job.mats[k] as *const LinearLayer);
+                                let rows = layer.rows();
+                                let rpt = rows.div_ceil(n);
+                                let rs = tid * rpt;
+                                let re = (rs + rpt).min(rows);
+                                if rs < re {
+                                    eval_q32_linear_row_range_batched(
+                                        layer,
+                                        xins,
+                                        job.outs[k] as *mut f32,
+                                        rs,
+                                        re,
+                                    );
+                                }
+                            }
+                        },
+                        PoolJobKind::ParallelFor => unsafe {
+                            let trampoline: unsafe fn(usize, usize, usize, usize) =
+                                std::mem::transmute(job.mat_ptr);
+                            trampoline(job.lut_ptr, tid, n, job.rows);
+                        },
                     }
                     sh.done.0.fetch_add(1, Ordering::Release);
                 }
@@ -5635,6 +6047,85 @@ impl TmacPool {
 
     pub fn num_threads(&self) -> usize {
         self.n_threads
+    }
+
+    /// Execute `n_tasks` independent units of work in parallel across the persistent thread pool
+    /// with ONE barrier and zero heap allocations (e.g., parallel Sparse MoE experts).
+    pub fn parallel_for<F: Fn(usize) + Sync>(&self, n_tasks: usize, f: F) {
+        if n_tasks == 0 {
+            return;
+        }
+        if self.n_threads <= 1 || n_tasks <= 1 {
+            for t in 0..n_tasks {
+                f(t);
+            }
+            return;
+        }
+        unsafe fn trampoline<F: Fn(usize) + Sync>(ctx: usize, tid: usize, n_threads: usize, n_tasks: usize) {
+            let f = &*(ctx as *const F);
+            let mut t = tid;
+            while t < n_tasks {
+                f(t);
+                t += n_threads;
+            }
+        }
+        let fn_ptr = trampoline::<F> as *const () as usize;
+        let ctx_ptr = &f as *const F as usize;
+        let n = self.n_threads;
+        self.dispatch(
+            |g| {
+                g.kind = PoolJobKind::ParallelFor;
+                g.mat_ptr = fn_ptr;
+                g.lut_ptr = ctx_ptr;
+                g.rows = n_tasks;
+            },
+            || {
+                let mut t = 0usize;
+                while t < n_tasks {
+                    f(t);
+                    t += n;
+                }
+            },
+        );
+    }
+
+    /// Pre-quantize an activation vector once for lock-free single-threaded `LinearLayer` calls
+    /// inside `parallel_for` (e.g. parallel Sparse MoE experts sharing `x_in`).
+    pub fn eval_linear_single_thread(layer: &LinearLayer, x: &[f32], out: &mut [f32]) {
+        let _ = f16_lut();
+        match layer {
+            LinearLayer::Tmac(m) => gemv_tmac(m, x, out),
+            LinearLayer::Scaled(inner, s) => {
+                Self::eval_linear_single_thread(inner, x, out);
+                let sc = *s;
+                for v in out.iter_mut() {
+                    *v *= sc;
+                }
+            }
+            other => {
+                let xin = Q32InputVec::build(x);
+                eval_q32_linear_row_range(other, &xin, out, 0, other.rows());
+            }
+        }
+    }
+
+    /// Evaluate two `LinearLayer`s on a single thread sharing ONE `Q32InputVec` / `TmacActivationLut`!
+    pub fn eval_linear_pair_single_thread(
+        l0: &LinearLayer,
+        l1: &LinearLayer,
+        x: &[f32],
+        o0: &mut [f32],
+        o1: &mut [f32],
+    ) {
+        let _ = f16_lut();
+        if is_q32_linear(l0) && is_q32_linear(l1) {
+            let xin = Q32InputVec::build(x);
+            eval_q32_linear_row_range(l0, &xin, o0, 0, l0.rows());
+            eval_q32_linear_row_range(l1, &xin, o1, 0, l1.rows());
+        } else {
+            Self::eval_linear_single_thread(l0, x, o0);
+            Self::eval_linear_single_thread(l1, x, o1);
+        }
     }
 
     #[inline]
@@ -6370,6 +6861,120 @@ impl TmacPool {
         );
     }
 
+    pub fn gemv_q32_linear_multi(
+        &self,
+        layers: &[&LinearLayer],
+        x: &[f32],
+        outs: &mut [&mut [f32]],
+    ) {
+        let _ = f16_lut();
+        let xin = Q32InputVec::build(x);
+        let n_mats = layers.len();
+        debug_assert!(n_mats >= 2 && n_mats <= 3 && outs.len() == n_mats);
+        let total_work: usize = layers.iter().map(|l| l.rows() * l.cols()).sum();
+        if self.n_threads == 1 || total_work < 262_144 {
+            for k in 0..n_mats {
+                eval_q32_linear_row_range(layers[k], &xin, outs[k], 0, layers[k].rows());
+            }
+            return;
+        }
+        let mut mat_ptrs = [0usize; 3];
+        let mut out_ptrs = [0usize; 3];
+        for k in 0..n_mats {
+            mat_ptrs[k] = layers[k] as *const LinearLayer as usize;
+            out_ptrs[k] = outs[k].as_mut_ptr() as usize;
+        }
+        self.dispatch(
+            |g| {
+                g.kind = PoolJobKind::Q32LinearMulti;
+                g.lut_ptr = &xin as *const Q32InputVec as usize;
+                g.mats = mat_ptrs;
+                g.outs = out_ptrs;
+                g.n_mats = n_mats;
+            },
+            || {
+                for k in 0..n_mats {
+                    let rows = layers[k].rows();
+                    let re = rows.div_ceil(self.n_threads).min(rows);
+                    eval_q32_linear_row_range(layers[k], &xin, &mut outs[k][0..re], 0, re);
+                }
+            },
+        );
+    }
+
+    pub fn gemm_batched_q32_linear_multi(
+        &self,
+        layers: &[&LinearLayer],
+        xs: &[f32],
+        outs: &mut [&mut [f32]],
+        batch: usize,
+    ) {
+        if batch == 0 {
+            return;
+        }
+        if batch == 1 {
+            self.gemv_q32_linear_multi(layers, xs, outs);
+            return;
+        }
+        let _ = f16_lut();
+        let n_mats = layers.len();
+        let cols = layers[0].cols();
+        let mut off = 0usize;
+        while off < batch {
+            let chunk = (batch - off).min(16);
+            let xs_c = &xs[off * cols..(off + chunk) * cols];
+            let mut xins = Vec::with_capacity(chunk);
+            for b in 0..chunk {
+                xins.push(Q32InputVec::build(&xs_c[b * cols..(b + 1) * cols]));
+            }
+            let total_work: usize = layers.iter().map(|l| l.rows() * l.cols() * chunk).sum();
+            let mut mat_ptrs = [0usize; 3];
+            let mut out_ptrs = [0usize; 3];
+            for k in 0..n_mats {
+                mat_ptrs[k] = layers[k] as *const LinearLayer as usize;
+                out_ptrs[k] = unsafe { outs[k].as_mut_ptr().add(off * layers[k].rows()) } as usize;
+            }
+            if self.n_threads == 1 || total_work < 262_144 {
+                unsafe {
+                    for k in 0..n_mats {
+                        eval_q32_linear_row_range_batched(
+                            layers[k],
+                            &xins,
+                            out_ptrs[k] as *mut f32,
+                            0,
+                            layers[k].rows(),
+                        );
+                    }
+                }
+            } else {
+                self.dispatch(
+                    |g| {
+                        g.kind = PoolJobKind::Q32LinearBatchedMulti;
+                        g.lut_ptr = xins.as_ptr() as usize;
+                        g.mats = mat_ptrs;
+                        g.outs = out_ptrs;
+                        g.n_mats = n_mats;
+                        g.batch = chunk;
+                    },
+                    || unsafe {
+                        for k in 0..n_mats {
+                            let rows = layers[k].rows();
+                            let re = rows.div_ceil(self.n_threads).min(rows);
+                            eval_q32_linear_row_range_batched(
+                                layers[k],
+                                &xins,
+                                out_ptrs[k] as *mut f32,
+                                0,
+                                re,
+                            );
+                        }
+                    },
+                );
+            }
+            off += chunk;
+        }
+    }
+
     pub fn linear_gemv_pair(
         &self,
         l0: &LinearLayer,
@@ -6382,6 +6987,10 @@ impl TmacPool {
             (LinearLayer::Tmac(m0), LinearLayer::Tmac(m1)) => self.gemv_pair(m0, m1, x, o0, o1),
             (LinearLayer::Q5(m0), LinearLayer::Q5(m1)) => self.gemv_q5_pair(m0, m1, x, o0, o1),
             (LinearLayer::Q4K(m0), LinearLayer::Q4K(m1)) => self.gemv_q4k_pair(m0, m1, x, o0, o1),
+            _ if is_q32_linear(l0) && is_q32_linear(l1) => {
+                let mut outs: [&mut [f32]; 2] = [o0, o1];
+                self.gemv_q32_linear_multi(&[l0, l1], x, &mut outs);
+            }
             _ => {
                 self.linear_gemv(l0, x, o0);
                 self.linear_gemv(l1, x, o1);
@@ -6406,6 +7015,10 @@ impl TmacPool {
             }
             (LinearLayer::Q5(m0), LinearLayer::Q5(m1), LinearLayer::Q5(m2)) => {
                 self.gemv_q5_triple(m0, m1, m2, x, o0, o1, o2);
+            }
+            _ if is_q32_linear(l0) && is_q32_linear(l1) && is_q32_linear(l2) => {
+                let mut outs: [&mut [f32]; 3] = [o0, o1, o2];
+                self.gemv_q32_linear_multi(&[l0, l1, l2], x, &mut outs);
             }
             _ => {
                 self.linear_gemv(l0, x, o0);
@@ -6829,8 +7442,10 @@ impl TmacPool {
     ) {
         match (l0, l1) {
             (LinearLayer::Tmac(m0), LinearLayer::Tmac(m1)) => self.gemm_batched_pair(m0, m1, xs, o0, o1, batch),
-            (LinearLayer::Q4K(m0), LinearLayer::Q4K(m1)) => self.gemm_batched_q4k_pair(m0, m1, xs, o0, o1, batch),
-            (LinearLayer::Q5(m0), LinearLayer::Q5(m1)) => self.gemm_batched_q5_pair(m0, m1, xs, o0, o1, batch),
+            _ if is_q32_linear(l0) && is_q32_linear(l1) => {
+                let mut outs: [&mut [f32]; 2] = [o0, o1];
+                self.gemm_batched_q32_linear_multi(&[l0, l1], xs, &mut outs, batch);
+            }
             _ => {
                 self.linear_gemm_batched(l0, xs, o0, batch);
                 self.linear_gemm_batched(l1, xs, o1, batch);
@@ -6854,12 +7469,9 @@ impl TmacPool {
             (LinearLayer::Tmac(m0), LinearLayer::Tmac(m1), LinearLayer::Tmac(m2)) => {
                 self.gemm_batched_triple(m0, m1, m2, xs, o0, o1, o2, batch);
             }
-            (LinearLayer::Q4K(m0), LinearLayer::Q4K(m1), LinearLayer::Q4K(m2)) => {
-                self.gemm_batched_q4k_triple(m0, m1, m2, xs, o0, o1, o2, batch);
-            }
-            (LinearLayer::Q5(m0), LinearLayer::Q5(m1), _) => {
-                self.gemm_batched_q5_pair(m0, m1, xs, o0, o1, batch);
-                self.linear_gemm_batched(l2, xs, o2, batch);
+            _ if is_q32_linear(l0) && is_q32_linear(l1) && is_q32_linear(l2) => {
+                let mut outs: [&mut [f32]; 3] = [o0, o1, o2];
+                self.gemm_batched_q32_linear_multi(&[l0, l1, l2], xs, &mut outs, batch);
             }
             _ => {
                 self.linear_gemm_batched(l0, xs, o0, batch);

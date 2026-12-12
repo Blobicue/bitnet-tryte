@@ -1,6 +1,6 @@
 [package]
 name = "bitnet-tryte"
-version = "0.24.0"
+version = "0.25.0"
 edition = "2021"
 description = "Zero-dependency pure-Rust 1.58-bit BitNet & GGUF LLM runtime: Full-Model Vulkan SPIR-V 1.0 GPU, Streaming 3B WebGPU + Fused Multi-Core WASM, Native Mic + Formant TTS, Whisper, Vision, MCP & .tchain (0 crates)"
 license = "MIT"

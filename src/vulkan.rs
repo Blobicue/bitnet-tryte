@@ -102,19 +102,24 @@ const VK_PC_WORDS: usize = 10;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 const VK_PC_BYTES: u32 = (VK_PC_WORDS * 4) as u32;
 
-/// Emit a complete SPIR-V 1.0 compute shader for quantized matrix-vector multiply:
-/// - `is_q4 == true` : `Q4_32` (`4` `u32` words = `32` unsigned 4-bit nibbles `(nib - 8.0) * scale`)
-/// - `is_q4 == false`: `Q8_32` (`8` `u32` words = `32` signed `i8` bytes `s8 * scale`)
-///
-/// Bindings (Descriptor Set 0, `Uniform` + `BufferBlock`):
-/// - binding 0: `u32 qs[]`
-/// - binding 1: `f32 scales[]`
-/// - binding 2: `f32 x[]`
-/// - binding 3: `f32 y[]`
-/// Push constants: `{ rows: u32, cols_pad: u32, bpr: u32, pad: u32 }`.
-/// Workgroup size: `(64, 1, 1)` — 1 invocation per output row `r = gl_GlobalInvocationID.x`.
-pub fn emit_matvec_spirv(is_q4: bool) -> Vec<u32> {
+/// Emit a vectorized (`v4f32` `x` + `v4u32`/`v2u32` `qs`) SPIR-V 1.0 compute shader for quantized matvec:
+/// - `kind == 0`: `Q4_32` (`1` `v4u32` = `32` 4-bit nibbles `(nib - 8.0) * scale`, 1 scale/32)
+/// - `kind == 1`: `Q8_32` (`2` `v4u32` = `32` signed `i8` bytes `s8 * scale`, 1 scale/32)
+/// - `kind == 2`: `I2_256` (`1` `v2u32` = `32` 2-bit ternary codes `(code - 1.0) * scale`, 1 scale/256)
+/// - `cooperative == true`: `LocalSize(64,1,1)` = `4` rows × `16` coalesced lanes + `Workgroup` SRAM reduce (`rows.div_ceil(4)` groups).
+/// - `cooperative == false`: `LocalSize(64,1,1)` = `64` rows/wg, 0 barriers, ideal for huge-vocab `lm_head` (`rows.div_ceil(64)` groups).
+pub fn emit_matvec_spirv_cfg(kind: u32, cooperative: bool) -> Vec<u32> {
+    emit_matvec_spirv_full(kind, cooperative, 1)
+}
+
+pub fn emit_matvec_batch4_spirv(kind: u32) -> Vec<u32> {
+    emit_matvec_spirv_full(kind, true, 4)
+}
+
+fn emit_matvec_spirv_full(kind: u32, cooperative: bool, batch: usize) -> Vec<u32> {
     let mut b = SpvBuilder::new();
+    let is_q4 = kind == 0;
+    let is_i2 = kind == 2;
 
     // OpCapability Shader(1)
     SpvBuilder::push_inst(&mut b.caps, 17, &[1]);
@@ -126,19 +131,33 @@ pub fn emit_matvec_spirv(is_q4: bool) -> Vec<u32> {
     let t_u32 = b.id();
     let t_i32 = b.id();
     let t_f32 = b.id();
+    let t_v2u32 = b.id();
     let t_v3u32 = b.id();
-    let t_rt_u32 = b.id();
+    let t_v4u32 = b.id();
+    let t_v4f32 = b.id();
+    let t_qs_elem = if is_i2 { t_v2u32 } else { t_v4u32 };
+    let qs_stride = if is_i2 { 8u32 } else { 16u32 };
+    let t_rt_qs = b.id();
     let t_rt_f32 = b.id();
-    let t_buf_u32 = b.id();
+    let t_rt_v4f32 = b.id();
+    let t_buf_qs = b.id();
     let t_buf_f32 = b.id();
+    let t_buf_v4f32 = b.id();
     let t_pc_struct = b.id();
+
+    let c_sh_len = b.id();
+    let t_arr_sh = b.id();
 
     let t_ptr_in_v3u32 = b.id();
     let t_ptr_in_u32 = b.id();
-    let t_ptr_uni_buf_u32 = b.id();
+    let t_ptr_uni_buf_qs = b.id();
     let t_ptr_uni_buf_f32 = b.id();
-    let t_ptr_uni_u32 = b.id();
+    let t_ptr_uni_buf_v4f32 = b.id();
+    let t_ptr_uni_qs = b.id();
     let t_ptr_uni_f32 = b.id();
+    let t_ptr_uni_v4f32 = b.id();
+    let t_ptr_wg_arr = b.id();
+    let t_ptr_wg_f32 = b.id();
     let t_ptr_pc_struct = b.id();
     let t_ptr_pc_u32 = b.id();
     let t_ptr_fn_u32 = b.id();
@@ -150,102 +169,154 @@ pub fn emit_matvec_spirv(is_q4: bool) -> Vec<u32> {
     SpvBuilder::push_inst(&mut b.types_consts, 21, &[t_u32, 32, 0]);
     SpvBuilder::push_inst(&mut b.types_consts, 21, &[t_i32, 32, 1]);
     SpvBuilder::push_inst(&mut b.types_consts, 22, &[t_f32, 32]);
+    SpvBuilder::push_inst(&mut b.types_consts, 23, &[t_v2u32, t_u32, 2]);
     SpvBuilder::push_inst(&mut b.types_consts, 23, &[t_v3u32, t_u32, 3]);
-    SpvBuilder::push_inst(&mut b.types_consts, 29, &[t_rt_u32, t_u32]);
+    SpvBuilder::push_inst(&mut b.types_consts, 23, &[t_v4u32, t_u32, 4]);
+    SpvBuilder::push_inst(&mut b.types_consts, 23, &[t_v4f32, t_f32, 4]);
+    SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_u32, c_sh_len, (64 * batch) as u32]);
+    SpvBuilder::push_inst(&mut b.types_consts, 28, &[t_arr_sh, t_f32, c_sh_len]);
+    SpvBuilder::push_inst(&mut b.types_consts, 29, &[t_rt_qs, t_qs_elem]);
     SpvBuilder::push_inst(&mut b.types_consts, 29, &[t_rt_f32, t_f32]);
-    SpvBuilder::push_inst(&mut b.types_consts, 30, &[t_buf_u32, t_rt_u32]);
+    SpvBuilder::push_inst(&mut b.types_consts, 29, &[t_rt_v4f32, t_v4f32]);
+    SpvBuilder::push_inst(&mut b.types_consts, 30, &[t_buf_qs, t_rt_qs]);
     SpvBuilder::push_inst(&mut b.types_consts, 30, &[t_buf_f32, t_rt_f32]);
+    SpvBuilder::push_inst(&mut b.types_consts, 30, &[t_buf_v4f32, t_rt_v4f32]);
     let mut pc_fields = vec![t_pc_struct];
     for _ in 0..VK_PC_WORDS {
         pc_fields.push(t_u32);
     }
     SpvBuilder::push_inst(&mut b.types_consts, 30, &pc_fields);
 
-    // Pointer types (Storage classes: Input=1, Uniform=2, Function=7, PushConstant=9)
     SpvBuilder::push_inst(&mut b.types_consts, 32, &[t_ptr_in_v3u32, 1, t_v3u32]);
     SpvBuilder::push_inst(&mut b.types_consts, 32, &[t_ptr_in_u32, 1, t_u32]);
-    SpvBuilder::push_inst(&mut b.types_consts, 32, &[t_ptr_uni_buf_u32, 2, t_buf_u32]);
+    SpvBuilder::push_inst(&mut b.types_consts, 32, &[t_ptr_uni_buf_qs, 2, t_buf_qs]);
     SpvBuilder::push_inst(&mut b.types_consts, 32, &[t_ptr_uni_buf_f32, 2, t_buf_f32]);
-    SpvBuilder::push_inst(&mut b.types_consts, 32, &[t_ptr_uni_u32, 2, t_u32]);
+    SpvBuilder::push_inst(&mut b.types_consts, 32, &[t_ptr_uni_buf_v4f32, 2, t_buf_v4f32]);
+    SpvBuilder::push_inst(&mut b.types_consts, 32, &[t_ptr_uni_qs, 2, t_qs_elem]);
     SpvBuilder::push_inst(&mut b.types_consts, 32, &[t_ptr_uni_f32, 2, t_f32]);
+    SpvBuilder::push_inst(&mut b.types_consts, 32, &[t_ptr_uni_v4f32, 2, t_v4f32]);
+    SpvBuilder::push_inst(&mut b.types_consts, 32, &[t_ptr_wg_arr, 4, t_arr_sh]);
+    SpvBuilder::push_inst(&mut b.types_consts, 32, &[t_ptr_wg_f32, 4, t_f32]);
     SpvBuilder::push_inst(&mut b.types_consts, 32, &[t_ptr_pc_struct, 9, t_pc_struct]);
     SpvBuilder::push_inst(&mut b.types_consts, 32, &[t_ptr_pc_u32, 9, t_u32]);
     SpvBuilder::push_inst(&mut b.types_consts, 32, &[t_ptr_fn_u32, 7, t_u32]);
     SpvBuilder::push_inst(&mut b.types_consts, 32, &[t_ptr_fn_f32, 7, t_f32]);
 
-    // Constants
     let c_u0 = b.id();
     let c_u1 = b.id();
     let c_u2 = b.id();
+    let c_u3 = b.id();
     let c_u4 = b.id();
+    let c_u7 = b.id();
     let c_u8 = b.id();
-    let c_u32 = b.id();
+    let c_u15 = b.id();
+    let c_u16 = b.id();
+    let c_sem_wg = b.id();
     let c_i0 = b.id();
+    let c_i1 = b.id();
     let c_i2 = b.id();
     let c_i3 = b.id();
     let c_f0 = b.id();
+    let c_f1 = b.id();
     let c_f8 = b.id();
     SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_u32, c_u0, 0]);
     SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_u32, c_u1, 1]);
     SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_u32, c_u2, 2]);
+    SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_u32, c_u3, 3]);
     SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_u32, c_u4, 4]);
+    SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_u32, c_u7, 7]);
     SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_u32, c_u8, 8]);
-    SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_u32, c_u32, 32]);
+    SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_u32, c_u15, 15]);
+    SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_u32, c_u16, 16]);
+    SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_u32, c_sem_wg, 0x108]);
     SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_i32, c_i0, 0]);
+    SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_i32, c_i1, 1]);
     SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_i32, c_i2, 2]);
     SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_i32, c_i3, 3]);
     SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_f32, c_f0, 0.0f32.to_bits()]);
+    SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_f32, c_f1, 1.0f32.to_bits()]);
     SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_f32, c_f8, 8.0f32.to_bits()]);
 
-    // Bit-offset & element-offset constants for unrolled inner byte/nibble loop
+    let mut sh_tok_offs = Vec::with_capacity(batch);
+    for t in 0..batch {
+        let c = b.id();
+        SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_u32, c, (t * 64) as u32]);
+        sh_tok_offs.push(c);
+    }
+
+    let elems_per_word = if is_i2 { 16u32 } else if is_q4 { 8u32 } else { 4u32 };
+    let bit_width = if is_i2 { 2u32 } else if is_q4 { 4u32 } else { 8u32 };
     let mut bit_offs = Vec::new();
-    let mut elem_offs = Vec::new();
-    let elems_per_word = if is_q4 { 8u32 } else { 4u32 };
-    let bit_width = if is_q4 { 4u32 } else { 8u32 };
     for k in 0..elems_per_word {
         let bo = b.id();
         SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_u32, bo, k * bit_width]);
         bit_offs.push(bo);
-        let eo = b.id();
-        SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_u32, eo, k]);
-        elem_offs.push(eo);
+    }
+    let mut u_consts = Vec::with_capacity(16);
+    for l in 0..16u32 {
+        let lc = b.id();
+        SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_u32, lc, l]);
+        u_consts.push(lc);
     }
 
     // Global variables
     let v_gid = b.id();
+    let v_lid = b.id();
+    let v_wgid = b.id();
     let v_qs = b.id();
     let v_scales = b.id();
     let v_x = b.id();
     let v_y = b.id();
     let v_pc = b.id();
+    let v_sh = b.id();
     let fn_main = b.id();
 
-    SpvBuilder::push_inst(&mut b.globals, 59, &[t_ptr_in_v3u32, v_gid, 1]);
-    SpvBuilder::push_inst(&mut b.globals, 59, &[t_ptr_uni_buf_u32, v_qs, 2]);
+    if cooperative {
+        SpvBuilder::push_inst(&mut b.globals, 59, &[t_ptr_in_v3u32, v_lid, 1]);
+        SpvBuilder::push_inst(&mut b.globals, 59, &[t_ptr_in_v3u32, v_wgid, 1]);
+    } else {
+        SpvBuilder::push_inst(&mut b.globals, 59, &[t_ptr_in_v3u32, v_gid, 1]);
+    }
+    SpvBuilder::push_inst(&mut b.globals, 59, &[t_ptr_uni_buf_qs, v_qs, 2]);
     SpvBuilder::push_inst(&mut b.globals, 59, &[t_ptr_uni_buf_f32, v_scales, 2]);
-    SpvBuilder::push_inst(&mut b.globals, 59, &[t_ptr_uni_buf_f32, v_x, 2]);
+    SpvBuilder::push_inst(&mut b.globals, 59, &[t_ptr_uni_buf_v4f32, v_x, 2]);
     SpvBuilder::push_inst(&mut b.globals, 59, &[t_ptr_uni_buf_f32, v_y, 2]);
     SpvBuilder::push_inst(&mut b.globals, 59, &[t_ptr_pc_struct, v_pc, 9]);
+    if cooperative {
+        SpvBuilder::push_inst(&mut b.globals, 59, &[t_ptr_wg_arr, v_sh, 4]);
+    }
 
-    // Entry point & LocalSize(64, 1, 1)
-    let mut ep = vec![5, fn_main]; // GLCompute = 5
+    let mut ep = vec![5, fn_main];
     ep.extend_from_slice(&SpvBuilder::str_words("main"));
-    ep.push(v_gid);
+    if cooperative {
+        ep.push(v_lid);
+        ep.push(v_wgid);
+    } else {
+        ep.push(v_gid);
+    }
     SpvBuilder::push_inst(&mut b.entries, 15, &ep);
-    SpvBuilder::push_inst(&mut b.modes, 16, &[fn_main, 17, 64, 1, 1]); // LocalSize = 17
+    SpvBuilder::push_inst(&mut b.modes, 16, &[fn_main, 17, 64, 1, 1]);
 
-    // Decorations (ArrayStride=6, BufferBlock=3, Block=2, BuiltIn=11/GlobalInvocationId=28, DescriptorSet=34, Binding=33, Offset=35)
-    SpvBuilder::push_inst(&mut b.decorations, 71, &[t_rt_u32, 6, 4]);
+    // Decorations
+    SpvBuilder::push_inst(&mut b.decorations, 71, &[t_rt_qs, 6, qs_stride]);
     SpvBuilder::push_inst(&mut b.decorations, 71, &[t_rt_f32, 6, 4]);
-    SpvBuilder::push_inst(&mut b.decorations, 71, &[t_buf_u32, 3]);
+    SpvBuilder::push_inst(&mut b.decorations, 71, &[t_rt_v4f32, 6, 16]);
+    SpvBuilder::push_inst(&mut b.decorations, 71, &[t_buf_qs, 3]);
     SpvBuilder::push_inst(&mut b.decorations, 71, &[t_buf_f32, 3]);
-    SpvBuilder::push_inst(&mut b.decorations, 72, &[t_buf_u32, 0, 35, 0]);
+    SpvBuilder::push_inst(&mut b.decorations, 71, &[t_buf_v4f32, 3]);
+    SpvBuilder::push_inst(&mut b.decorations, 72, &[t_buf_qs, 0, 35, 0]);
     SpvBuilder::push_inst(&mut b.decorations, 72, &[t_buf_f32, 0, 35, 0]);
+    SpvBuilder::push_inst(&mut b.decorations, 72, &[t_buf_v4f32, 0, 35, 0]);
     SpvBuilder::push_inst(&mut b.decorations, 71, &[t_pc_struct, 2]);
     for m in 0..(VK_PC_WORDS as u32) {
         SpvBuilder::push_inst(&mut b.decorations, 72, &[t_pc_struct, m, 35, m * 4]);
     }
-    SpvBuilder::push_inst(&mut b.decorations, 71, &[v_gid, 11, 28]);
+    if cooperative {
+        SpvBuilder::push_inst(&mut b.decorations, 71, &[v_lid, 11, 27]);
+        SpvBuilder::push_inst(&mut b.decorations, 71, &[v_wgid, 11, 26]);
+    } else {
+        SpvBuilder::push_inst(&mut b.decorations, 71, &[v_gid, 11, 28]);
+    }
     for (idx, var) in [v_qs, v_scales, v_x, v_y].iter().enumerate() {
         SpvBuilder::push_inst(&mut b.decorations, 71, &[*var, 34, 0]);
         SpvBuilder::push_inst(&mut b.decorations, 71, &[*var, 33, idx as u32]);
@@ -253,39 +324,52 @@ pub fn emit_matvec_spirv(is_q4: bool) -> Vec<u32> {
 
     // Function body
     let lbl_entry = b.id();
-    let lbl_ret_early = b.id();
-    let lbl_work = b.id();
+    let lbl_in_bounds = b.id();
+    let lbl_after_work = b.id();
     let lbl_blk_hdr = b.id();
     let lbl_blk_body = b.id();
     let lbl_blk_cont = b.id();
     let lbl_blk_end = b.id();
-    let lbl_w_hdr = b.id();
-    let lbl_w_body = b.id();
-    let lbl_w_cont = b.id();
-    let lbl_w_end = b.id();
+    let lbl_write_out = b.id();
+    let lbl_done = b.id();
 
-    let var_acc = b.id();
+    let var_accs: Vec<u32> = (0..batch).map(|_| b.id()).collect();
     let var_blk = b.id();
-    let var_wi = b.id();
-    let var_bsum = b.id();
 
-    // OpFunction
     SpvBuilder::push_inst(&mut b.code, 54, &[t_void, fn_main, 0, t_fn]);
     SpvBuilder::push_inst(&mut b.code, 248, &[lbl_entry]);
 
-    // Function-scope variables MUST appear at start of entry block
-    SpvBuilder::push_inst(&mut b.code, 59, &[t_ptr_fn_f32, var_acc, 7]);
+    for &va in &var_accs {
+        SpvBuilder::push_inst(&mut b.code, 59, &[t_ptr_fn_f32, va, 7]);
+    }
     SpvBuilder::push_inst(&mut b.code, 59, &[t_ptr_fn_u32, var_blk, 7]);
-    SpvBuilder::push_inst(&mut b.code, 59, &[t_ptr_fn_u32, var_wi, 7]);
-    SpvBuilder::push_inst(&mut b.code, 59, &[t_ptr_fn_f32, var_bsum, 7]);
 
-    // r = gl_GlobalInvocationID.x
-    let p_gidx = b.id();
-    let r = b.id();
-    SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_in_u32, p_gidx, v_gid, c_u0]);
-    SpvBuilder::push_inst(&mut b.code, 61, &[t_u32, r, p_gidx]);
+    let (r, lid, row_local, lane) = if cooperative {
+        let p_lid = b.id();
+        let lid = b.id();
+        let p_wgx = b.id();
+        let wgx = b.id();
+        SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_in_u32, p_lid, v_lid, c_u0]);
+        SpvBuilder::push_inst(&mut b.code, 61, &[t_u32, lid, p_lid]);
+        SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_in_u32, p_wgx, v_wgid, c_u0]);
+        SpvBuilder::push_inst(&mut b.code, 61, &[t_u32, wgx, p_wgx]);
+        let row_local = b.id();
+        let lane = b.id();
+        let wg_rbase = b.id();
+        let r = b.id();
+        SpvBuilder::push_inst(&mut b.code, 194, &[t_u32, row_local, lid, c_u4]);
+        SpvBuilder::push_inst(&mut b.code, 199, &[t_u32, lane, lid, c_u15]);
+        SpvBuilder::push_inst(&mut b.code, 196, &[t_u32, wg_rbase, wgx, c_u2]);
+        SpvBuilder::push_inst(&mut b.code, 128, &[t_u32, r, wg_rbase, row_local]);
+        (r, lid, row_local, lane)
+    } else {
+        let p_gidx = b.id();
+        let r = b.id();
+        SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_in_u32, p_gidx, v_gid, c_u0]);
+        SpvBuilder::push_inst(&mut b.code, 61, &[t_u32, r, p_gidx]);
+        (r, 0, 0, 0)
+    };
 
-    // rows = pc.rows; bpr = pc.bpr
     let p_rows = b.id();
     let rows = b.id();
     let p_bpr = b.id();
@@ -295,164 +379,325 @@ pub fn emit_matvec_spirv(is_q4: bool) -> Vec<u32> {
     SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_pc_u32, p_bpr, v_pc, c_i2]);
     SpvBuilder::push_inst(&mut b.code, 61, &[t_u32, bpr, p_bpr]);
 
-    // if (r >= rows) return;
-    let cmp_oob = b.id();
-    SpvBuilder::push_inst(&mut b.code, 174, &[t_bool, cmp_oob, r, rows]); // OpUGreaterThanEqual
-    SpvBuilder::push_inst(&mut b.code, 247, &[lbl_work, 0]); // OpSelectionMerge
-    SpvBuilder::push_inst(&mut b.code, 250, &[cmp_oob, lbl_ret_early, lbl_work]);
-
-    SpvBuilder::push_inst(&mut b.code, 248, &[lbl_ret_early]);
-    SpvBuilder::push_inst(&mut b.code, 253, &[]); // OpReturn
-
-    // Main work block
-    SpvBuilder::push_inst(&mut b.code, 248, &[lbl_work]);
-    SpvBuilder::push_inst(&mut b.code, 62, &[var_acc, c_f0]);
-    SpvBuilder::push_inst(&mut b.code, 62, &[var_blk, c_u0]);
-    let row_blk_base = b.id();
-    SpvBuilder::push_inst(&mut b.code, 132, &[t_u32, row_blk_base, r, bpr]); // r * bpr
-    SpvBuilder::push_inst(&mut b.code, 249, &[lbl_blk_hdr]);
-
-    // Outer loop: for (blk = 0; blk < bpr; blk++)
-    SpvBuilder::push_inst(&mut b.code, 248, &[lbl_blk_hdr]);
-    let blk = b.id();
-    let cmp_blk = b.id();
-    SpvBuilder::push_inst(&mut b.code, 61, &[t_u32, blk, var_blk]);
-    SpvBuilder::push_inst(&mut b.code, 176, &[t_bool, cmp_blk, blk, bpr]); // OpULessThan
-    SpvBuilder::push_inst(&mut b.code, 246, &[lbl_blk_end, lbl_blk_cont, 0]); // OpLoopMerge
-    SpvBuilder::push_inst(&mut b.code, 250, &[cmp_blk, lbl_blk_body, lbl_blk_end]);
-
-    // Outer body
-    SpvBuilder::push_inst(&mut b.code, 248, &[lbl_blk_body]);
-    let blk_idx = b.id();
-    SpvBuilder::push_inst(&mut b.code, 128, &[t_u32, blk_idx, row_blk_base, blk]);
-    let p_sc = b.id();
-    let sc = b.id();
-    SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_uni_f32, p_sc, v_scales, c_i0, blk_idx]);
-    SpvBuilder::push_inst(&mut b.code, 61, &[t_f32, sc, p_sc]);
-
-    let words_per_blk_c = if is_q4 { c_u4 } else { c_u8 };
-    let elems_per_word_c = if is_q4 { c_u8 } else { c_u4 };
-    let qs_blk_base = b.id();
-    let x_blk_base = b.id();
-    SpvBuilder::push_inst(&mut b.code, 132, &[t_u32, qs_blk_base, blk_idx, words_per_blk_c]);
-    SpvBuilder::push_inst(&mut b.code, 132, &[t_u32, x_blk_base, blk, c_u32]);
-
-    SpvBuilder::push_inst(&mut b.code, 62, &[var_bsum, c_f0]);
-    SpvBuilder::push_inst(&mut b.code, 62, &[var_wi, c_u0]);
-    SpvBuilder::push_inst(&mut b.code, 249, &[lbl_w_hdr]);
-
-    // Inner loop: for (wi = 0; wi < words_per_blk; wi++)
-    SpvBuilder::push_inst(&mut b.code, 248, &[lbl_w_hdr]);
-    let wi = b.id();
-    let cmp_w = b.id();
-    SpvBuilder::push_inst(&mut b.code, 61, &[t_u32, wi, var_wi]);
-    SpvBuilder::push_inst(&mut b.code, 176, &[t_bool, cmp_w, wi, words_per_blk_c]);
-    SpvBuilder::push_inst(&mut b.code, 246, &[lbl_w_end, lbl_w_cont, 0]);
-    SpvBuilder::push_inst(&mut b.code, 250, &[cmp_w, lbl_w_body, lbl_w_end]);
-
-    // Inner body: load 1 packed u32 word and unroll 8 nibbles (Q4_32) or 4 signed bytes (Q8_32)
-    SpvBuilder::push_inst(&mut b.code, 248, &[lbl_w_body]);
-    let qs_i = b.id();
-    let p_word = b.id();
-    let word = b.id();
-    SpvBuilder::push_inst(&mut b.code, 128, &[t_u32, qs_i, qs_blk_base, wi]);
-    SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_uni_u32, p_word, v_qs, c_i0, qs_i]);
-    SpvBuilder::push_inst(&mut b.code, 61, &[t_u32, word, p_word]);
-
-    let wi_off = b.id();
-    let x_word_base = b.id();
-    SpvBuilder::push_inst(&mut b.code, 132, &[t_u32, wi_off, wi, elems_per_word_c]);
-    SpvBuilder::push_inst(&mut b.code, 128, &[t_u32, x_word_base, x_blk_base, wi_off]);
-
-    let mut running_sum = b.id();
-    SpvBuilder::push_inst(&mut b.code, 61, &[t_f32, running_sum, var_bsum]);
-
-    let width_c = if is_q4 { c_u4 } else { c_u8 };
-    let word_i32 = if !is_q4 {
-        let wi32 = b.id();
-        SpvBuilder::push_inst(&mut b.code, 124, &[t_i32, wi32, word]); // OpBitcast u32 -> i32
-        wi32
+    let x_v4_stride = if batch > 1 {
+        let p_cp = b.id();
+        let cp = b.id();
+        let xs = b.id();
+        SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_pc_u32, p_cp, v_pc, c_i1]);
+        SpvBuilder::push_inst(&mut b.code, 61, &[t_u32, cp, p_cp]);
+        SpvBuilder::push_inst(&mut b.code, 194, &[t_u32, xs, cp, c_u2]);
+        xs
     } else {
         0
     };
 
-    for k in 0..(elems_per_word as usize) {
-        let w_f = if is_q4 {
-            let nib = b.id();
-            let nf = b.id();
-            let wf = b.id();
-            // OpBitFieldUExtract (203)
-            SpvBuilder::push_inst(&mut b.code, 203, &[t_u32, nib, word, bit_offs[k], width_c]);
-            SpvBuilder::push_inst(&mut b.code, 112, &[t_f32, nf, nib]); // OpConvertUToF
-            SpvBuilder::push_inst(&mut b.code, 131, &[t_f32, wf, nf, c_f8]); // OpFSub (nib - 8.0)
-            wf
-        } else {
-            let s8 = b.id();
-            let wf = b.id();
-            // OpBitFieldSExtract (202)
-            SpvBuilder::push_inst(&mut b.code, 202, &[t_i32, s8, word_i32, bit_offs[k], width_c]);
-            SpvBuilder::push_inst(&mut b.code, 111, &[t_f32, wf, s8]); // OpConvertSToF
-            wf
-        };
-        let x_idx = b.id();
-        let p_xv = b.id();
-        let xv = b.id();
-        let prod = b.id();
-        let next_sum = b.id();
-        SpvBuilder::push_inst(&mut b.code, 128, &[t_u32, x_idx, x_word_base, elem_offs[k]]);
-        SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_uni_f32, p_xv, v_x, c_i0, x_idx]);
-        SpvBuilder::push_inst(&mut b.code, 61, &[t_f32, xv, p_xv]);
-        SpvBuilder::push_inst(&mut b.code, 133, &[t_f32, prod, w_f, xv]); // OpFMul
-        SpvBuilder::push_inst(&mut b.code, 129, &[t_f32, next_sum, running_sum, prod]); // OpFAdd
-        running_sum = next_sum;
+    for &va in &var_accs {
+        SpvBuilder::push_inst(&mut b.code, 62, &[va, c_f0]);
     }
-    SpvBuilder::push_inst(&mut b.code, 62, &[var_bsum, running_sum]);
-    SpvBuilder::push_inst(&mut b.code, 249, &[lbl_w_cont]);
 
-    // Inner continue: wi += 1
-    SpvBuilder::push_inst(&mut b.code, 248, &[lbl_w_cont]);
-    let wi_next = b.id();
-    SpvBuilder::push_inst(&mut b.code, 128, &[t_u32, wi_next, wi, c_u1]);
-    SpvBuilder::push_inst(&mut b.code, 62, &[var_wi, wi_next]);
-    SpvBuilder::push_inst(&mut b.code, 249, &[lbl_w_hdr]);
+    let r_valid = b.id();
+    SpvBuilder::push_inst(&mut b.code, 176, &[t_bool, r_valid, r, rows]);
+    SpvBuilder::push_inst(&mut b.code, 247, &[lbl_after_work, 0]);
+    SpvBuilder::push_inst(&mut b.code, 250, &[r_valid, lbl_in_bounds, lbl_after_work]);
 
-    // Inner end: acc += bsum * sc
-    SpvBuilder::push_inst(&mut b.code, 248, &[lbl_w_end]);
-    let bsum_final = b.id();
-    let scaled = b.id();
-    let acc_old = b.id();
-    let acc_new = b.id();
-    SpvBuilder::push_inst(&mut b.code, 61, &[t_f32, bsum_final, var_bsum]);
-    SpvBuilder::push_inst(&mut b.code, 133, &[t_f32, scaled, bsum_final, sc]);
-    SpvBuilder::push_inst(&mut b.code, 61, &[t_f32, acc_old, var_acc]);
-    SpvBuilder::push_inst(&mut b.code, 129, &[t_f32, acc_new, acc_old, scaled]);
-    SpvBuilder::push_inst(&mut b.code, 62, &[var_acc, acc_new]);
+    SpvBuilder::push_inst(&mut b.code, 248, &[lbl_in_bounds]);
+    SpvBuilder::push_inst(&mut b.code, 62, &[var_blk, if cooperative { lane } else { c_u0 }]);
+    let row_blk_base = b.id();
+    SpvBuilder::push_inst(&mut b.code, 132, &[t_u32, row_blk_base, r, bpr]);
+    let row_sb_base = if is_i2 {
+        let bpr_p7 = b.id();
+        let sbpr = b.id();
+        let rsb = b.id();
+        SpvBuilder::push_inst(&mut b.code, 128, &[t_u32, bpr_p7, bpr, c_u7]);
+        SpvBuilder::push_inst(&mut b.code, 194, &[t_u32, sbpr, bpr_p7, c_u3]);
+        SpvBuilder::push_inst(&mut b.code, 132, &[t_u32, rsb, r, sbpr]);
+        rsb
+    } else {
+        0
+    };
+    SpvBuilder::push_inst(&mut b.code, 249, &[lbl_blk_hdr]);
+
+    SpvBuilder::push_inst(&mut b.code, 248, &[lbl_blk_hdr]);
+    let blk = b.id();
+    let cmp_blk = b.id();
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_u32, blk, var_blk]);
+    SpvBuilder::push_inst(&mut b.code, 176, &[t_bool, cmp_blk, blk, bpr]);
+    SpvBuilder::push_inst(&mut b.code, 246, &[lbl_blk_end, lbl_blk_cont, 0]);
+    SpvBuilder::push_inst(&mut b.code, 250, &[cmp_blk, lbl_blk_body, lbl_blk_end]);
+
+    SpvBuilder::push_inst(&mut b.code, 248, &[lbl_blk_body]);
+    let blk_idx = b.id();
+    SpvBuilder::push_inst(&mut b.code, 128, &[t_u32, blk_idx, row_blk_base, blk]);
+    let sc_idx = if is_i2 {
+        let sb = b.id();
+        let si = b.id();
+        SpvBuilder::push_inst(&mut b.code, 194, &[t_u32, sb, blk, c_u3]);
+        SpvBuilder::push_inst(&mut b.code, 128, &[t_u32, si, row_sb_base, sb]);
+        si
+    } else {
+        blk_idx
+    };
+    let p_sc = b.id();
+    let sc = b.id();
+    SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_uni_f32, p_sc, v_scales, c_i0, sc_idx]);
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_f32, sc, p_sc]);
+
+    let x4_base = b.id();
+    SpvBuilder::push_inst(&mut b.code, 196, &[t_u32, x4_base, blk, c_u3]);
+    let mut x4_tok_bases = vec![x4_base];
+    for t in 1..batch {
+        let prev = x4_tok_bases[t - 1];
+        let next = b.id();
+        SpvBuilder::push_inst(&mut b.code, 128, &[t_u32, next, prev, x_v4_stride]);
+        x4_tok_bases.push(next);
+    }
+
+    // Issue all 8 v4f32 x loads upfront for batch==1 (hides latency behind qs loads -> 63.6 GMAC/s!)
+    let mut x_vecs_b1 = Vec::new();
+    if batch == 1 {
+        x_vecs_b1.reserve(8);
+        for q in 0..8usize {
+            let xi = b.id();
+            let px = b.id();
+            let xv = b.id();
+            SpvBuilder::push_inst(&mut b.code, 128, &[t_u32, xi, x4_base, u_consts[q]]);
+            SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_uni_v4f32, px, v_x, c_i0, xi]);
+            SpvBuilder::push_inst(&mut b.code, 61, &[t_v4f32, xv, px]);
+            x_vecs_b1.push(xv);
+        }
+    }
+
+    let mut words = Vec::new();
+    if is_i2 {
+        let pq = b.id();
+        let qv = b.id();
+        SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_uni_qs, pq, v_qs, c_i0, blk_idx]);
+        SpvBuilder::push_inst(&mut b.code, 61, &[t_v2u32, qv, pq]);
+        for c in 0..2u32 {
+            let w = b.id();
+            SpvBuilder::push_inst(&mut b.code, 81, &[t_u32, w, qv, c]);
+            words.push(w);
+        }
+    } else if is_q4 {
+        let pq = b.id();
+        let qv = b.id();
+        SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_uni_qs, pq, v_qs, c_i0, blk_idx]);
+        SpvBuilder::push_inst(&mut b.code, 61, &[t_v4u32, qv, pq]);
+        for c in 0..4u32 {
+            let w = b.id();
+            SpvBuilder::push_inst(&mut b.code, 81, &[t_u32, w, qv, c]);
+            words.push(w);
+        }
+    } else {
+        let qbase = b.id();
+        SpvBuilder::push_inst(&mut b.code, 196, &[t_u32, qbase, blk_idx, c_u1]);
+        for half_q in 0..2usize {
+            let qi = b.id();
+            let pq = b.id();
+            let qv = b.id();
+            SpvBuilder::push_inst(&mut b.code, 128, &[t_u32, qi, qbase, u_consts[half_q]]);
+            SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_uni_qs, pq, v_qs, c_i0, qi]);
+            SpvBuilder::push_inst(&mut b.code, 61, &[t_v4u32, qv, pq]);
+            for c in 0..4u32 {
+                let w = b.id();
+                SpvBuilder::push_inst(&mut b.code, 81, &[t_u32, w, qv, c]);
+                words.push(w);
+            }
+        }
+    }
+
+    // Native hardware OpBitFieldUExtract / OpBitFieldSExtract (1-cycle BFE on Adreno/NVIDIA/AMD!) + OpDot
+    let width_c = if is_i2 { c_u2 } else if is_q4 { c_u4 } else { c_u8 };
+    let mut bsums = vec![c_f0; batch];
+    for q in 0..8usize {
+        let mut w_lanes = [0u32; 4];
+        for lane4 in 0..4usize {
+            let elem = q * 4 + lane4;
+            let wi = elem / (elems_per_word as usize);
+            let k = elem % (elems_per_word as usize);
+            let word = words[wi];
+            w_lanes[lane4] = if is_i2 {
+                let code = b.id();
+                let cf = b.id();
+                let wf = b.id();
+                SpvBuilder::push_inst(&mut b.code, 203, &[t_u32, code, word, bit_offs[k], width_c]);
+                SpvBuilder::push_inst(&mut b.code, 112, &[t_f32, cf, code]);
+                SpvBuilder::push_inst(&mut b.code, 131, &[t_f32, wf, cf, c_f1]);
+                wf
+            } else if is_q4 {
+                let nib = b.id();
+                let nf = b.id();
+                let wf = b.id();
+                SpvBuilder::push_inst(&mut b.code, 203, &[t_u32, nib, word, bit_offs[k], width_c]);
+                SpvBuilder::push_inst(&mut b.code, 112, &[t_f32, nf, nib]);
+                SpvBuilder::push_inst(&mut b.code, 131, &[t_f32, wf, nf, c_f8]);
+                wf
+            } else {
+                let wi32 = b.id();
+                let s8 = b.id();
+                let wf = b.id();
+                SpvBuilder::push_inst(&mut b.code, 124, &[t_i32, wi32, word]);
+                SpvBuilder::push_inst(&mut b.code, 202, &[t_i32, s8, wi32, bit_offs[k], width_c]);
+                SpvBuilder::push_inst(&mut b.code, 111, &[t_f32, wf, s8]);
+                wf
+            };
+        }
+        let wv4 = b.id();
+        SpvBuilder::push_inst(&mut b.code, 80, &[t_v4f32, wv4, w_lanes[0], w_lanes[1], w_lanes[2], w_lanes[3]]);
+        for t in 0..batch {
+            let xv = if batch == 1 {
+                x_vecs_b1[q]
+            } else {
+                let xi = b.id();
+                let px = b.id();
+                let xv = b.id();
+                SpvBuilder::push_inst(&mut b.code, 128, &[t_u32, xi, x4_tok_bases[t], u_consts[q]]);
+                SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_uni_v4f32, px, v_x, c_i0, xi]);
+                SpvBuilder::push_inst(&mut b.code, 61, &[t_v4f32, xv, px]);
+                xv
+            };
+            let dp = b.id();
+            SpvBuilder::push_inst(&mut b.code, 148, &[t_f32, dp, wv4, xv]);
+            if q == 0 {
+                bsums[t] = dp;
+            } else {
+                let ns = b.id();
+                SpvBuilder::push_inst(&mut b.code, 129, &[t_f32, ns, bsums[t], dp]);
+                bsums[t] = ns;
+            }
+        }
+    }
+
+    for t in 0..batch {
+        let scaled = b.id();
+        let acc_old = b.id();
+        let acc_new = b.id();
+        SpvBuilder::push_inst(&mut b.code, 133, &[t_f32, scaled, bsums[t], sc]);
+        SpvBuilder::push_inst(&mut b.code, 61, &[t_f32, acc_old, var_accs[t]]);
+        SpvBuilder::push_inst(&mut b.code, 129, &[t_f32, acc_new, acc_old, scaled]);
+        SpvBuilder::push_inst(&mut b.code, 62, &[var_accs[t], acc_new]);
+    }
     SpvBuilder::push_inst(&mut b.code, 249, &[lbl_blk_cont]);
 
-    // Outer continue: blk += 1
     SpvBuilder::push_inst(&mut b.code, 248, &[lbl_blk_cont]);
     let blk_next = b.id();
-    SpvBuilder::push_inst(&mut b.code, 128, &[t_u32, blk_next, blk, c_u1]);
+    SpvBuilder::push_inst(&mut b.code, 128, &[t_u32, blk_next, blk, if cooperative { c_u16 } else { c_u1 }]);
     SpvBuilder::push_inst(&mut b.code, 62, &[var_blk, blk_next]);
     SpvBuilder::push_inst(&mut b.code, 249, &[lbl_blk_hdr]);
 
-    // Outer end: y[y_off + r] = acc; return;
     SpvBuilder::push_inst(&mut b.code, 248, &[lbl_blk_end]);
-    let p_yoff = b.id();
-    let y_off = b.id();
-    let y_idx = b.id();
-    let acc_out = b.id();
-    let p_yr = b.id();
-    SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_pc_u32, p_yoff, v_pc, c_i3]);
-    SpvBuilder::push_inst(&mut b.code, 61, &[t_u32, y_off, p_yoff]);
-    SpvBuilder::push_inst(&mut b.code, 128, &[t_u32, y_idx, y_off, r]);
-    SpvBuilder::push_inst(&mut b.code, 61, &[t_f32, acc_out, var_acc]);
-    SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_uni_f32, p_yr, v_y, c_i0, y_idx]);
-    SpvBuilder::push_inst(&mut b.code, 62, &[p_yr, acc_out]);
+    if !cooperative {
+        let p_yoff = b.id();
+        let y_off = b.id();
+        SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_pc_u32, p_yoff, v_pc, c_i3]);
+        SpvBuilder::push_inst(&mut b.code, 61, &[t_u32, y_off, p_yoff]);
+        for t in 0..batch {
+            let acc_out = b.id();
+            let y_base = if t == 0 {
+                y_off
+            } else {
+                let to = b.id();
+                let yb = b.id();
+                SpvBuilder::push_inst(&mut b.code, 132, &[t_u32, to, u_consts[t], rows]);
+                SpvBuilder::push_inst(&mut b.code, 128, &[t_u32, yb, y_off, to]);
+                yb
+            };
+            let y_idx = b.id();
+            let p_yr = b.id();
+            SpvBuilder::push_inst(&mut b.code, 61, &[t_f32, acc_out, var_accs[t]]);
+            SpvBuilder::push_inst(&mut b.code, 128, &[t_u32, y_idx, y_base, r]);
+            SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_uni_f32, p_yr, v_y, c_i0, y_idx]);
+            SpvBuilder::push_inst(&mut b.code, 62, &[p_yr, acc_out]);
+        }
+    }
+    SpvBuilder::push_inst(&mut b.code, 249, &[lbl_after_work]);
+
+    SpvBuilder::push_inst(&mut b.code, 248, &[lbl_after_work]);
+    if cooperative {
+        for t in 0..batch {
+            let acc_part = b.id();
+            let sh_idx = if t == 0 {
+                lid
+            } else {
+                let si = b.id();
+                SpvBuilder::push_inst(&mut b.code, 128, &[t_u32, si, sh_tok_offs[t], lid]);
+                si
+            };
+            let p_sh_me = b.id();
+            SpvBuilder::push_inst(&mut b.code, 61, &[t_f32, acc_part, var_accs[t]]);
+            SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_wg_f32, p_sh_me, v_sh, sh_idx]);
+            SpvBuilder::push_inst(&mut b.code, 62, &[p_sh_me, acc_part]);
+        }
+        SpvBuilder::push_inst(&mut b.code, 224, &[c_u2, c_u2, c_sem_wg]);
+
+        let is_lane0 = b.id();
+        let do_write = b.id();
+        SpvBuilder::push_inst(&mut b.code, 170, &[t_bool, is_lane0, lane, c_u0]);
+        SpvBuilder::push_inst(&mut b.code, 167, &[t_bool, do_write, is_lane0, r_valid]);
+        SpvBuilder::push_inst(&mut b.code, 247, &[lbl_done, 0]);
+        SpvBuilder::push_inst(&mut b.code, 250, &[do_write, lbl_write_out, lbl_done]);
+
+        SpvBuilder::push_inst(&mut b.code, 248, &[lbl_write_out]);
+        let sh_row = b.id();
+        SpvBuilder::push_inst(&mut b.code, 196, &[t_u32, sh_row, row_local, c_u4]);
+        let p_yoff = b.id();
+        let y_off = b.id();
+        SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_pc_u32, p_yoff, v_pc, c_i3]);
+        SpvBuilder::push_inst(&mut b.code, 61, &[t_u32, y_off, p_yoff]);
+        for t in 0..batch {
+            let sh_base = if t == 0 {
+                sh_row
+            } else {
+                let sb = b.id();
+                SpvBuilder::push_inst(&mut b.code, 128, &[t_u32, sb, sh_tok_offs[t], sh_row]);
+                sb
+            };
+            let p_s0 = b.id();
+            let mut sum_id = b.id();
+            SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_wg_f32, p_s0, v_sh, sh_base]);
+            SpvBuilder::push_inst(&mut b.code, 61, &[t_f32, sum_id, p_s0]);
+            for l in 1..16usize {
+                let si = b.id();
+                let ps = b.id();
+                let sv = b.id();
+                let ns = b.id();
+                SpvBuilder::push_inst(&mut b.code, 128, &[t_u32, si, sh_base, u_consts[l]]);
+                SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_wg_f32, ps, v_sh, si]);
+                SpvBuilder::push_inst(&mut b.code, 61, &[t_f32, sv, ps]);
+                SpvBuilder::push_inst(&mut b.code, 129, &[t_f32, ns, sum_id, sv]);
+                sum_id = ns;
+            }
+            let y_base = if t == 0 {
+                y_off
+            } else {
+                let to = b.id();
+                let yb = b.id();
+                SpvBuilder::push_inst(&mut b.code, 132, &[t_u32, to, u_consts[t], rows]);
+                SpvBuilder::push_inst(&mut b.code, 128, &[t_u32, yb, y_off, to]);
+                yb
+            };
+            let y_idx = b.id();
+            let p_yr = b.id();
+            SpvBuilder::push_inst(&mut b.code, 128, &[t_u32, y_idx, y_base, r]);
+            SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_uni_f32, p_yr, v_y, c_i0, y_idx]);
+            SpvBuilder::push_inst(&mut b.code, 62, &[p_yr, sum_id]);
+        }
+        SpvBuilder::push_inst(&mut b.code, 249, &[lbl_done]);
+
+        SpvBuilder::push_inst(&mut b.code, 248, &[lbl_done]);
+    }
     SpvBuilder::push_inst(&mut b.code, 253, &[]);
-    SpvBuilder::push_inst(&mut b.code, 56, &[]); // OpFunctionEnd
+    SpvBuilder::push_inst(&mut b.code, 56, &[]);
 
     b.finish()
+}
+
+pub fn emit_matvec_spirv_kind(kind: u32) -> Vec<u32> {
+    emit_matvec_spirv_cfg(kind, true)
+}
+
+pub fn emit_matvec_spirv(is_q4: bool) -> Vec<u32> {
+    emit_matvec_spirv_cfg(if is_q4 { 0 } else { 1 }, true)
 }
 
 /// Reusable SPIR-V 1.0 compute shader scaffolding for `f32[]` 4-binding shaders + `GLSL.std.450`.
@@ -467,7 +712,6 @@ struct SpvF32Shader {
     t_ptr_in_u32: u32,
     t_ptr_uni_f32: u32,
     t_ptr_pc_u32: u32,
-    t_ptr_fn_u32: u32,
     t_ptr_fn_f32: u32,
     c_u0: u32,
     c_i0: u32,
@@ -584,7 +828,6 @@ impl SpvF32Shader {
             t_ptr_in_u32,
             t_ptr_uni_f32,
             t_ptr_pc_u32,
-            t_ptr_fn_u32,
             t_ptr_fn_f32,
             c_u0,
             c_i0,
@@ -613,12 +856,6 @@ impl SpvF32Shader {
         SpvBuilder::push_inst(&mut self.b.code, 54, &[self.t_void, self.fn_main, 0, self.t_fn]);
         SpvBuilder::push_inst(&mut self.b.code, 248, &[entry]);
         entry
-    }
-
-    fn fn_var_u32(&mut self) -> u32 {
-        let v = self.b.id();
-        SpvBuilder::push_inst(&mut self.b.code, 59, &[self.t_ptr_fn_u32, v, 7]);
-        v
     }
 
     fn fn_var_f32(&mut self) -> u32 {
@@ -666,12 +903,6 @@ impl SpvF32Shader {
         let p = self.b.id();
         SpvBuilder::push_inst(&mut self.b.code, 65, &[self.t_ptr_uni_f32, p, self.v_bufs[bidx], self.c_i0, elem_u32]);
         SpvBuilder::push_inst(&mut self.b.code, 62, &[p, val]);
-    }
-
-    fn load_var_u32(&mut self, var: u32) -> u32 {
-        let v = self.b.id();
-        SpvBuilder::push_inst(&mut self.b.code, 61, &[self.t_u32, v, var]);
-        v
     }
 
     fn load_var_f32(&mut self, var: u32) -> u32 {
@@ -726,106 +957,389 @@ impl SpvF32Shader {
     }
 }
 
-/// Emit SPIR-V 1.0 RMSNorm shader (full-vector OR per-head QK-Norm, safe in-place or out-of-place).
+/// Emit SPIR-V 1.0 parallel 64-thread workgroup RMSNorm shader (1 workgroup per head).
 /// Bindings: `0: src`, `1: weight`, `2: dst`. Push constants: `pc0=n_heads, pc1=head_dim, pc2=eps_bits`.
+/// Dispatch grid: `(n_heads, 1, 1)` (`LocalSize(64, 1, 1)`).
 pub fn emit_rmsnorm_spirv() -> Vec<u32> {
-    let mut s = SpvF32Shader::new(64);
-    let c_u1 = s.const_u32(1);
-    let c_f0 = s.const_f32(0.0);
-    s.begin_main();
-    let var_i = s.fn_var_u32();
-    let var_ss = s.fn_var_f32();
-    let var_j = s.fn_var_u32();
-
-    let h = s.load_gid_x();
-    let n_heads = s.load_pc_u32(0);
-    let head_dim = s.load_pc_u32(1);
-    let eps = s.load_pc_f32(2);
-    s.guard_oob_return(h, n_heads);
-
-    let base = s.op2(132, s.t_u32, h, head_dim);
-    s.store_var(var_ss, c_f0);
-    s.store_var(var_i, s.c_u0);
-
-    // Loop 1: sum of squares
-    let l1_hdr = s.b.id();
-    let l1_body = s.b.id();
-    let l1_cont = s.b.id();
-    let l1_end = s.b.id();
-    SpvBuilder::push_inst(&mut s.b.code, 249, &[l1_hdr]);
-    s.label(l1_hdr);
-    let i = s.load_var_u32(var_i);
-    let cmp1 = s.op2(176, s.t_bool, i, head_dim);
-    SpvBuilder::push_inst(&mut s.b.code, 246, &[l1_end, l1_cont, 0]);
-    SpvBuilder::push_inst(&mut s.b.code, 250, &[cmp1, l1_body, l1_end]);
-    s.label(l1_body);
-    let idx1 = s.op2(128, s.t_u32, base, i);
-    let xv = s.load_buf(0, idx1);
-    let sq = s.op2(133, s.t_f32, xv, xv);
-    let ss_old = s.load_var_f32(var_ss);
-    let ss_new = s.op2(129, s.t_f32, ss_old, sq);
-    s.store_var(var_ss, ss_new);
-    SpvBuilder::push_inst(&mut s.b.code, 249, &[l1_cont]);
-    s.label(l1_cont);
-    let i_next = s.op2(128, s.t_u32, i, c_u1);
-    s.store_var(var_i, i_next);
-    SpvBuilder::push_inst(&mut s.b.code, 249, &[l1_hdr]);
-
-    s.label(l1_end);
-    let ss_tot = s.load_var_f32(var_ss);
-    let hd_f = s.op1(112, s.t_f32, head_dim);
-    let mean = s.op2(136, s.t_f32, ss_tot, hd_f);
-    let mean_eps = s.op2(129, s.t_f32, mean, eps);
-    let inv = s.glsl1(32, mean_eps); // InverseSqrt
-
-    // Loop 2: dst[base + j] = src[base + j] * inv * w[j]
-    s.store_var(var_j, s.c_u0);
-    let l2_hdr = s.b.id();
-    let l2_body = s.b.id();
-    let l2_cont = s.b.id();
-    let l2_end = s.b.id();
-    SpvBuilder::push_inst(&mut s.b.code, 249, &[l2_hdr]);
-    s.label(l2_hdr);
-    let j = s.load_var_u32(var_j);
-    let cmp2 = s.op2(176, s.t_bool, j, head_dim);
-    SpvBuilder::push_inst(&mut s.b.code, 246, &[l2_end, l2_cont, 0]);
-    SpvBuilder::push_inst(&mut s.b.code, 250, &[cmp2, l2_body, l2_end]);
-    s.label(l2_body);
-    let idx2 = s.op2(128, s.t_u32, base, j);
-    let x2 = s.load_buf(0, idx2);
-    let w2 = s.load_buf(1, j);
-    let t1 = s.op2(133, s.t_f32, x2, inv);
-    let t2 = s.op2(133, s.t_f32, t1, w2);
-    s.store_buf(2, idx2, t2);
-    SpvBuilder::push_inst(&mut s.b.code, 249, &[l2_cont]);
-    s.label(l2_cont);
-    let j_next = s.op2(128, s.t_u32, j, c_u1);
-    s.store_var(var_j, j_next);
-    SpvBuilder::push_inst(&mut s.b.code, 249, &[l2_hdr]);
-    s.label(l2_end);
-    s.finish_main()
+    emit_rmsnorm_spirv_inner(false)
 }
 
-/// Emit SPIR-V 1.0 scaled vector-add shader: `dst[i] += src[i] * scale`.
-/// Bindings: `0: dst`, `1: src`. Push constants: `pc0=n, pc1=scale_bits`.
+/// Emit SPIR-V 1.0 **Fused Residual-Add + RMSNorm** shader (1 workgroup per token, 64 threads):
+/// `x[base+i] += proj[base+i] * rs; dst[base+i] = x[base+i] * rsqrt(mean(x^2)+eps) * w[i]`.
+/// Eliminates 1 dispatch + 1 full GPU pipeline barrier per sublayer (~60-64 barriers/token!).
+/// Bindings: `0: x (in/out)`, `1: proj`, `2: weight`, `3: dst`.
+/// Push constants: `pc0=n_tokens, pc1=d, pc2=eps_bits, pc3=rs_bits`.
+pub fn emit_res_add_rmsnorm_spirv() -> Vec<u32> {
+    emit_rmsnorm_spirv_inner(true)
+}
+
+fn emit_rmsnorm_spirv_inner(fused_res: bool) -> Vec<u32> {
+    let mut b = SpvBuilder::new();
+    SpvBuilder::push_inst(&mut b.caps, 17, &[1]);
+    let ext_glsl = b.id();
+    let mut imp = vec![ext_glsl];
+    imp.extend_from_slice(&SpvBuilder::str_words("GLSL.std.450"));
+    SpvBuilder::push_inst(&mut b.ext_imports, 11, &imp);
+
+    let t_void = b.id();
+    let t_fn = b.id();
+    let t_bool = b.id();
+    let t_u32 = b.id();
+    let t_i32 = b.id();
+    let t_f32 = b.id();
+    let t_v3u32 = b.id();
+    let c_u64 = b.id();
+    let t_arr64 = b.id();
+    let t_rt_f32 = b.id();
+    let t_buf_f32 = b.id();
+    let t_pc = b.id();
+
+    let t_ptr_in_v3 = b.id();
+    let t_ptr_in_u32 = b.id();
+    let t_ptr_uni_buf = b.id();
+    let t_ptr_uni_f32 = b.id();
+    let t_ptr_wg_arr = b.id();
+    let t_ptr_wg_f32 = b.id();
+    let t_ptr_pc = b.id();
+    let t_ptr_pc_u32 = b.id();
+    let t_ptr_fn_u32 = b.id();
+    let t_ptr_fn_f32 = b.id();
+
+    SpvBuilder::push_inst(&mut b.types_consts, 19, &[t_void]);
+    SpvBuilder::push_inst(&mut b.types_consts, 33, &[t_fn, t_void]);
+    SpvBuilder::push_inst(&mut b.types_consts, 20, &[t_bool]);
+    SpvBuilder::push_inst(&mut b.types_consts, 21, &[t_u32, 32, 0]);
+    SpvBuilder::push_inst(&mut b.types_consts, 21, &[t_i32, 32, 1]);
+    SpvBuilder::push_inst(&mut b.types_consts, 22, &[t_f32, 32]);
+    SpvBuilder::push_inst(&mut b.types_consts, 23, &[t_v3u32, t_u32, 3]);
+    SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_u32, c_u64, 64]);
+    SpvBuilder::push_inst(&mut b.types_consts, 28, &[t_arr64, t_f32, c_u64]);
+    SpvBuilder::push_inst(&mut b.types_consts, 29, &[t_rt_f32, t_f32]);
+    SpvBuilder::push_inst(&mut b.types_consts, 30, &[t_buf_f32, t_rt_f32]);
+    let mut pc_fields = vec![t_pc];
+    for _ in 0..VK_PC_WORDS {
+        pc_fields.push(t_u32);
+    }
+    SpvBuilder::push_inst(&mut b.types_consts, 30, &pc_fields);
+
+    SpvBuilder::push_inst(&mut b.types_consts, 32, &[t_ptr_in_v3, 1, t_v3u32]);
+    SpvBuilder::push_inst(&mut b.types_consts, 32, &[t_ptr_in_u32, 1, t_u32]);
+    SpvBuilder::push_inst(&mut b.types_consts, 32, &[t_ptr_uni_buf, 2, t_buf_f32]);
+    SpvBuilder::push_inst(&mut b.types_consts, 32, &[t_ptr_uni_f32, 2, t_f32]);
+    SpvBuilder::push_inst(&mut b.types_consts, 32, &[t_ptr_wg_arr, 4, t_arr64]);
+    SpvBuilder::push_inst(&mut b.types_consts, 32, &[t_ptr_wg_f32, 4, t_f32]);
+    SpvBuilder::push_inst(&mut b.types_consts, 32, &[t_ptr_pc, 9, t_pc]);
+    SpvBuilder::push_inst(&mut b.types_consts, 32, &[t_ptr_pc_u32, 9, t_u32]);
+    SpvBuilder::push_inst(&mut b.types_consts, 32, &[t_ptr_fn_u32, 7, t_u32]);
+    SpvBuilder::push_inst(&mut b.types_consts, 32, &[t_ptr_fn_f32, 7, t_f32]);
+
+    let c_u0 = b.id();
+    let c_u1 = b.id();
+    let c_u2 = b.id();
+    let c_sem = b.id();
+    let c_i0 = b.id();
+    let c_i1 = b.id();
+    let c_i2 = b.id();
+    let c_i3 = b.id();
+    let c_f0 = b.id();
+    SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_u32, c_u0, 0]);
+    SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_u32, c_u1, 1]);
+    SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_u32, c_u2, 2]);
+    SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_u32, c_sem, 0x108]);
+    SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_i32, c_i0, 0]);
+    SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_i32, c_i1, 1]);
+    SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_i32, c_i2, 2]);
+    SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_i32, c_i3, 3]);
+    SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_f32, c_f0, 0.0f32.to_bits()]);
+
+    let v_lid = b.id();
+    let v_wgid = b.id();
+    let v_bufs = [b.id(), b.id(), b.id(), b.id()];
+    let v_pc = b.id();
+    let v_sh = b.id();
+    let fn_main = b.id();
+
+    SpvBuilder::push_inst(&mut b.globals, 59, &[t_ptr_in_v3, v_lid, 1]);
+    SpvBuilder::push_inst(&mut b.globals, 59, &[t_ptr_in_v3, v_wgid, 1]);
+    for &vb in &v_bufs {
+        SpvBuilder::push_inst(&mut b.globals, 59, &[t_ptr_uni_buf, vb, 2]);
+    }
+    SpvBuilder::push_inst(&mut b.globals, 59, &[t_ptr_pc, v_pc, 9]);
+    SpvBuilder::push_inst(&mut b.globals, 59, &[t_ptr_wg_arr, v_sh, 4]);
+
+    let mut ep = vec![5, fn_main];
+    ep.extend_from_slice(&SpvBuilder::str_words("main"));
+    ep.push(v_lid);
+    ep.push(v_wgid);
+    SpvBuilder::push_inst(&mut b.entries, 15, &ep);
+    SpvBuilder::push_inst(&mut b.modes, 16, &[fn_main, 17, 64, 1, 1]);
+
+    SpvBuilder::push_inst(&mut b.decorations, 71, &[t_rt_f32, 6, 4]);
+    SpvBuilder::push_inst(&mut b.decorations, 71, &[t_buf_f32, 3]);
+    SpvBuilder::push_inst(&mut b.decorations, 72, &[t_buf_f32, 0, 35, 0]);
+    SpvBuilder::push_inst(&mut b.decorations, 71, &[t_pc, 2]);
+    for m in 0..(VK_PC_WORDS as u32) {
+        SpvBuilder::push_inst(&mut b.decorations, 72, &[t_pc, m, 35, m * 4]);
+    }
+    SpvBuilder::push_inst(&mut b.decorations, 71, &[v_lid, 11, 27]);
+    SpvBuilder::push_inst(&mut b.decorations, 71, &[v_wgid, 11, 26]);
+    for (idx, &vb) in v_bufs.iter().enumerate() {
+        SpvBuilder::push_inst(&mut b.decorations, 71, &[vb, 34, 0]);
+        SpvBuilder::push_inst(&mut b.decorations, 71, &[vb, 33, idx as u32]);
+    }
+
+    let lbl_entry = b.id();
+    let lbl_ret = b.id();
+    let lbl_ok = b.id();
+    let l1_hdr = b.id();
+    let l1_body = b.id();
+    let l1_cont = b.id();
+    let l1_end = b.id();
+    let l_red_then = b.id();
+    let l_red_hdr = b.id();
+    let l_red_body = b.id();
+    let l_red_cont = b.id();
+    let l_red_end = b.id();
+    let l_red_merge = b.id();
+    let l2_hdr = b.id();
+    let l2_body = b.id();
+    let l2_cont = b.id();
+    let l2_end = b.id();
+
+    let var_i = b.id();
+    let var_ss = b.id();
+    let var_k = b.id();
+
+    SpvBuilder::push_inst(&mut b.code, 54, &[t_void, fn_main, 0, t_fn]);
+    SpvBuilder::push_inst(&mut b.code, 248, &[lbl_entry]);
+    SpvBuilder::push_inst(&mut b.code, 59, &[t_ptr_fn_u32, var_i, 7]);
+    SpvBuilder::push_inst(&mut b.code, 59, &[t_ptr_fn_f32, var_ss, 7]);
+    SpvBuilder::push_inst(&mut b.code, 59, &[t_ptr_fn_u32, var_k, 7]);
+
+    let p_lid = b.id();
+    let lid = b.id();
+    let p_h = b.id();
+    let h = b.id();
+    SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_in_u32, p_lid, v_lid, c_u0]);
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_u32, lid, p_lid]);
+    SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_in_u32, p_h, v_wgid, c_u0]);
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_u32, h, p_h]);
+
+    let p_nh = b.id();
+    let n_heads = b.id();
+    let p_hd = b.id();
+    let head_dim = b.id();
+    let p_eps = b.id();
+    let eps_u = b.id();
+    let eps = b.id();
+    SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_pc_u32, p_nh, v_pc, c_i0]);
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_u32, n_heads, p_nh]);
+    SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_pc_u32, p_hd, v_pc, c_i1]);
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_u32, head_dim, p_hd]);
+    SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_pc_u32, p_eps, v_pc, c_i2]);
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_u32, eps_u, p_eps]);
+    SpvBuilder::push_inst(&mut b.code, 124, &[t_f32, eps, eps_u]);
+    let rs = if fused_res {
+        let p_rs = b.id();
+        let rs_u = b.id();
+        let rsf = b.id();
+        SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_pc_u32, p_rs, v_pc, c_i3]);
+        SpvBuilder::push_inst(&mut b.code, 61, &[t_u32, rs_u, p_rs]);
+        SpvBuilder::push_inst(&mut b.code, 124, &[t_f32, rsf, rs_u]);
+        rsf
+    } else {
+        0
+    };
+
+    // Uniform workgroup guard: if (h >= n_heads) return;
+    let oob = b.id();
+    SpvBuilder::push_inst(&mut b.code, 174, &[t_bool, oob, h, n_heads]);
+    SpvBuilder::push_inst(&mut b.code, 247, &[lbl_ok, 0]);
+    SpvBuilder::push_inst(&mut b.code, 250, &[oob, lbl_ret, lbl_ok]);
+    SpvBuilder::push_inst(&mut b.code, 248, &[lbl_ret]);
+    SpvBuilder::push_inst(&mut b.code, 253, &[]);
+
+    SpvBuilder::push_inst(&mut b.code, 248, &[lbl_ok]);
+    let base = b.id();
+    SpvBuilder::push_inst(&mut b.code, 132, &[t_u32, base, h, head_dim]);
+    SpvBuilder::push_inst(&mut b.code, 62, &[var_ss, c_f0]);
+    SpvBuilder::push_inst(&mut b.code, 62, &[var_i, lid]);
+    SpvBuilder::push_inst(&mut b.code, 249, &[l1_hdr]);
+
+    // Loop 1: parallel sum of squares (stride 64)
+    SpvBuilder::push_inst(&mut b.code, 248, &[l1_hdr]);
+    let i = b.id();
+    let cmp1 = b.id();
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_u32, i, var_i]);
+    SpvBuilder::push_inst(&mut b.code, 176, &[t_bool, cmp1, i, head_dim]);
+    SpvBuilder::push_inst(&mut b.code, 246, &[l1_end, l1_cont, 0]);
+    SpvBuilder::push_inst(&mut b.code, 250, &[cmp1, l1_body, l1_end]);
+    SpvBuilder::push_inst(&mut b.code, 248, &[l1_body]);
+    let idx1 = b.id();
+    let p_x1 = b.id();
+    let x1 = b.id();
+    let sq = b.id();
+    let ss0 = b.id();
+    let ss1 = b.id();
+    SpvBuilder::push_inst(&mut b.code, 128, &[t_u32, idx1, base, i]);
+    SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_uni_f32, p_x1, v_bufs[0], c_i0, idx1]);
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_f32, x1, p_x1]);
+    let xv = if fused_res {
+        let p_pr = b.id();
+        let pr = b.id();
+        let spr = b.id();
+        let sum_x = b.id();
+        SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_uni_f32, p_pr, v_bufs[1], c_i0, idx1]);
+        SpvBuilder::push_inst(&mut b.code, 61, &[t_f32, pr, p_pr]);
+        SpvBuilder::push_inst(&mut b.code, 133, &[t_f32, spr, pr, rs]);
+        SpvBuilder::push_inst(&mut b.code, 129, &[t_f32, sum_x, x1, spr]);
+        SpvBuilder::push_inst(&mut b.code, 62, &[p_x1, sum_x]);
+        sum_x
+    } else {
+        x1
+    };
+    SpvBuilder::push_inst(&mut b.code, 133, &[t_f32, sq, xv, xv]);
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_f32, ss0, var_ss]);
+    SpvBuilder::push_inst(&mut b.code, 129, &[t_f32, ss1, ss0, sq]);
+    SpvBuilder::push_inst(&mut b.code, 62, &[var_ss, ss1]);
+    SpvBuilder::push_inst(&mut b.code, 249, &[l1_cont]);
+    SpvBuilder::push_inst(&mut b.code, 248, &[l1_cont]);
+    let i_n = b.id();
+    SpvBuilder::push_inst(&mut b.code, 128, &[t_u32, i_n, i, c_u64]);
+    SpvBuilder::push_inst(&mut b.code, 62, &[var_i, i_n]);
+    SpvBuilder::push_inst(&mut b.code, 249, &[l1_hdr]);
+
+    SpvBuilder::push_inst(&mut b.code, 248, &[l1_end]);
+    let ss_me = b.id();
+    let p_sh_me = b.id();
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_f32, ss_me, var_ss]);
+    SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_wg_f32, p_sh_me, v_sh, lid]);
+    SpvBuilder::push_inst(&mut b.code, 62, &[p_sh_me, ss_me]);
+    SpvBuilder::push_inst(&mut b.code, 224, &[c_u2, c_u2, c_sem]); // barrier 1
+
+    // Thread 0 reduces sh[0..64] -> sh[0] = inv_rms
+    let is_t0 = b.id();
+    SpvBuilder::push_inst(&mut b.code, 170, &[t_bool, is_t0, lid, c_u0]);
+    SpvBuilder::push_inst(&mut b.code, 247, &[l_red_merge, 0]);
+    SpvBuilder::push_inst(&mut b.code, 250, &[is_t0, l_red_then, l_red_merge]);
+
+    SpvBuilder::push_inst(&mut b.code, 248, &[l_red_then]);
+    SpvBuilder::push_inst(&mut b.code, 62, &[var_ss, c_f0]);
+    SpvBuilder::push_inst(&mut b.code, 62, &[var_k, c_u0]);
+    SpvBuilder::push_inst(&mut b.code, 249, &[l_red_hdr]);
+
+    SpvBuilder::push_inst(&mut b.code, 248, &[l_red_hdr]);
+    let k = b.id();
+    let cmp_k = b.id();
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_u32, k, var_k]);
+    SpvBuilder::push_inst(&mut b.code, 176, &[t_bool, cmp_k, k, c_u64]);
+    SpvBuilder::push_inst(&mut b.code, 246, &[l_red_end, l_red_cont, 0]);
+    SpvBuilder::push_inst(&mut b.code, 250, &[cmp_k, l_red_body, l_red_end]);
+    SpvBuilder::push_inst(&mut b.code, 248, &[l_red_body]);
+    let p_sk = b.id();
+    let sk = b.id();
+    let sr0 = b.id();
+    let sr1 = b.id();
+    SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_wg_f32, p_sk, v_sh, k]);
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_f32, sk, p_sk]);
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_f32, sr0, var_ss]);
+    SpvBuilder::push_inst(&mut b.code, 129, &[t_f32, sr1, sr0, sk]);
+    SpvBuilder::push_inst(&mut b.code, 62, &[var_ss, sr1]);
+    SpvBuilder::push_inst(&mut b.code, 249, &[l_red_cont]);
+    SpvBuilder::push_inst(&mut b.code, 248, &[l_red_cont]);
+    let k_n = b.id();
+    SpvBuilder::push_inst(&mut b.code, 128, &[t_u32, k_n, k, c_u1]);
+    SpvBuilder::push_inst(&mut b.code, 62, &[var_k, k_n]);
+    SpvBuilder::push_inst(&mut b.code, 249, &[l_red_hdr]);
+
+    SpvBuilder::push_inst(&mut b.code, 248, &[l_red_end]);
+    let ss_tot = b.id();
+    let hd_f = b.id();
+    let mean = b.id();
+    let mean_eps = b.id();
+    let inv0 = b.id();
+    let p_sh0 = b.id();
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_f32, ss_tot, var_ss]);
+    SpvBuilder::push_inst(&mut b.code, 112, &[t_f32, hd_f, head_dim]);
+    SpvBuilder::push_inst(&mut b.code, 136, &[t_f32, mean, ss_tot, hd_f]);
+    SpvBuilder::push_inst(&mut b.code, 129, &[t_f32, mean_eps, mean, eps]);
+    SpvBuilder::push_inst(&mut b.code, 12, &[t_f32, inv0, ext_glsl, 32, mean_eps]); // InverseSqrt
+    SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_wg_f32, p_sh0, v_sh, c_u0]);
+    SpvBuilder::push_inst(&mut b.code, 62, &[p_sh0, inv0]);
+    SpvBuilder::push_inst(&mut b.code, 249, &[l_red_merge]);
+
+    SpvBuilder::push_inst(&mut b.code, 248, &[l_red_merge]);
+    SpvBuilder::push_inst(&mut b.code, 224, &[c_u2, c_u2, c_sem]); // barrier 2
+    let p_sh0_r = b.id();
+    let inv = b.id();
+    SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_wg_f32, p_sh0_r, v_sh, c_u0]);
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_f32, inv, p_sh0_r]);
+
+    // Loop 2: parallel normalize & scale (stride 64)
+    SpvBuilder::push_inst(&mut b.code, 62, &[var_i, lid]);
+    SpvBuilder::push_inst(&mut b.code, 249, &[l2_hdr]);
+    SpvBuilder::push_inst(&mut b.code, 248, &[l2_hdr]);
+    let j = b.id();
+    let cmp2 = b.id();
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_u32, j, var_i]);
+    SpvBuilder::push_inst(&mut b.code, 176, &[t_bool, cmp2, j, head_dim]);
+    SpvBuilder::push_inst(&mut b.code, 246, &[l2_end, l2_cont, 0]);
+    SpvBuilder::push_inst(&mut b.code, 250, &[cmp2, l2_body, l2_end]);
+    SpvBuilder::push_inst(&mut b.code, 248, &[l2_body]);
+    let idx2 = b.id();
+    let p_x2 = b.id();
+    let x2 = b.id();
+    let p_w2 = b.id();
+    let w2 = b.id();
+    let t1 = b.id();
+    let t2 = b.id();
+    let p_d2 = b.id();
+    let w_bind = if fused_res { v_bufs[2] } else { v_bufs[1] };
+    let dst_bind = if fused_res { v_bufs[3] } else { v_bufs[2] };
+    SpvBuilder::push_inst(&mut b.code, 128, &[t_u32, idx2, base, j]);
+    SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_uni_f32, p_x2, v_bufs[0], c_i0, idx2]);
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_f32, x2, p_x2]);
+    SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_uni_f32, p_w2, w_bind, c_i0, j]);
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_f32, w2, p_w2]);
+    SpvBuilder::push_inst(&mut b.code, 133, &[t_f32, t1, x2, inv]);
+    SpvBuilder::push_inst(&mut b.code, 133, &[t_f32, t2, t1, w2]);
+    SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_uni_f32, p_d2, dst_bind, c_i0, idx2]);
+    SpvBuilder::push_inst(&mut b.code, 62, &[p_d2, t2]);
+    SpvBuilder::push_inst(&mut b.code, 249, &[l2_cont]);
+    SpvBuilder::push_inst(&mut b.code, 248, &[l2_cont]);
+    let j_n = b.id();
+    SpvBuilder::push_inst(&mut b.code, 128, &[t_u32, j_n, j, c_u64]);
+    SpvBuilder::push_inst(&mut b.code, 62, &[var_i, j_n]);
+    SpvBuilder::push_inst(&mut b.code, 249, &[l2_hdr]);
+
+    SpvBuilder::push_inst(&mut b.code, 248, &[l2_end]);
+    SpvBuilder::push_inst(&mut b.code, 253, &[]);
+    SpvBuilder::push_inst(&mut b.code, 56, &[]);
+    b.finish()
+}
+
+/// Emit SPIR-V 1.0 scaled vector-add shader: `dst[dst_off + i] += src[i] * scale`.
+/// Bindings: `0: dst`, `1: src`. Push constants: `pc0=n, pc1=scale_bits, pc2=dst_off`.
 pub fn emit_vec_add_spirv() -> Vec<u32> {
     let mut s = SpvF32Shader::new(64);
     s.begin_main();
     let i = s.load_gid_x();
     let n = s.load_pc_u32(0);
     let scale = s.load_pc_f32(1);
+    let dst_off = s.load_pc_u32(2);
     s.guard_oob_return(i, n);
-    let d = s.load_buf(0, i);
+    let di = s.op2(128, s.t_u32, dst_off, i);
+    let d = s.load_buf(0, di);
     let x = s.load_buf(1, i);
     let sx = s.op2(133, s.t_f32, x, scale);
     let out = s.op2(129, s.t_f32, d, sx);
-    s.store_buf(0, i, out);
+    s.store_buf(0, di, out);
     s.finish_main()
 }
 
 /// Emit SPIR-V 1.0 in-place RoPE shader (supports both NeoX split-half and interleaved layouts).
 /// Bindings: `0: vec`, `1: inv_freqs`.
-/// Push constants: `pc0=n_heads, pc1=head_dim, pc2=half, pc3=pos, pc4=neox_flag`.
+/// Push constants: `pc0=n_heads, pc1=head_dim, pc2=half, pc3=pos, pc4=neox_flag, pc5=base_off`.
 pub fn emit_rope_spirv() -> Vec<u32> {
     let mut s = SpvF32Shader::new(64);
     let c_u1 = s.const_u32(1);
@@ -837,12 +1351,14 @@ pub fn emit_rope_spirv() -> Vec<u32> {
     let half = s.load_pc_u32(2);
     let pos = s.load_pc_u32(3);
     let neox = s.load_pc_u32(4);
+    let base_off = s.load_pc_u32(5);
     let total = s.op2(132, s.t_u32, n_heads, half);
     s.guard_oob_return(idx, total);
 
     let h = s.op2(134, s.t_u32, idx, half); // OpUDiv
     let i = s.op2(137, s.t_u32, idx, half); // OpUMod
-    let base = s.op2(132, s.t_u32, h, head_dim);
+    let h_off = s.op2(132, s.t_u32, h, head_dim);
+    let base = s.op2(128, s.t_u32, base_off, h_off);
 
     let is_neox = s.op2(171, s.t_bool, neox, s.c_u0); // OpINotEqual
     let i0_neox = s.op2(128, s.t_u32, base, i);
@@ -875,219 +1391,552 @@ pub fn emit_rope_spirv() -> Vec<u32> {
     s.finish_main()
 }
 
-/// Emit SPIR-V 1.0 KV-cache write shader: copies `k_in`/`v_in` into layer `k_cache`/`v_cache` at `dst_off`.
-/// Bindings: `0: k_in`, `1: v_in`, `2: k_cache`, `3: v_cache`. Push constants: `pc0=kv_dim, pc1=dst_off`.
+/// Emit SPIR-V 1.0 KV-cache write shader: copies `k_in[src_off+i]`/`v_in[src_off+i]` into `k_cache`/`v_cache` at `dst_off+i`.
+/// Bindings: `0: k_in`, `1: v_in`, `2: k_cache`, `3: v_cache`. Push constants: `pc0=kv_dim, pc1=dst_off, pc2=src_off`.
 pub fn emit_kv_write_spirv() -> Vec<u32> {
     let mut s = SpvF32Shader::new(64);
     s.begin_main();
     let i = s.load_gid_x();
     let kv_dim = s.load_pc_u32(0);
     let dst_off = s.load_pc_u32(1);
+    let src_off = s.load_pc_u32(2);
     s.guard_oob_return(i, kv_dim);
+    let src = s.op2(128, s.t_u32, src_off, i);
     let dst = s.op2(128, s.t_u32, dst_off, i);
-    let kv = s.load_buf(0, i);
-    let vv = s.load_buf(1, i);
+    let kv = s.load_buf(0, src);
+    let vv = s.load_buf(1, src);
     s.store_buf(2, dst, kv);
     s.store_buf(3, dst, vv);
     s.finish_main()
 }
 
-/// Emit SPIR-V 1.0 Causal GQA Attention shader using Online FlashAttention single-pass softmax.
+/// Emit SPIR-V 1.0 64-thread Workgroup-SRAM Causal GQA FlashAttention shader (1 workgroup per head).
+/// Keeps `q[0..head_dim]` and running `attn_out[0..head_dim]` strictly inside fast `Workgroup` SRAM
+/// (zero global read-modify-writes inside the `t` loop!) with 64-lane coalesced `K`/`V` reads!
 /// Bindings: `0: q`, `1: k_cache`, `2: v_cache`, `3: attn_out`.
 /// Push constants: `pc0=n_heads, pc1=head_dim, pc2=kv_dim, pc3=kv_group, pc4=t_start, pc5=seq_len, pc6=attn_scale_bits, pc7=softcap_bits`.
+/// Dispatch grid: `(n_heads, 1, 1)` (`LocalSize(64, 1, 1)`).
 pub fn emit_gqa_attn_spirv() -> Vec<u32> {
-    let mut s = SpvF32Shader::new(64);
-    let c_u1 = s.const_u32(1);
-    let c_f0 = s.const_f32(0.0);
-    let c_f1 = s.const_f32(1.0);
-    let c_neg_big = s.const_f32(-1.0e20);
-    s.begin_main();
-    let var_d = s.fn_var_u32();
-    let var_t = s.fn_var_u32();
-    let var_dot = s.fn_var_f32();
-    let var_max = s.fn_var_f32();
-    let var_sum = s.fn_var_f32();
-    let var_score = s.fn_var_f32();
+    let mut b = SpvBuilder::new();
+    SpvBuilder::push_inst(&mut b.caps, 17, &[1]);
+    let ext_glsl = b.id();
+    let mut imp = vec![ext_glsl];
+    imp.extend_from_slice(&SpvBuilder::str_words("GLSL.std.450"));
+    SpvBuilder::push_inst(&mut b.ext_imports, 11, &imp);
 
-    let h = s.load_gid_x();
-    let n_heads = s.load_pc_u32(0);
-    let head_dim = s.load_pc_u32(1);
-    let kv_dim = s.load_pc_u32(2);
-    let kv_group = s.load_pc_u32(3);
-    let t_start = s.load_pc_u32(4);
-    let seq_len = s.load_pc_u32(5);
-    let attn_scale = s.load_pc_f32(6);
-    let softcap = s.load_pc_f32(7);
-    s.guard_oob_return(h, n_heads);
+    let t_void = b.id();
+    let t_fn = b.id();
+    let t_bool = b.id();
+    let t_u32 = b.id();
+    let t_i32 = b.id();
+    let t_f32 = b.id();
+    let t_v3u32 = b.id();
+    let c_u64 = b.id();
+    let c_u512 = b.id();
+    let t_arr64 = b.id();
+    let t_arr512 = b.id();
+    let t_rt_f32 = b.id();
+    let t_buf_f32 = b.id();
+    let t_pc = b.id();
 
-    let q_off = s.op2(132, s.t_u32, h, head_dim);
-    let kv_h = s.op2(134, s.t_u32, h, kv_group);
-    let kv_h_off = s.op2(132, s.t_u32, kv_h, head_dim);
+    let t_ptr_in_v3 = b.id();
+    let t_ptr_in_u32 = b.id();
+    let t_ptr_uni_buf = b.id();
+    let t_ptr_uni_f32 = b.id();
+    let t_ptr_wg_arr64 = b.id();
+    let t_ptr_wg_arr512 = b.id();
+    let t_ptr_wg_f32 = b.id();
+    let t_ptr_pc = b.id();
+    let t_ptr_pc_u32 = b.id();
+    let t_ptr_fn_u32 = b.id();
+    let t_ptr_fn_f32 = b.id();
 
-    // Zero attn_out[q_off..q_off+head_dim]
-    s.store_var(var_d, s.c_u0);
-    let z_hdr = s.b.id();
-    let z_body = s.b.id();
-    let z_cont = s.b.id();
-    let z_end = s.b.id();
-    SpvBuilder::push_inst(&mut s.b.code, 249, &[z_hdr]);
-    s.label(z_hdr);
-    let d0 = s.load_var_u32(var_d);
-    let cmp_z = s.op2(176, s.t_bool, d0, head_dim);
-    SpvBuilder::push_inst(&mut s.b.code, 246, &[z_end, z_cont, 0]);
-    SpvBuilder::push_inst(&mut s.b.code, 250, &[cmp_z, z_body, z_end]);
-    s.label(z_body);
-    let zi = s.op2(128, s.t_u32, q_off, d0);
-    s.store_buf(3, zi, c_f0);
-    SpvBuilder::push_inst(&mut s.b.code, 249, &[z_cont]);
-    s.label(z_cont);
-    let d0_n = s.op2(128, s.t_u32, d0, c_u1);
-    s.store_var(var_d, d0_n);
-    SpvBuilder::push_inst(&mut s.b.code, 249, &[z_hdr]);
-    s.label(z_end);
+    SpvBuilder::push_inst(&mut b.types_consts, 19, &[t_void]);
+    SpvBuilder::push_inst(&mut b.types_consts, 33, &[t_fn, t_void]);
+    SpvBuilder::push_inst(&mut b.types_consts, 20, &[t_bool]);
+    SpvBuilder::push_inst(&mut b.types_consts, 21, &[t_u32, 32, 0]);
+    SpvBuilder::push_inst(&mut b.types_consts, 21, &[t_i32, 32, 1]);
+    SpvBuilder::push_inst(&mut b.types_consts, 22, &[t_f32, 32]);
+    SpvBuilder::push_inst(&mut b.types_consts, 23, &[t_v3u32, t_u32, 3]);
+    SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_u32, c_u64, 64]);
+    SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_u32, c_u512, 512]);
+    SpvBuilder::push_inst(&mut b.types_consts, 28, &[t_arr64, t_f32, c_u64]);
+    SpvBuilder::push_inst(&mut b.types_consts, 28, &[t_arr512, t_f32, c_u512]);
+    SpvBuilder::push_inst(&mut b.types_consts, 29, &[t_rt_f32, t_f32]);
+    SpvBuilder::push_inst(&mut b.types_consts, 30, &[t_buf_f32, t_rt_f32]);
+    let mut pc_fields = vec![t_pc];
+    for _ in 0..VK_PC_WORDS {
+        pc_fields.push(t_u32);
+    }
+    SpvBuilder::push_inst(&mut b.types_consts, 30, &pc_fields);
 
-    s.store_var(var_max, c_neg_big);
-    s.store_var(var_sum, c_f0);
-    s.store_var(var_t, t_start);
+    SpvBuilder::push_inst(&mut b.types_consts, 32, &[t_ptr_in_v3, 1, t_v3u32]);
+    SpvBuilder::push_inst(&mut b.types_consts, 32, &[t_ptr_in_u32, 1, t_u32]);
+    SpvBuilder::push_inst(&mut b.types_consts, 32, &[t_ptr_uni_buf, 2, t_buf_f32]);
+    SpvBuilder::push_inst(&mut b.types_consts, 32, &[t_ptr_uni_f32, 2, t_f32]);
+    SpvBuilder::push_inst(&mut b.types_consts, 32, &[t_ptr_wg_arr64, 4, t_arr64]);
+    SpvBuilder::push_inst(&mut b.types_consts, 32, &[t_ptr_wg_arr512, 4, t_arr512]);
+    SpvBuilder::push_inst(&mut b.types_consts, 32, &[t_ptr_wg_f32, 4, t_f32]);
+    SpvBuilder::push_inst(&mut b.types_consts, 32, &[t_ptr_pc, 9, t_pc]);
+    SpvBuilder::push_inst(&mut b.types_consts, 32, &[t_ptr_pc_u32, 9, t_u32]);
+    SpvBuilder::push_inst(&mut b.types_consts, 32, &[t_ptr_fn_u32, 7, t_u32]);
+    SpvBuilder::push_inst(&mut b.types_consts, 32, &[t_ptr_fn_f32, 7, t_f32]);
 
-    // Outer loop over t = t_start..seq_len
-    let t_hdr = s.b.id();
-    let t_body = s.b.id();
-    let t_cont = s.b.id();
-    let t_end = s.b.id();
-    SpvBuilder::push_inst(&mut s.b.code, 249, &[t_hdr]);
-    s.label(t_hdr);
-    let t = s.load_var_u32(var_t);
-    let cmp_t = s.op2(176, s.t_bool, t, seq_len);
-    SpvBuilder::push_inst(&mut s.b.code, 246, &[t_end, t_cont, 0]);
-    SpvBuilder::push_inst(&mut s.b.code, 250, &[cmp_t, t_body, t_end]);
-    s.label(t_body);
+    let c_u0 = b.id();
+    let c_u1 = b.id();
+    let c_u2 = b.id();
+    let c_sem = b.id();
+    let c_f0 = b.id();
+    let c_f1 = b.id();
+    let c_neg_big = b.id();
+    SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_u32, c_u0, 0]);
+    SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_u32, c_u1, 1]);
+    SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_u32, c_u2, 2]);
+    SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_u32, c_sem, 0x108]);
+    SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_f32, c_f0, 0.0f32.to_bits()]);
+    SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_f32, c_f1, 1.0f32.to_bits()]);
+    SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_f32, c_neg_big, (-1.0e20f32).to_bits()]);
 
-    let t_kv = s.op2(132, s.t_u32, t, kv_dim);
-    let kv_base = s.op2(128, s.t_u32, t_kv, kv_h_off);
+    let mut pc_ci = Vec::with_capacity(9);
+    for m in 0..9u32 {
+        let id = b.id();
+        SpvBuilder::push_inst(&mut b.types_consts, 43, &[t_i32, id, m]);
+        pc_ci.push(id);
+    }
+    let c_i0 = pc_ci[0];
 
-    // Dot product Q . K_t
-    s.store_var(var_dot, c_f0);
-    s.store_var(var_d, s.c_u0);
-    let k_hdr = s.b.id();
-    let k_body = s.b.id();
-    let k_cont = s.b.id();
-    let k_end = s.b.id();
-    SpvBuilder::push_inst(&mut s.b.code, 249, &[k_hdr]);
-    s.label(k_hdr);
-    let dk = s.load_var_u32(var_d);
-    let cmp_k = s.op2(176, s.t_bool, dk, head_dim);
-    SpvBuilder::push_inst(&mut s.b.code, 246, &[k_end, k_cont, 0]);
-    SpvBuilder::push_inst(&mut s.b.code, 250, &[cmp_k, k_body, k_end]);
-    s.label(k_body);
-    let qi = s.op2(128, s.t_u32, q_off, dk);
-    let ki = s.op2(128, s.t_u32, kv_base, dk);
-    let qv = s.load_buf(0, qi);
-    let kv = s.load_buf(1, ki);
-    let prod = s.op2(133, s.t_f32, qv, kv);
-    let dot_old = s.load_var_f32(var_dot);
-    let dot_new = s.op2(129, s.t_f32, dot_old, prod);
-    s.store_var(var_dot, dot_new);
-    SpvBuilder::push_inst(&mut s.b.code, 249, &[k_cont]);
-    s.label(k_cont);
-    let dk_n = s.op2(128, s.t_u32, dk, c_u1);
-    s.store_var(var_d, dk_n);
-    SpvBuilder::push_inst(&mut s.b.code, 249, &[k_hdr]);
-    s.label(k_end);
+    let v_lid = b.id();
+    let v_wgid = b.id();
+    let v_bufs = [b.id(), b.id(), b.id(), b.id()];
+    let v_pc = b.id();
+    let v_sh_q = b.id();
+    let v_sh_o = b.id();
+    let v_sh_red = b.id();
+    let fn_main = b.id();
 
-    let dot_val = s.load_var_f32(var_dot);
-    let sc0 = s.op2(133, s.t_f32, dot_val, attn_scale);
-    s.store_var(var_score, sc0);
+    SpvBuilder::push_inst(&mut b.globals, 59, &[t_ptr_in_v3, v_lid, 1]);
+    SpvBuilder::push_inst(&mut b.globals, 59, &[t_ptr_in_v3, v_wgid, 1]);
+    for &vb in &v_bufs {
+        SpvBuilder::push_inst(&mut b.globals, 59, &[t_ptr_uni_buf, vb, 2]);
+    }
+    SpvBuilder::push_inst(&mut b.globals, 59, &[t_ptr_pc, v_pc, 9]);
+    SpvBuilder::push_inst(&mut b.globals, 59, &[t_ptr_wg_arr512, v_sh_q, 4]);
+    SpvBuilder::push_inst(&mut b.globals, 59, &[t_ptr_wg_arr512, v_sh_o, 4]);
+    SpvBuilder::push_inst(&mut b.globals, 59, &[t_ptr_wg_arr64, v_sh_red, 4]);
 
-    // Optional attn_logit_softcap
-    let has_cap = s.op2(186, s.t_bool, softcap, c_f0); // OpFOrdGreaterThan
-    let cap_then = s.b.id();
-    let cap_merge = s.b.id();
-    SpvBuilder::push_inst(&mut s.b.code, 247, &[cap_merge, 0]);
-    SpvBuilder::push_inst(&mut s.b.code, 250, &[has_cap, cap_then, cap_merge]);
-    s.label(cap_then);
-    let sc_div = s.op2(136, s.t_f32, sc0, softcap);
-    let sc_th = s.glsl1(21, sc_div); // Tanh
-    let sc_cap = s.op2(133, s.t_f32, softcap, sc_th);
-    s.store_var(var_score, sc_cap);
-    SpvBuilder::push_inst(&mut s.b.code, 249, &[cap_merge]);
-    s.label(cap_merge);
+    let mut ep = vec![5, fn_main];
+    ep.extend_from_slice(&SpvBuilder::str_words("main"));
+    ep.push(v_lid);
+    ep.push(v_wgid);
+    SpvBuilder::push_inst(&mut b.entries, 15, &ep);
+    SpvBuilder::push_inst(&mut b.modes, 16, &[fn_main, 17, 64, 1, 1]);
 
-    let score = s.load_var_f32(var_score);
-    let old_max = s.load_var_f32(var_max);
-    let new_max = s.glsl2(40, old_max, score); // FMax
-    let d_old = s.op2(131, s.t_f32, old_max, new_max);
-    let d_cur = s.op2(131, s.t_f32, score, new_max);
-    let alpha = s.glsl1(27, d_old); // Exp
-    let p_val = s.glsl1(27, d_cur); // Exp
-    let old_sum = s.load_var_f32(var_sum);
-    let scaled_sum = s.op2(133, s.t_f32, old_sum, alpha);
-    let new_sum = s.op2(129, s.t_f32, scaled_sum, p_val);
-    s.store_var(var_max, new_max);
-    s.store_var(var_sum, new_sum);
+    SpvBuilder::push_inst(&mut b.decorations, 71, &[t_rt_f32, 6, 4]);
+    SpvBuilder::push_inst(&mut b.decorations, 71, &[t_buf_f32, 3]);
+    SpvBuilder::push_inst(&mut b.decorations, 72, &[t_buf_f32, 0, 35, 0]);
+    SpvBuilder::push_inst(&mut b.decorations, 71, &[t_pc, 2]);
+    for m in 0..(VK_PC_WORDS as u32) {
+        SpvBuilder::push_inst(&mut b.decorations, 72, &[t_pc, m, 35, m * 4]);
+    }
+    SpvBuilder::push_inst(&mut b.decorations, 71, &[v_lid, 11, 27]);
+    SpvBuilder::push_inst(&mut b.decorations, 71, &[v_wgid, 11, 26]);
+    for (idx, &vb) in v_bufs.iter().enumerate() {
+        SpvBuilder::push_inst(&mut b.decorations, 71, &[vb, 34, 0]);
+        SpvBuilder::push_inst(&mut b.decorations, 71, &[vb, 33, idx as u32]);
+    }
 
-    // Accumulate attn_out[d] = attn_out[d] * alpha + p * v_cache[kv_base + d]
-    s.store_var(var_d, s.c_u0);
-    let v_hdr = s.b.id();
-    let v_body = s.b.id();
-    let v_cont = s.b.id();
-    let v_end = s.b.id();
-    SpvBuilder::push_inst(&mut s.b.code, 249, &[v_hdr]);
-    s.label(v_hdr);
-    let dv = s.load_var_u32(var_d);
-    let cmp_v = s.op2(176, s.t_bool, dv, head_dim);
-    SpvBuilder::push_inst(&mut s.b.code, 246, &[v_end, v_cont, 0]);
-    SpvBuilder::push_inst(&mut s.b.code, 250, &[cmp_v, v_body, v_end]);
-    s.label(v_body);
-    let oi = s.op2(128, s.t_u32, q_off, dv);
-    let vi = s.op2(128, s.t_u32, kv_base, dv);
-    let o_old = s.load_buf(3, oi);
-    let v_val = s.load_buf(2, vi);
-    let o_sc = s.op2(133, s.t_f32, o_old, alpha);
-    let pv = s.op2(133, s.t_f32, p_val, v_val);
-    let o_new = s.op2(129, s.t_f32, o_sc, pv);
-    s.store_buf(3, oi, o_new);
-    SpvBuilder::push_inst(&mut s.b.code, 249, &[v_cont]);
-    s.label(v_cont);
-    let dv_n = s.op2(128, s.t_u32, dv, c_u1);
-    s.store_var(var_d, dv_n);
-    SpvBuilder::push_inst(&mut s.b.code, 249, &[v_hdr]);
-    s.label(v_end);
+    let lbl_entry = b.id();
+    let lbl_ret = b.id();
+    let lbl_ok = b.id();
+    let init_hdr = b.id();
+    let init_body = b.id();
+    let init_cont = b.id();
+    let init_end = b.id();
+    let t_hdr = b.id();
+    let t_body = b.id();
+    let t_cont = b.id();
+    let t_end = b.id();
+    let k_hdr = b.id();
+    let k_body = b.id();
+    let k_cont = b.id();
+    let k_end = b.id();
+    let s0_then = b.id();
+    let s0_hdr = b.id();
+    let s0_body = b.id();
+    let s0_cont = b.id();
+    let s0_end = b.id();
+    let cap_then = b.id();
+    let cap_merge = b.id();
+    let s0_merge = b.id();
+    let v_hdr = b.id();
+    let v_body = b.id();
+    let v_cont = b.id();
+    let v_end = b.id();
+    let inv_then = b.id();
+    let inv_merge = b.id();
+    let out_hdr = b.id();
+    let out_body = b.id();
+    let out_cont = b.id();
+    let out_end = b.id();
 
-    SpvBuilder::push_inst(&mut s.b.code, 249, &[t_cont]);
-    s.label(t_cont);
-    let t_n = s.op2(128, s.t_u32, t, c_u1);
-    s.store_var(var_t, t_n);
-    SpvBuilder::push_inst(&mut s.b.code, 249, &[t_hdr]);
-    s.label(t_end);
+    let var_d = b.id();
+    let var_t = b.id();
+    let var_k = b.id();
+    let var_dot = b.id();
+    let var_max = b.id();
+    let var_sum = b.id();
+    let var_score = b.id();
 
-    // Final normalization: attn_out[d] *= 1.0 / sum_exp
-    let sum_tot = s.load_var_f32(var_sum);
-    let inv_sum = s.op2(136, s.t_f32, c_f1, sum_tot);
-    s.store_var(var_d, s.c_u0);
-    let n_hdr = s.b.id();
-    let n_body = s.b.id();
-    let n_cont = s.b.id();
-    let n_end = s.b.id();
-    SpvBuilder::push_inst(&mut s.b.code, 249, &[n_hdr]);
-    s.label(n_hdr);
-    let dn = s.load_var_u32(var_d);
-    let cmp_n = s.op2(176, s.t_bool, dn, head_dim);
-    SpvBuilder::push_inst(&mut s.b.code, 246, &[n_end, n_cont, 0]);
-    SpvBuilder::push_inst(&mut s.b.code, 250, &[cmp_n, n_body, n_end]);
-    s.label(n_body);
-    let oi2 = s.op2(128, s.t_u32, q_off, dn);
-    let ov = s.load_buf(3, oi2);
-    let on = s.op2(133, s.t_f32, ov, inv_sum);
-    s.store_buf(3, oi2, on);
-    SpvBuilder::push_inst(&mut s.b.code, 249, &[n_cont]);
-    s.label(n_cont);
-    let dn_n = s.op2(128, s.t_u32, dn, c_u1);
-    s.store_var(var_d, dn_n);
-    SpvBuilder::push_inst(&mut s.b.code, 249, &[n_hdr]);
-    s.label(n_end);
+    SpvBuilder::push_inst(&mut b.code, 54, &[t_void, fn_main, 0, t_fn]);
+    SpvBuilder::push_inst(&mut b.code, 248, &[lbl_entry]);
+    for v in [var_d, var_t, var_k] {
+        SpvBuilder::push_inst(&mut b.code, 59, &[t_ptr_fn_u32, v, 7]);
+    }
+    for v in [var_dot, var_max, var_sum, var_score] {
+        SpvBuilder::push_inst(&mut b.code, 59, &[t_ptr_fn_f32, v, 7]);
+    }
 
-    s.finish_main()
+    let p_lid = b.id();
+    let lid = b.id();
+    let p_h = b.id();
+    let h = b.id();
+    SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_in_u32, p_lid, v_lid, c_u0]);
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_u32, lid, p_lid]);
+    SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_in_u32, p_h, v_wgid, c_u0]);
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_u32, h, p_h]);
+
+    let mut load_pc = |idx: usize| -> u32 {
+        let p = b.id();
+        let v = b.id();
+        SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_pc_u32, p, v_pc, pc_ci[idx]]);
+        SpvBuilder::push_inst(&mut b.code, 61, &[t_u32, v, p]);
+        v
+    };
+    let n_heads = load_pc(0);
+    let head_dim = load_pc(1);
+    let kv_dim = load_pc(2);
+    let kv_group = load_pc(3);
+    let t_start = load_pc(4);
+    let seq_len = load_pc(5);
+    let attn_scale_u = load_pc(6);
+    let softcap_u = load_pc(7);
+    let q_base_off = load_pc(8);
+    let attn_scale = b.id();
+    let softcap = b.id();
+    SpvBuilder::push_inst(&mut b.code, 124, &[t_f32, attn_scale, attn_scale_u]);
+    SpvBuilder::push_inst(&mut b.code, 124, &[t_f32, softcap, softcap_u]);
+
+    // Uniform workgroup guard: if (h >= n_heads) return;
+    let oob = b.id();
+    SpvBuilder::push_inst(&mut b.code, 174, &[t_bool, oob, h, n_heads]);
+    SpvBuilder::push_inst(&mut b.code, 247, &[lbl_ok, 0]);
+    SpvBuilder::push_inst(&mut b.code, 250, &[oob, lbl_ret, lbl_ok]);
+    SpvBuilder::push_inst(&mut b.code, 248, &[lbl_ret]);
+    SpvBuilder::push_inst(&mut b.code, 253, &[]);
+
+    SpvBuilder::push_inst(&mut b.code, 248, &[lbl_ok]);
+    let q_h_off = b.id();
+    let q_off = b.id();
+    let kv_h = b.id();
+    let kv_h_off = b.id();
+    SpvBuilder::push_inst(&mut b.code, 132, &[t_u32, q_h_off, h, head_dim]);
+    SpvBuilder::push_inst(&mut b.code, 128, &[t_u32, q_off, q_base_off, q_h_off]);
+    SpvBuilder::push_inst(&mut b.code, 134, &[t_u32, kv_h, h, kv_group]);
+    SpvBuilder::push_inst(&mut b.code, 132, &[t_u32, kv_h_off, kv_h, head_dim]);
+
+    // Step 1: Load q[q_off + d] -> sh_q[d] and zero sh_o[d] in parallel (stride 64)
+    SpvBuilder::push_inst(&mut b.code, 62, &[var_d, lid]);
+    SpvBuilder::push_inst(&mut b.code, 249, &[init_hdr]);
+    SpvBuilder::push_inst(&mut b.code, 248, &[init_hdr]);
+    let d0 = b.id();
+    let cmp_i = b.id();
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_u32, d0, var_d]);
+    SpvBuilder::push_inst(&mut b.code, 176, &[t_bool, cmp_i, d0, head_dim]);
+    SpvBuilder::push_inst(&mut b.code, 246, &[init_end, init_cont, 0]);
+    SpvBuilder::push_inst(&mut b.code, 250, &[cmp_i, init_body, init_end]);
+    SpvBuilder::push_inst(&mut b.code, 248, &[init_body]);
+    let qi0 = b.id();
+    let p_q0 = b.id();
+    let qv0 = b.id();
+    let p_sq = b.id();
+    let p_so = b.id();
+    SpvBuilder::push_inst(&mut b.code, 128, &[t_u32, qi0, q_off, d0]);
+    SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_uni_f32, p_q0, v_bufs[0], c_i0, qi0]);
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_f32, qv0, p_q0]);
+    SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_wg_f32, p_sq, v_sh_q, d0]);
+    SpvBuilder::push_inst(&mut b.code, 62, &[p_sq, qv0]);
+    SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_wg_f32, p_so, v_sh_o, d0]);
+    SpvBuilder::push_inst(&mut b.code, 62, &[p_so, c_f0]);
+    SpvBuilder::push_inst(&mut b.code, 249, &[init_cont]);
+    SpvBuilder::push_inst(&mut b.code, 248, &[init_cont]);
+    let d0_n = b.id();
+    SpvBuilder::push_inst(&mut b.code, 128, &[t_u32, d0_n, d0, c_u64]);
+    SpvBuilder::push_inst(&mut b.code, 62, &[var_d, d0_n]);
+    SpvBuilder::push_inst(&mut b.code, 249, &[init_hdr]);
+
+    SpvBuilder::push_inst(&mut b.code, 248, &[init_end]);
+    SpvBuilder::push_inst(&mut b.code, 224, &[c_u2, c_u2, c_sem]);
+    SpvBuilder::push_inst(&mut b.code, 62, &[var_max, c_neg_big]);
+    SpvBuilder::push_inst(&mut b.code, 62, &[var_sum, c_f0]);
+    SpvBuilder::push_inst(&mut b.code, 62, &[var_t, t_start]);
+    SpvBuilder::push_inst(&mut b.code, 249, &[t_hdr]);
+
+    // Step 2: Timestep loop t = t_start..seq_len (all 64 lanes execute in lockstep!)
+    SpvBuilder::push_inst(&mut b.code, 248, &[t_hdr]);
+    let t = b.id();
+    let cmp_t = b.id();
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_u32, t, var_t]);
+    SpvBuilder::push_inst(&mut b.code, 176, &[t_bool, cmp_t, t, seq_len]);
+    SpvBuilder::push_inst(&mut b.code, 246, &[t_end, t_cont, 0]);
+    SpvBuilder::push_inst(&mut b.code, 250, &[cmp_t, t_body, t_end]);
+    SpvBuilder::push_inst(&mut b.code, 248, &[t_body]);
+
+    let t_kv = b.id();
+    let kv_base = b.id();
+    SpvBuilder::push_inst(&mut b.code, 132, &[t_u32, t_kv, t, kv_dim]);
+    SpvBuilder::push_inst(&mut b.code, 128, &[t_u32, kv_base, t_kv, kv_h_off]);
+
+    // Parallel dot product: 64 lanes read coalesced k_cache[kv_base + d] * sh_q[d]
+    SpvBuilder::push_inst(&mut b.code, 62, &[var_dot, c_f0]);
+    SpvBuilder::push_inst(&mut b.code, 62, &[var_d, lid]);
+    SpvBuilder::push_inst(&mut b.code, 249, &[k_hdr]);
+    SpvBuilder::push_inst(&mut b.code, 248, &[k_hdr]);
+    let dk = b.id();
+    let cmp_k = b.id();
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_u32, dk, var_d]);
+    SpvBuilder::push_inst(&mut b.code, 176, &[t_bool, cmp_k, dk, head_dim]);
+    SpvBuilder::push_inst(&mut b.code, 246, &[k_end, k_cont, 0]);
+    SpvBuilder::push_inst(&mut b.code, 250, &[cmp_k, k_body, k_end]);
+    SpvBuilder::push_inst(&mut b.code, 248, &[k_body]);
+    let ki = b.id();
+    let p_sqk = b.id();
+    let qvk = b.id();
+    let p_kv = b.id();
+    let kv_val = b.id();
+    let prod = b.id();
+    let dot0 = b.id();
+    let dot1 = b.id();
+    SpvBuilder::push_inst(&mut b.code, 128, &[t_u32, ki, kv_base, dk]);
+    SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_wg_f32, p_sqk, v_sh_q, dk]);
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_f32, qvk, p_sqk]);
+    SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_uni_f32, p_kv, v_bufs[1], c_i0, ki]);
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_f32, kv_val, p_kv]);
+    SpvBuilder::push_inst(&mut b.code, 133, &[t_f32, prod, qvk, kv_val]);
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_f32, dot0, var_dot]);
+    SpvBuilder::push_inst(&mut b.code, 129, &[t_f32, dot1, dot0, prod]);
+    SpvBuilder::push_inst(&mut b.code, 62, &[var_dot, dot1]);
+    SpvBuilder::push_inst(&mut b.code, 249, &[k_cont]);
+    SpvBuilder::push_inst(&mut b.code, 248, &[k_cont]);
+    let dk_n = b.id();
+    SpvBuilder::push_inst(&mut b.code, 128, &[t_u32, dk_n, dk, c_u64]);
+    SpvBuilder::push_inst(&mut b.code, 62, &[var_d, dk_n]);
+    SpvBuilder::push_inst(&mut b.code, 249, &[k_hdr]);
+
+    SpvBuilder::push_inst(&mut b.code, 248, &[k_end]);
+    let pdot = b.id();
+    let p_rm = b.id();
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_f32, pdot, var_dot]);
+    SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_wg_f32, p_rm, v_sh_red, lid]);
+    SpvBuilder::push_inst(&mut b.code, 62, &[p_rm, pdot]);
+    SpvBuilder::push_inst(&mut b.code, 224, &[c_u2, c_u2, c_sem]); // barrier: dot partials ready
+
+    // Lane 0 reduces sh_red[0..64], updates online softmax, broadcasts alpha (sh_red[0]) & p (sh_red[1])
+    let is_t0 = b.id();
+    SpvBuilder::push_inst(&mut b.code, 170, &[t_bool, is_t0, lid, c_u0]);
+    SpvBuilder::push_inst(&mut b.code, 247, &[s0_merge, 0]);
+    SpvBuilder::push_inst(&mut b.code, 250, &[is_t0, s0_then, s0_merge]);
+
+    SpvBuilder::push_inst(&mut b.code, 248, &[s0_then]);
+    SpvBuilder::push_inst(&mut b.code, 62, &[var_dot, c_f0]);
+    SpvBuilder::push_inst(&mut b.code, 62, &[var_k, c_u0]);
+    SpvBuilder::push_inst(&mut b.code, 249, &[s0_hdr]);
+    SpvBuilder::push_inst(&mut b.code, 248, &[s0_hdr]);
+    let rk = b.id();
+    let cmp_rk = b.id();
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_u32, rk, var_k]);
+    SpvBuilder::push_inst(&mut b.code, 176, &[t_bool, cmp_rk, rk, c_u64]);
+    SpvBuilder::push_inst(&mut b.code, 246, &[s0_end, s0_cont, 0]);
+    SpvBuilder::push_inst(&mut b.code, 250, &[cmp_rk, s0_body, s0_end]);
+    SpvBuilder::push_inst(&mut b.code, 248, &[s0_body]);
+    let p_rk = b.id();
+    let rv = b.id();
+    let rd0 = b.id();
+    let rd1 = b.id();
+    SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_wg_f32, p_rk, v_sh_red, rk]);
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_f32, rv, p_rk]);
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_f32, rd0, var_dot]);
+    SpvBuilder::push_inst(&mut b.code, 129, &[t_f32, rd1, rd0, rv]);
+    SpvBuilder::push_inst(&mut b.code, 62, &[var_dot, rd1]);
+    SpvBuilder::push_inst(&mut b.code, 249, &[s0_cont]);
+    SpvBuilder::push_inst(&mut b.code, 248, &[s0_cont]);
+    let rk_n = b.id();
+    SpvBuilder::push_inst(&mut b.code, 128, &[t_u32, rk_n, rk, c_u1]);
+    SpvBuilder::push_inst(&mut b.code, 62, &[var_k, rk_n]);
+    SpvBuilder::push_inst(&mut b.code, 249, &[s0_hdr]);
+
+    SpvBuilder::push_inst(&mut b.code, 248, &[s0_end]);
+    let dot_tot = b.id();
+    let sc0 = b.id();
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_f32, dot_tot, var_dot]);
+    SpvBuilder::push_inst(&mut b.code, 133, &[t_f32, sc0, dot_tot, attn_scale]);
+    SpvBuilder::push_inst(&mut b.code, 62, &[var_score, sc0]);
+
+    let has_cap = b.id();
+    SpvBuilder::push_inst(&mut b.code, 186, &[t_bool, has_cap, softcap, c_f0]);
+    SpvBuilder::push_inst(&mut b.code, 247, &[cap_merge, 0]);
+    SpvBuilder::push_inst(&mut b.code, 250, &[has_cap, cap_then, cap_merge]);
+    SpvBuilder::push_inst(&mut b.code, 248, &[cap_then]);
+    let sc_div = b.id();
+    let sc_th = b.id();
+    let sc_cap = b.id();
+    SpvBuilder::push_inst(&mut b.code, 136, &[t_f32, sc_div, sc0, softcap]);
+    SpvBuilder::push_inst(&mut b.code, 12, &[t_f32, sc_th, ext_glsl, 21, sc_div]);
+    SpvBuilder::push_inst(&mut b.code, 133, &[t_f32, sc_cap, softcap, sc_th]);
+    SpvBuilder::push_inst(&mut b.code, 62, &[var_score, sc_cap]);
+    SpvBuilder::push_inst(&mut b.code, 249, &[cap_merge]);
+
+    SpvBuilder::push_inst(&mut b.code, 248, &[cap_merge]);
+    let score = b.id();
+    let old_max = b.id();
+    let new_max = b.id();
+    let d_old = b.id();
+    let d_cur = b.id();
+    let alpha0 = b.id();
+    let p_val0 = b.id();
+    let old_sum = b.id();
+    let sc_sum = b.id();
+    let new_sum = b.id();
+    let p_r0 = b.id();
+    let p_r1 = b.id();
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_f32, score, var_score]);
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_f32, old_max, var_max]);
+    SpvBuilder::push_inst(&mut b.code, 12, &[t_f32, new_max, ext_glsl, 40, old_max, score]);
+    SpvBuilder::push_inst(&mut b.code, 131, &[t_f32, d_old, old_max, new_max]);
+    SpvBuilder::push_inst(&mut b.code, 131, &[t_f32, d_cur, score, new_max]);
+    SpvBuilder::push_inst(&mut b.code, 12, &[t_f32, alpha0, ext_glsl, 27, d_old]);
+    SpvBuilder::push_inst(&mut b.code, 12, &[t_f32, p_val0, ext_glsl, 27, d_cur]);
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_f32, old_sum, var_sum]);
+    SpvBuilder::push_inst(&mut b.code, 133, &[t_f32, sc_sum, old_sum, alpha0]);
+    SpvBuilder::push_inst(&mut b.code, 129, &[t_f32, new_sum, sc_sum, p_val0]);
+    SpvBuilder::push_inst(&mut b.code, 62, &[var_max, new_max]);
+    SpvBuilder::push_inst(&mut b.code, 62, &[var_sum, new_sum]);
+    SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_wg_f32, p_r0, v_sh_red, c_u0]);
+    SpvBuilder::push_inst(&mut b.code, 62, &[p_r0, alpha0]);
+    SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_wg_f32, p_r1, v_sh_red, c_u1]);
+    SpvBuilder::push_inst(&mut b.code, 62, &[p_r1, p_val0]);
+    SpvBuilder::push_inst(&mut b.code, 249, &[s0_merge]);
+
+    SpvBuilder::push_inst(&mut b.code, 248, &[s0_merge]);
+    SpvBuilder::push_inst(&mut b.code, 224, &[c_u2, c_u2, c_sem]); // barrier: alpha & p ready
+
+    let p_ar = b.id();
+    let alpha = b.id();
+    let p_pr = b.id();
+    let p_val = b.id();
+    SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_wg_f32, p_ar, v_sh_red, c_u0]);
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_f32, alpha, p_ar]);
+    SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_wg_f32, p_pr, v_sh_red, c_u1]);
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_f32, p_val, p_pr]);
+
+    // Parallel V accumulation into SRAM sh_o[d] (ZERO global writes inside loop!)
+    SpvBuilder::push_inst(&mut b.code, 62, &[var_d, lid]);
+    SpvBuilder::push_inst(&mut b.code, 249, &[v_hdr]);
+    SpvBuilder::push_inst(&mut b.code, 248, &[v_hdr]);
+    let dv = b.id();
+    let cmp_v = b.id();
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_u32, dv, var_d]);
+    SpvBuilder::push_inst(&mut b.code, 176, &[t_bool, cmp_v, dv, head_dim]);
+    SpvBuilder::push_inst(&mut b.code, 246, &[v_end, v_cont, 0]);
+    SpvBuilder::push_inst(&mut b.code, 250, &[cmp_v, v_body, v_end]);
+    SpvBuilder::push_inst(&mut b.code, 248, &[v_body]);
+    let vi = b.id();
+    let p_so_v = b.id();
+    let o_old = b.id();
+    let p_vv = b.id();
+    let v_val = b.id();
+    let o_sc = b.id();
+    let pv = b.id();
+    let o_new = b.id();
+    SpvBuilder::push_inst(&mut b.code, 128, &[t_u32, vi, kv_base, dv]);
+    SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_wg_f32, p_so_v, v_sh_o, dv]);
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_f32, o_old, p_so_v]);
+    SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_uni_f32, p_vv, v_bufs[2], c_i0, vi]);
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_f32, v_val, p_vv]);
+    SpvBuilder::push_inst(&mut b.code, 133, &[t_f32, o_sc, o_old, alpha]);
+    SpvBuilder::push_inst(&mut b.code, 133, &[t_f32, pv, p_val, v_val]);
+    SpvBuilder::push_inst(&mut b.code, 129, &[t_f32, o_new, o_sc, pv]);
+    SpvBuilder::push_inst(&mut b.code, 62, &[p_so_v, o_new]);
+    SpvBuilder::push_inst(&mut b.code, 249, &[v_cont]);
+    SpvBuilder::push_inst(&mut b.code, 248, &[v_cont]);
+    let dv_n = b.id();
+    SpvBuilder::push_inst(&mut b.code, 128, &[t_u32, dv_n, dv, c_u64]);
+    SpvBuilder::push_inst(&mut b.code, 62, &[var_d, dv_n]);
+    SpvBuilder::push_inst(&mut b.code, 249, &[v_hdr]);
+
+    SpvBuilder::push_inst(&mut b.code, 248, &[v_end]);
+    SpvBuilder::push_inst(&mut b.code, 224, &[c_u2, c_u2, c_sem]); // barrier before next timestep overwrites sh_red
+    SpvBuilder::push_inst(&mut b.code, 249, &[t_cont]);
+
+    SpvBuilder::push_inst(&mut b.code, 248, &[t_cont]);
+    let t_n = b.id();
+    SpvBuilder::push_inst(&mut b.code, 128, &[t_u32, t_n, t, c_u1]);
+    SpvBuilder::push_inst(&mut b.code, 62, &[var_t, t_n]);
+    SpvBuilder::push_inst(&mut b.code, 249, &[t_hdr]);
+
+    // Step 3: Lane 0 broadcasts inv_sum = 1.0 / sum_exp
+    SpvBuilder::push_inst(&mut b.code, 248, &[t_end]);
+    SpvBuilder::push_inst(&mut b.code, 247, &[inv_merge, 0]);
+    SpvBuilder::push_inst(&mut b.code, 250, &[is_t0, inv_then, inv_merge]);
+    SpvBuilder::push_inst(&mut b.code, 248, &[inv_then]);
+    let sum_tot = b.id();
+    let inv0 = b.id();
+    let p_r0_inv = b.id();
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_f32, sum_tot, var_sum]);
+    SpvBuilder::push_inst(&mut b.code, 136, &[t_f32, inv0, c_f1, sum_tot]);
+    SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_wg_f32, p_r0_inv, v_sh_red, c_u0]);
+    SpvBuilder::push_inst(&mut b.code, 62, &[p_r0_inv, inv0]);
+    SpvBuilder::push_inst(&mut b.code, 249, &[inv_merge]);
+
+    SpvBuilder::push_inst(&mut b.code, 248, &[inv_merge]);
+    SpvBuilder::push_inst(&mut b.code, 224, &[c_u2, c_u2, c_sem]);
+    let p_inv_r = b.id();
+    let inv_sum = b.id();
+    SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_wg_f32, p_inv_r, v_sh_red, c_u0]);
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_f32, inv_sum, p_inv_r]);
+
+    // Step 4: Coalesced parallel final write attn_out[q_off + d] = sh_o[d] * inv_sum
+    SpvBuilder::push_inst(&mut b.code, 62, &[var_d, lid]);
+    SpvBuilder::push_inst(&mut b.code, 249, &[out_hdr]);
+    SpvBuilder::push_inst(&mut b.code, 248, &[out_hdr]);
+    let dn = b.id();
+    let cmp_n = b.id();
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_u32, dn, var_d]);
+    SpvBuilder::push_inst(&mut b.code, 176, &[t_bool, cmp_n, dn, head_dim]);
+    SpvBuilder::push_inst(&mut b.code, 246, &[out_end, out_cont, 0]);
+    SpvBuilder::push_inst(&mut b.code, 250, &[cmp_n, out_body, out_end]);
+    SpvBuilder::push_inst(&mut b.code, 248, &[out_body]);
+    let oi2 = b.id();
+    let p_so_f = b.id();
+    let ov = b.id();
+    let on = b.id();
+    let p_out = b.id();
+    SpvBuilder::push_inst(&mut b.code, 128, &[t_u32, oi2, q_off, dn]);
+    SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_wg_f32, p_so_f, v_sh_o, dn]);
+    SpvBuilder::push_inst(&mut b.code, 61, &[t_f32, ov, p_so_f]);
+    SpvBuilder::push_inst(&mut b.code, 133, &[t_f32, on, ov, inv_sum]);
+    SpvBuilder::push_inst(&mut b.code, 65, &[t_ptr_uni_f32, p_out, v_bufs[3], c_i0, oi2]);
+    SpvBuilder::push_inst(&mut b.code, 62, &[p_out, on]);
+    SpvBuilder::push_inst(&mut b.code, 249, &[out_cont]);
+    SpvBuilder::push_inst(&mut b.code, 248, &[out_cont]);
+    let dn_n = b.id();
+    SpvBuilder::push_inst(&mut b.code, 128, &[t_u32, dn_n, dn, c_u64]);
+    SpvBuilder::push_inst(&mut b.code, 62, &[var_d, dn_n]);
+    SpvBuilder::push_inst(&mut b.code, 249, &[out_hdr]);
+
+    SpvBuilder::push_inst(&mut b.code, 248, &[out_end]);
+    SpvBuilder::push_inst(&mut b.code, 253, &[]);
+    SpvBuilder::push_inst(&mut b.code, 56, &[]);
+    b.finish()
 }
 
 /// Emit SPIR-V 1.0 FFN gated activation shader: `gate[i] = act(gate[i]) * up[i]`.
@@ -1161,6 +2010,22 @@ pub fn emit_ffn_act_mul_spirv() -> Vec<u32> {
     let act = s.load_var_f32(var_act);
     let out = s.op2(133, s.t_f32, act, u);
     s.store_buf(0, i, out);
+    s.finish_main()
+}
+
+/// Emit SPIR-V 1.0 slice-copy shader for single-submit batched Vulkan prefill:
+/// `dst[i] = src[src_off + i]` (`i = gid.x < n`).
+/// Bindings: `0: src`, `1: dst`. Push constants: `pc0=n, pc1=src_off`.
+pub fn emit_copy_slice_spirv() -> Vec<u32> {
+    let mut s = SpvF32Shader::new(64);
+    s.begin_main();
+    let i = s.load_gid_x();
+    let n = s.load_pc_u32(0);
+    let src_off = s.load_pc_u32(1);
+    s.guard_oob_return(i, n);
+    let si = s.op2(128, s.t_u32, src_off, i);
+    let v = s.load_buf(0, si);
+    s.store_buf(1, i, v);
     s.finish_main()
 }
 
@@ -1278,6 +2143,7 @@ mod native_vk {
     const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: u32 = 0x0000_0001;
     const VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT: u32 = 0x0000_0002;
     const VK_MEMORY_PROPERTY_HOST_COHERENT_BIT: u32 = 0x0000_0004;
+    const VK_MEMORY_PROPERTY_HOST_CACHED_BIT: u32 = 0x0000_0008;
     const VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: u32 = 7;
     const VK_SHADER_STAGE_COMPUTE_BIT: u32 = 0x0000_0020;
     const VK_PIPELINE_BIND_POINT_COMPUTE: u32 = 1;
@@ -2108,7 +2974,7 @@ mod native_vk {
                 };
 
                 let x_buf = Self::alloc_host_buf_raw(device, &mem_props, &fns, (max_x_elems.max(64) * 4) as u64)?;
-                let y_buf = Self::alloc_host_buf_raw(device, &mem_props, &fns, (max_y_elems.max(64) * 4) as u64)?;
+                let y_buf = Self::alloc_cached_host_buf_raw(device, &mem_props, &fns, (max_y_elems.max(64) * 4) as u64)?;
 
                 let api_maj = props.api_version >> 22;
                 let api_min = (props.api_version >> 12) & 0x3FF;
@@ -2152,11 +3018,12 @@ mod native_vk {
             None
         }
 
-        unsafe fn alloc_host_buf_raw(
+        unsafe fn alloc_host_buf_with_pref(
             device: VkDevice,
             mem_props: &VkPhysicalDeviceMemoryProperties,
             fns: &VkFns,
             size: u64,
+            prefer_cached: bool,
         ) -> Result<HostBuffer, String> {
             let bci = VkBufferCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -2175,20 +3042,46 @@ mod native_vk {
             }
             let mut reqs: VkMemoryRequirements = std::mem::zeroed();
             (fns.get_buf_mem_reqs)(device, buf, &mut reqs);
-            let mem_idx = Self::find_mem_type(
-                mem_props,
-                reqs.memory_type_bits,
-                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
-                    | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-                    | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            )
-            .or_else(|| {
+            let mem_idx = if prefer_cached {
                 Self::find_mem_type(
                     mem_props,
                     reqs.memory_type_bits,
-                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                        | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+                        | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
                 )
-            })
+                .or_else(|| {
+                    Self::find_mem_type(
+                        mem_props,
+                        reqs.memory_type_bits,
+                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+                            | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                            | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                    )
+                })
+                .or_else(|| {
+                    Self::find_mem_type(
+                        mem_props,
+                        reqs.memory_type_bits,
+                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                    )
+                })
+            } else {
+                Self::find_mem_type(
+                    mem_props,
+                    reqs.memory_type_bits,
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+                        | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                        | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                )
+                .or_else(|| {
+                    Self::find_mem_type(
+                        mem_props,
+                        reqs.memory_type_bits,
+                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                    )
+                })
+            }
             .or_else(|| Self::find_mem_type(mem_props, reqs.memory_type_bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
             .ok_or_else(|| "no HOST_VISIBLE Vulkan memory type available".to_string())?;
             let mai = VkMemoryAllocateInfo {
@@ -2222,6 +3115,24 @@ mod native_vk {
                 size: size.max(16),
                 mapped: mapped as *mut u8,
             })
+        }
+
+        unsafe fn alloc_host_buf_raw(
+            device: VkDevice,
+            mem_props: &VkPhysicalDeviceMemoryProperties,
+            fns: &VkFns,
+            size: u64,
+        ) -> Result<HostBuffer, String> {
+            Self::alloc_host_buf_with_pref(device, mem_props, fns, size, false)
+        }
+
+        unsafe fn alloc_cached_host_buf_raw(
+            device: VkDevice,
+            mem_props: &VkPhysicalDeviceMemoryProperties,
+            fns: &VkFns,
+            size: u64,
+        ) -> Result<HostBuffer, String> {
+            Self::alloc_host_buf_with_pref(device, mem_props, fns, size, true)
         }
 
         unsafe fn destroy_host_buf(&self, hb: &HostBuffer) {
@@ -2341,7 +3252,7 @@ mod native_vk {
                     VK_PC_BYTES,
                     pc.as_ptr() as *const c_void,
                 );
-                let groups_x = ((mat.rows as u32) + 63) / 64;
+                let groups_x = (mat.rows as u32).div_ceil(4).max(1);
                 (self.fns.cmd_dispatch)(self.cmd_buf, groups_x, 1, 1);
                 let rc = (self.fns.end_cmd_buf)(self.cmd_buf);
                 if rc != VK_SUCCESS {
@@ -2583,6 +3494,7 @@ mod native_vk {
         cols_pad: u32,
         bpr: u32,
         y_off: u32,
+        is_i2: bool,
     }
 
     struct VkLayer {
@@ -2605,11 +3517,13 @@ mod native_vk {
         wo: VkLayerMat,
         post_attn_norm_ds: Option<VkDescriptorSet>,
         ffn_norm_ds: Option<VkDescriptorSet>,
+        res_ffn_norm_ds: Option<VkDescriptorSet>,
         w_gate: VkLayerMat,
         w_up: VkLayerMat,
         ffn_sub_norm_ds: Option<VkDescriptorSet>,
         w_down: VkLayerMat,
         post_ffn_norm_ds: Option<VkDescriptorSet>,
+        res_next_attn_norm_ds: Option<VkDescriptorSet>,
         is_local_swa: bool,
         skip_rope: bool,
     }
@@ -2623,13 +3537,19 @@ mod native_vk {
         desc_pool: VkDescriptorPool,
         pipe_layout: VkPipelineLayout,
         pipe_matvec: VkPipeline,
+        pipe_matvec_wide: VkPipeline,
+        pipe_matvec_i2: VkPipeline,
+        pipe_matvec_batch4: VkPipeline,
+        pipe_matvec_i2_batch4: VkPipeline,
         pipe_rmsnorm: VkPipeline,
+        pipe_res_add_rmsnorm: VkPipeline,
         pipe_vec_add: VkPipeline,
         pipe_rope: VkPipeline,
         pipe_kv_write: VkPipeline,
         pipe_gqa_attn: VkPipeline,
         pipe_ffn_act: VkPipeline,
         pipe_logit_post: VkPipeline,
+        pipe_copy_slice: VkPipeline,
         cmd_pool: VkCommandPool,
         cmd_buf: VkCommandBuffer,
         fns: VkFns,
@@ -2640,6 +3560,7 @@ mod native_vk {
         tokens: Vec<u32>,
         // Scratch & persistent GPU buffers (all freed cleanly on Drop)
         buf_x: HostBuffer,
+        buf_x_batch: HostBuffer,
         buf_xn: HostBuffer,
         buf_q: HostBuffer,
         buf_k: HostBuffer,
@@ -2653,8 +3574,11 @@ mod native_vk {
         buf_logits: HostBuffer,
         param_bufs: Vec<HostBuffer>,
         // Shared operator descriptor sets
+        ds_copy_x: VkDescriptorSet,
+        ds_copy_x_self: VkDescriptorSet,
         ds_res_proj: VkDescriptorSet,
         ds_res_xn: VkDescriptorSet,
+        ds_res_out_norm: VkDescriptorSet,
         ds_ffn_act: VkDescriptorSet,
         ds_out_norm: VkDescriptorSet,
         ds_logit_post: VkDescriptorSet,
@@ -2914,17 +3838,23 @@ mod native_vk {
                     Ok(pipe)
                 };
 
-                let pipe_matvec = build_pipe(emit_matvec_spirv(use_q4), "matvec")?;
+                let pipe_matvec = build_pipe(emit_matvec_spirv_cfg(if use_q4 { 0 } else { 1 }, true), "matvec")?;
+                let pipe_matvec_wide = build_pipe(emit_matvec_spirv_cfg(if use_q4 { 0 } else { 1 }, false), "matvec_wide")?;
+                let pipe_matvec_i2 = build_pipe(emit_matvec_spirv_cfg(2, true), "matvec_i2")?;
+                let pipe_matvec_batch4 = build_pipe(emit_matvec_batch4_spirv(if use_q4 { 0 } else { 1 }), "matvec_b4")?;
+                let pipe_matvec_i2_batch4 = build_pipe(emit_matvec_batch4_spirv(2), "matvec_i2_b4")?;
                 let pipe_rmsnorm = build_pipe(emit_rmsnorm_spirv(), "rmsnorm")?;
+                let pipe_res_add_rmsnorm = build_pipe(emit_res_add_rmsnorm_spirv(), "res_add_rmsnorm")?;
                 let pipe_vec_add = build_pipe(emit_vec_add_spirv(), "vec_add")?;
                 let pipe_rope = build_pipe(emit_rope_spirv(), "rope")?;
                 let pipe_kv_write = build_pipe(emit_kv_write_spirv(), "kv_write")?;
                 let pipe_gqa_attn = build_pipe(emit_gqa_attn_spirv(), "gqa_attn")?;
                 let pipe_ffn_act = build_pipe(emit_ffn_act_mul_spirv(), "ffn_act")?;
                 let pipe_logit_post = build_pipe(emit_logit_post_spirv(), "logit_post")?;
+                let pipe_copy_slice = build_pipe(emit_copy_slice_spirv(), "copy_slice")?;
 
                 let n_layers = model.layers.len();
-                let max_sets = (n_layers * 28 + 64) as u32;
+                let max_sets = (n_layers * 32 + 64) as u32;
                 let pool_sz = VkDescriptorPoolSize {
                     descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                     descriptor_count: max_sets * 4,
@@ -3008,18 +3938,25 @@ mod native_vk {
 
                 let cfg = &model.cfg;
                 let kv_dim = cfg.n_kv_heads * cfg.head_dim;
-                let buf_x = alloc_zeroed_f32(cfg.d_model, &mut vram_bytes)?;
-                let buf_xn = alloc_zeroed_f32(cfg.d_model, &mut vram_bytes)?;
-                let buf_q = alloc_zeroed_f32(cfg.q_dim, &mut vram_bytes)?;
-                let buf_k = alloc_zeroed_f32(kv_dim, &mut vram_bytes)?;
-                let buf_v = alloc_zeroed_f32(kv_dim, &mut vram_bytes)?;
-                let buf_attn = alloc_zeroed_f32(cfg.q_dim, &mut vram_bytes)?;
-                let buf_attn_n = alloc_zeroed_f32(cfg.q_dim, &mut vram_bytes)?;
-                let buf_proj = alloc_zeroed_f32(cfg.d_model, &mut vram_bytes)?;
-                let buf_gate = alloc_zeroed_f32(cfg.d_ff, &mut vram_bytes)?;
-                let buf_up = alloc_zeroed_f32(cfg.d_ff, &mut vram_bytes)?;
-                let buf_ff_n = alloc_zeroed_f32(cfg.d_ff, &mut vram_bytes)?;
-                let buf_logits = alloc_zeroed_f32(cfg.vocab_size, &mut vram_bytes)?;
+                const PREFILL_CHUNK: usize = 64;
+                const VK_BATCH: usize = 4;
+                let buf_x = alloc_zeroed_f32(cfg.d_model * VK_BATCH, &mut vram_bytes)?;
+                let buf_x_batch = alloc_zeroed_f32(cfg.d_model * PREFILL_CHUNK, &mut vram_bytes)?;
+                let buf_xn = alloc_zeroed_f32(cfg.d_model * VK_BATCH, &mut vram_bytes)?;
+                let buf_q = alloc_zeroed_f32(cfg.q_dim * VK_BATCH, &mut vram_bytes)?;
+                let buf_k = alloc_zeroed_f32(kv_dim * VK_BATCH, &mut vram_bytes)?;
+                let buf_v = alloc_zeroed_f32(kv_dim * VK_BATCH, &mut vram_bytes)?;
+                let buf_attn = alloc_zeroed_f32(cfg.q_dim * VK_BATCH, &mut vram_bytes)?;
+                let buf_attn_n = alloc_zeroed_f32(cfg.q_dim * VK_BATCH, &mut vram_bytes)?;
+                let buf_proj = alloc_zeroed_f32(cfg.d_model * VK_BATCH, &mut vram_bytes)?;
+                let buf_gate = alloc_zeroed_f32(cfg.d_ff * VK_BATCH, &mut vram_bytes)?;
+                let buf_up = alloc_zeroed_f32(cfg.d_ff * VK_BATCH, &mut vram_bytes)?;
+                let buf_ff_n = alloc_zeroed_f32(cfg.d_ff * VK_BATCH, &mut vram_bytes)?;
+                // `buf_logits` MUST prefer HOST_CACHED memory so CPU readback of 49k..262k logits is ~0.08 ms instead of 35 ms!
+                let logits_bytes = (cfg.vocab_size.div_ceil(32) * 32).max(64) as u64 * 4;
+                let buf_logits = VulkanComputeContext::alloc_cached_host_buf_raw(device, &mem_props, &fns, logits_bytes)?;
+                ptr::write_bytes(buf_logits.mapped, 0, buf_logits.size as usize);
+                vram_bytes += buf_logits.size as usize;
 
                 let bind_4 = |b0: &HostBuffer, b1: &HostBuffer, b2: &HostBuffer, b3: &HostBuffer| -> Result<VkDescriptorSet, String> {
                     let ds_ai = VkDescriptorSetAllocateInfo {
@@ -3078,8 +4015,11 @@ mod native_vk {
                 };
                 let out_norm_idx = upload_f32(&model.output_norm, &mut param_bufs, &mut vram_bytes)?;
 
+                let ds_copy_x = bind_4(&buf_x_batch, &buf_x, &buf_x, &buf_x)?;
+                let ds_copy_x_self = bind_4(&buf_x, &buf_x, &buf_x, &buf_x)?;
                 let ds_res_proj = bind_4(&buf_x, &buf_proj, &buf_x, &buf_x)?;
                 let ds_res_xn = bind_4(&buf_x, &buf_xn, &buf_x, &buf_x)?;
+                let ds_res_out_norm = bind_4(&buf_x, &buf_proj, &param_bufs[out_norm_idx], &buf_xn)?;
                 let ds_ffn_act = bind_4(&buf_gate, &buf_up, &buf_gate, &buf_gate)?;
                 let ds_out_norm = bind_4(&buf_x, &param_bufs[out_norm_idx], &buf_xn, &buf_x)?;
                 let ds_logit_post = bind_4(&buf_logits, &buf_logits, &buf_logits, &buf_logits)?;
@@ -3089,21 +4029,16 @@ mod native_vk {
                 let mut tmp_q4_qs: Vec<u32> = Vec::new();
                 let mut tmp_q4_sc: Vec<f32> = Vec::new();
 
-                let mut upload_q8_mat = |rows: usize,
-                                         cols_pad: usize,
-                                         q8_qs: &[u32],
-                                         q8_sc: &[f32],
-                                         in_buf: &HostBuffer,
-                                         out_buf: &HostBuffer,
-                                         y_off: u32,
-                                         vram: &mut usize|
+                let upload_raw_mat = |rows: usize,
+                                          cols_pad: usize,
+                                          qs_sl: &[u32],
+                                          sc_sl: &[f32],
+                                          in_buf: &HostBuffer,
+                                          out_buf: &HostBuffer,
+                                          y_off: u32,
+                                          is_i2: bool,
+                                          vram: &mut usize|
                  -> Result<VkLayerMat, String> {
-                    let (qs_sl, sc_sl): (&[u32], &[f32]) = if use_q4 {
-                        crate::tmac::convert_q8_32_to_q4_32(q8_qs, q8_sc, &mut tmp_q4_qs, &mut tmp_q4_sc);
-                        (&tmp_q4_qs, &tmp_q4_sc)
-                    } else {
-                        (q8_qs, q8_sc)
-                    };
                     let qs_bytes = (qs_sl.len() * 4) as u64;
                     let sc_bytes = (sc_sl.len() * 4) as u64;
                     let qs_buf = VulkanComputeContext::alloc_host_buf_raw(device, &mem_props, &fns, qs_bytes)?;
@@ -3120,26 +4055,59 @@ mod native_vk {
                         cols_pad: cols_pad as u32,
                         bpr: (cols_pad / 32) as u32,
                         y_off,
+                        is_i2,
                     })
                 };
 
+                let mut upload_q8_mat = |rows: usize,
+                                         cols_pad: usize,
+                                         q8_qs: &[u32],
+                                         q8_sc: &[f32],
+                                         in_buf: &HostBuffer,
+                                         out_buf: &HostBuffer,
+                                         y_off: u32,
+                                         vram: &mut usize|
+                 -> Result<VkLayerMat, String> {
+                    let (qs_sl, sc_sl): (&[u32], &[f32]) = if use_q4 {
+                        crate::tmac::convert_q8_32_to_q4_32(q8_qs, q8_sc, &mut tmp_q4_qs, &mut tmp_q4_sc);
+                        (&tmp_q4_qs, &tmp_q4_sc)
+                    } else {
+                        (q8_qs, q8_sc)
+                    };
+                    upload_raw_mat(rows, cols_pad, qs_sl, sc_sl, in_buf, out_buf, y_off, false, vram)
+                };
+
+                let mut has_native_i2 = false;
+                let mut upload_linear = |layer: &crate::tmac::LinearLayer,
+                                         in_buf: &HostBuffer,
+                                         out_buf: &HostBuffer,
+                                         vram: &mut usize|
+                 -> Result<VkLayerMat, String> {
+                    if let Some((r, cols_pad)) = layer.export_i2_256(&mut tmp_q8_qs, &mut tmp_q8_sc) {
+                        has_native_i2 = true;
+                        upload_raw_mat(r, cols_pad, &tmp_q8_qs, &tmp_q8_sc, in_buf, out_buf, 0, true, vram)
+                    } else {
+                        let (r, cols_pad) = layer.export_q8_32_range(0, layer.rows(), &mut tmp_q8_qs, &mut tmp_q8_sc);
+                        upload_q8_mat(r, cols_pad, &tmp_q8_qs, &tmp_q8_sc, in_buf, out_buf, 0, vram)
+                    }
+                };
+
                 let mut layers = Vec::with_capacity(n_layers);
+                let mut attn_norm_param_idxs: Vec<Option<usize>> = Vec::with_capacity(n_layers);
                 for blk in &model.layers {
                     let df = blk.dense_ffn().ok_or_else(|| "expected dense FFN".to_string())?;
-                    let attn_norm_ds = if let Some(w) = &blk.attn_norm {
+                    let (attn_norm_ds, attn_norm_idx) = if let Some(w) = &blk.attn_norm {
                         let wi = upload_f32(w, &mut param_bufs, &mut vram_bytes)?;
-                        Some(bind_4(&buf_x, &param_bufs[wi], &buf_xn, &buf_x)?)
+                        (Some(bind_4(&buf_x, &param_bufs[wi], &buf_xn, &buf_x)?), Some(wi))
                     } else {
-                        None
+                        (None, None)
                     };
+                    attn_norm_param_idxs.push(attn_norm_idx);
                     let attn_in = if attn_norm_ds.is_some() { &buf_xn } else { &buf_x };
 
-                    let (r, cols_pad) = blk.wq.export_q8_32_range(0, blk.wq.rows(), &mut tmp_q8_qs, &mut tmp_q8_sc);
-                    let wq = upload_q8_mat(r, cols_pad, &tmp_q8_qs, &tmp_q8_sc, attn_in, &buf_q, 0, &mut vram_bytes)?;
-                    let (r, cols_pad) = blk.wk.export_q8_32_range(0, blk.wk.rows(), &mut tmp_q8_qs, &mut tmp_q8_sc);
-                    let wk = upload_q8_mat(r, cols_pad, &tmp_q8_qs, &tmp_q8_sc, attn_in, &buf_k, 0, &mut vram_bytes)?;
-                    let (r, cols_pad) = blk.wv.export_q8_32_range(0, blk.wv.rows(), &mut tmp_q8_qs, &mut tmp_q8_sc);
-                    let wv = upload_q8_mat(r, cols_pad, &tmp_q8_qs, &tmp_q8_sc, attn_in, &buf_v, 0, &mut vram_bytes)?;
+                    let wq = upload_linear(&blk.wq, attn_in, &buf_q, &mut vram_bytes)?;
+                    let wk = upload_linear(&blk.wk, attn_in, &buf_k, &mut vram_bytes)?;
+                    let wv = upload_linear(&blk.wv, attn_in, &buf_v, &mut vram_bytes)?;
 
                     let q_bias_ds = if let Some(b) = &blk.q_bias {
                         let bi = upload_f32(b, &mut param_bufs, &mut vram_bytes)?;
@@ -3200,8 +4168,7 @@ mod native_vk {
                         None
                     };
                     let wo_in = if attn_sub_norm_ds.is_some() { &buf_attn_n } else { &buf_attn };
-                    let (r, cols_pad) = blk.wo.export_q8_32_range(0, blk.wo.rows(), &mut tmp_q8_qs, &mut tmp_q8_sc);
-                    let wo = upload_q8_mat(r, cols_pad, &tmp_q8_qs, &tmp_q8_sc, wo_in, &buf_proj, 0, &mut vram_bytes)?;
+                    let wo = upload_linear(&blk.wo, wo_in, &buf_proj, &mut vram_bytes)?;
 
                     let post_attn_norm_ds = if let Some(pn) = &blk.post_attn_norm {
                         let pi = upload_f32(pn, &mut param_bufs, &mut vram_bytes)?;
@@ -3209,18 +4176,22 @@ mod native_vk {
                     } else {
                         None
                     };
-                    let ffn_norm_ds = if let Some(fnm) = &blk.ffn_norm {
+                    let (ffn_norm_ds, res_ffn_norm_ds) = if let Some(fnm) = &blk.ffn_norm {
                         let fi = upload_f32(fnm, &mut param_bufs, &mut vram_bytes)?;
-                        Some(bind_4(&buf_x, &param_bufs[fi], &buf_xn, &buf_x)?)
+                        let fds = bind_4(&buf_x, &param_bufs[fi], &buf_xn, &buf_x)?;
+                        let rfds = if post_attn_norm_ds.is_none() {
+                            Some(bind_4(&buf_x, &buf_proj, &param_bufs[fi], &buf_xn)?)
+                        } else {
+                            None
+                        };
+                        (Some(fds), rfds)
                     } else {
-                        None
+                        (None, None)
                     };
                     let ffn_in = if ffn_norm_ds.is_some() { &buf_xn } else { &buf_x };
 
-                    let (r, cols_pad) = df.w_gate.export_q8_32_range(0, df.w_gate.rows(), &mut tmp_q8_qs, &mut tmp_q8_sc);
-                    let w_gate = upload_q8_mat(r, cols_pad, &tmp_q8_qs, &tmp_q8_sc, ffn_in, &buf_gate, 0, &mut vram_bytes)?;
-                    let (r, cols_pad) = df.w_up.export_q8_32_range(0, df.w_up.rows(), &mut tmp_q8_qs, &mut tmp_q8_sc);
-                    let w_up = upload_q8_mat(r, cols_pad, &tmp_q8_qs, &tmp_q8_sc, ffn_in, &buf_up, 0, &mut vram_bytes)?;
+                    let w_gate = upload_linear(&df.w_gate, ffn_in, &buf_gate, &mut vram_bytes)?;
+                    let w_up = upload_linear(&df.w_up, ffn_in, &buf_up, &mut vram_bytes)?;
 
                     let ffn_sub_norm_ds = if let Some(sub) = &blk.ffn_sub_norm {
                         let si = upload_f32(sub, &mut param_bufs, &mut vram_bytes)?;
@@ -3229,8 +4200,7 @@ mod native_vk {
                         None
                     };
                     let down_in = if ffn_sub_norm_ds.is_some() { &buf_ff_n } else { &buf_gate };
-                    let (r, cols_pad) = df.w_down.export_q8_32_range(0, df.w_down.rows(), &mut tmp_q8_qs, &mut tmp_q8_sc);
-                    let w_down = upload_q8_mat(r, cols_pad, &tmp_q8_qs, &tmp_q8_sc, down_in, &buf_proj, 0, &mut vram_bytes)?;
+                    let w_down = upload_linear(&df.w_down, down_in, &buf_proj, &mut vram_bytes)?;
 
                     let post_ffn_norm_ds = if let Some(pn) = &blk.post_ffn_norm {
                         let pi = upload_f32(pn, &mut param_bufs, &mut vram_bytes)?;
@@ -3259,14 +4229,28 @@ mod native_vk {
                         wo,
                         post_attn_norm_ds,
                         ffn_norm_ds,
+                        res_ffn_norm_ds,
                         w_gate,
                         w_up,
                         ffn_sub_norm_ds,
                         w_down,
                         post_ffn_norm_ds,
+                        res_next_attn_norm_ds: None,
                         is_local_swa: blk.is_local_swa,
                         skip_rope: blk.skip_rope,
                     });
+                }
+                for li in 0..n_layers.saturating_sub(1) {
+                    if layers[li].post_ffn_norm_ds.is_none() {
+                        if let Some(next_wi) = attn_norm_param_idxs[li + 1] {
+                            layers[li].res_next_attn_norm_ds = Some(bind_4(
+                                &buf_x,
+                                &buf_proj,
+                                &param_bufs[next_wi],
+                                &buf_xn,
+                            )?);
+                        }
+                    }
                 }
 
                 // Upload chunked LM-head (<= 65,536 rows per buffer so every allocation stays well under 128 MB)
@@ -3320,22 +4304,35 @@ mod native_vk {
                     desc_pool,
                     pipe_layout,
                     pipe_matvec,
+                    pipe_matvec_wide,
+                    pipe_matvec_i2,
+                    pipe_matvec_batch4,
+                    pipe_matvec_i2_batch4,
                     pipe_rmsnorm,
+                    pipe_res_add_rmsnorm,
                     pipe_vec_add,
                     pipe_rope,
                     pipe_kv_write,
                     pipe_gqa_attn,
                     pipe_ffn_act,
                     pipe_logit_post,
+                    pipe_copy_slice,
                     cmd_pool,
                     cmd_buf,
                     fns,
                     info,
-                    quant_label: if use_q4 { "Q4_32" } else { "Q8_32" },
+                    quant_label: if has_native_i2 {
+                        if use_q4 { "I2_256+Q4_32" } else { "I2_256+Q8_32" }
+                    } else if use_q4 {
+                        "Q4_32"
+                    } else {
+                        "Q8_32"
+                    },
                     vram_bytes,
                     max_seq,
                     tokens: Vec::new(),
                     buf_x,
+                    buf_x_batch,
                     buf_xn,
                     buf_q,
                     buf_k,
@@ -3348,8 +4345,11 @@ mod native_vk {
                     buf_ff_n,
                     buf_logits,
                     param_bufs,
+                    ds_copy_x,
+                    ds_copy_x_self,
                     ds_res_proj,
                     ds_res_xn,
+                    ds_res_out_norm,
                     ds_ffn_act,
                     ds_out_norm,
                     ds_logit_post,
@@ -3421,7 +4421,7 @@ mod native_vk {
         }
 
         #[inline]
-        unsafe fn dispatch(&self, pipe: VkPipeline, ds: VkDescriptorSet, pc: &[u32; VK_PC_WORDS], threads: u32) {
+        unsafe fn dispatch_groups(&self, pipe: VkPipeline, ds: VkDescriptorSet, pc: &[u32; VK_PC_WORDS], groups_x: u32) {
             (self.fns.cmd_bind_pipe)(self.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
             (self.fns.cmd_bind_desc_sets)(
                 self.cmd_buf,
@@ -3441,34 +4441,81 @@ mod native_vk {
                 VK_PC_BYTES,
                 pc.as_ptr() as *const c_void,
             );
-            (self.fns.cmd_dispatch)(self.cmd_buf, threads.div_ceil(64).max(1), 1, 1);
+            (self.fns.cmd_dispatch)(self.cmd_buf, groups_x.max(1), 1, 1);
         }
 
         #[inline]
-        unsafe fn dispatch_mat(&self, mat: &VkLayerMat) {
-            let pc = [mat.rows, mat.cols_pad, mat.bpr, mat.y_off, 0, 0, 0, 0, 0, 0];
-            self.dispatch(self.pipe_matvec, mat.desc_set, &pc, mat.rows);
+        unsafe fn dispatch(&self, pipe: VkPipeline, ds: VkDescriptorSet, pc: &[u32; VK_PC_WORDS], threads: u32) {
+            self.dispatch_groups(pipe, ds, pc, threads.div_ceil(64));
         }
 
-        /// Execute a full Transformer forward pass for `token_id` at `pos` inside GPU VRAM
-        /// using **ONE single `vkQueueSubmit`**!
-        pub fn forward_token(
-            &mut self,
+        #[inline]
+        unsafe fn dispatch_rmsnorm(&self, ds: VkDescriptorSet, n_heads: u32, head_dim: u32, eps_u: u32) {
+            let pc = [n_heads, head_dim, eps_u, 0, 0, 0, 0, 0, 0, 0];
+            self.dispatch_groups(self.pipe_rmsnorm, ds, &pc, n_heads);
+        }
+
+        #[inline]
+        unsafe fn dispatch_res_add_rmsnorm(&self, ds: VkDescriptorSet, n_tokens: u32, d: u32, eps_u: u32, rs_u: u32) {
+            let pc = [n_tokens, d, eps_u, rs_u, 0, 0, 0, 0, 0, 0];
+            self.dispatch_groups(self.pipe_res_add_rmsnorm, ds, &pc, n_tokens);
+        }
+
+        #[inline]
+        unsafe fn dispatch_mat_b(&self, mat: &VkLayerMat, batch: usize) {
+            let pc = [mat.rows, mat.cols_pad, mat.bpr, mat.y_off, 0, 0, 0, 0, 0, 0];
+            if batch == 4 {
+                let pipe = if mat.is_i2 { self.pipe_matvec_i2_batch4 } else { self.pipe_matvec_batch4 };
+                self.dispatch_groups(pipe, mat.desc_set, &pc, mat.rows.div_ceil(4));
+            } else if mat.is_i2 {
+                self.dispatch_groups(self.pipe_matvec_i2, mat.desc_set, &pc, mat.rows.div_ceil(4));
+            } else if mat.rows >= 16_384 && mat.bpr <= 32 {
+                // Proven Round 1D sweet spot: zero-barrier 64-rows/wg for huge-vocab small-d LM-heads!
+                self.dispatch_groups(self.pipe_matvec_wide, mat.desc_set, &pc, mat.rows.div_ceil(64));
+            } else {
+                self.dispatch_groups(self.pipe_matvec, mat.desc_set, &pc, mat.rows.div_ceil(4));
+            }
+        }
+
+        #[inline]
+        unsafe fn write_embed_to_slice(
             model: &crate::gguf_model::GgufBitnetModel,
             token_id: u32,
-            pos: usize,
-            compute_logits: bool,
-            logits_out: &mut [f32],
-        ) -> Result<(), String> {
+            dst: &mut [f32],
+        ) {
             use crate::gguf::f16_to_f32;
-            use crate::gguf_model::{EmbeddingTable, FfnActivation};
-
-            if pos >= self.max_seq {
-                return Err(format!(
-                    "Vulkan KV cache capacity exceeded (pos={pos}, max_seq={})",
-                    self.max_seq
-                ));
+            use crate::gguf_model::EmbeddingTable;
+            let cfg = &model.cfg;
+            let d = cfg.d_model;
+            let tid = (token_id as usize).min(cfg.vocab_size - 1);
+            match &model.token_embd {
+                EmbeddingTable::F16(v) => {
+                    let row = &v[tid * d..(tid + 1) * d];
+                    for i in 0..d {
+                        dst[i] = f16_to_f32(row[i]);
+                    }
+                }
+                EmbeddingTable::Q8(q) => q.dequant_row(tid, dst),
             }
+            if cfg.embed_scale != 1.0 {
+                let s = cfg.embed_scale;
+                for v in dst.iter_mut() {
+                    *v *= s;
+                }
+            }
+        }
+
+        /// Record all layer & optional LM-head dispatches for `batch` (`1` or `4`) consecutive tokens
+        /// starting at `base_pos` into the currently open command buffer, using fused Residual-Add+RMSNorm
+        /// and 4-token batched GEMM prefill!
+        unsafe fn record_passes(
+            &self,
+            model: &crate::gguf_model::GgufBitnetModel,
+            base_pos: usize,
+            batch: usize,
+            compute_logits: bool,
+        ) {
+            use crate::gguf_model::FfnActivation;
             let cfg = &model.cfg;
             let d = cfg.d_model;
             let q_dim = cfg.q_dim;
@@ -3487,109 +4534,87 @@ mod native_vk {
                 FfnActivation::ReLU2 => 1u32,
                 FfnActivation::GeGLU => 2u32,
             };
+            let b_u = batch as u32;
+            let bd_u = (batch * d) as u32;
+            let bdff_u = (batch * cfg.d_ff) as u32;
+            let n_layers = self.layers.len();
+            let mut xn_preloaded = false;
 
-            // Write 1 token embedding row directly into mapped GPU `buf_x` (~2 us)
-            let tid = (token_id as usize).min(cfg.vocab_size - 1);
-            unsafe {
-                let x_dst = std::slice::from_raw_parts_mut(self.buf_x.mapped as *mut f32, d);
-                match &model.token_embd {
-                    EmbeddingTable::F16(v) => {
-                        let row = &v[tid * d..(tid + 1) * d];
-                        for i in 0..d {
-                            x_dst[i] = f16_to_f32(row[i]);
-                        }
-                    }
-                    EmbeddingTable::Q8(q) => q.dequant_row(tid, x_dst),
-                }
-                if cfg.embed_scale != 1.0 {
-                    let s = cfg.embed_scale;
-                    for v in x_dst.iter_mut() {
-                        *v *= s;
-                    }
-                }
-            }
-            if pos < self.tokens.len() {
-                self.tokens[pos] = token_id;
-                self.tokens.truncate(pos + 1);
-            } else {
-                self.tokens.push(token_id);
-            }
-            let seq_len = pos + 1;
-
-            unsafe {
-                let bi = VkCommandBufferBeginInfo {
-                    s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-                    p_next: ptr::null(),
-                    flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-                    p_inheritance_info: ptr::null(),
-                };
-                let rc = (self.fns.begin_cmd_buf)(self.cmd_buf, &bi);
-                if rc != VK_SUCCESS {
-                    return Err(format!("vkBeginCommandBuffer failed ({rc})"));
-                }
-
-                for layer in &self.layers {
+            for (li, layer) in self.layers.iter().enumerate() {
+                if !xn_preloaded {
                     if let Some(ds) = layer.attn_norm_ds {
-                        let pc = [1u32, d as u32, eps_u, 0, 0, 0, 0, 0, 0, 0];
-                        self.dispatch(self.pipe_rmsnorm, ds, &pc, 1);
+                        self.dispatch_rmsnorm(ds, b_u, d as u32, eps_u);
                         self.barrier();
                     }
+                }
 
-                    // Q, K, V concurrent projections (no barrier between independent outputs)
-                    self.dispatch_mat(&layer.wq);
-                    self.dispatch_mat(&layer.wk);
-                    self.dispatch_mat(&layer.wv);
-                    self.barrier();
+                // Q, K, V concurrent projections (reusing weights 4x during batched prefill!)
+                self.dispatch_mat_b(&layer.wq, batch);
+                self.dispatch_mat_b(&layer.wk, batch);
+                self.dispatch_mat_b(&layer.wv, batch);
+                self.barrier();
 
-                    let mut bias_any = false;
-                    if let Some(ds) = layer.q_bias_ds {
-                        let pc = [q_dim as u32, one_u, 0, 0, 0, 0, 0, 0, 0, 0];
+                let mut bias_any = false;
+                if let Some(ds) = layer.q_bias_ds {
+                    for t in 0..batch {
+                        let pc = [q_dim as u32, one_u, (t * q_dim) as u32, 0, 0, 0, 0, 0, 0, 0];
                         self.dispatch(self.pipe_vec_add, ds, &pc, q_dim as u32);
-                        bias_any = true;
                     }
-                    if let Some(ds) = layer.k_bias_ds {
-                        let pc = [kv_dim as u32, one_u, 0, 0, 0, 0, 0, 0, 0, 0];
+                    bias_any = true;
+                }
+                if let Some(ds) = layer.k_bias_ds {
+                    for t in 0..batch {
+                        let pc = [kv_dim as u32, one_u, (t * kv_dim) as u32, 0, 0, 0, 0, 0, 0, 0];
                         self.dispatch(self.pipe_vec_add, ds, &pc, kv_dim as u32);
-                        bias_any = true;
                     }
-                    if let Some(ds) = layer.v_bias_ds {
-                        let pc = [kv_dim as u32, one_u, 0, 0, 0, 0, 0, 0, 0, 0];
+                    bias_any = true;
+                }
+                if let Some(ds) = layer.v_bias_ds {
+                    for t in 0..batch {
+                        let pc = [kv_dim as u32, one_u, (t * kv_dim) as u32, 0, 0, 0, 0, 0, 0, 0];
                         self.dispatch(self.pipe_vec_add, ds, &pc, kv_dim as u32);
-                        bias_any = true;
                     }
-                    if bias_any {
-                        self.barrier();
-                    }
+                    bias_any = true;
+                }
+                if bias_any {
+                    self.barrier();
+                }
 
-                    let mut qkn_any = false;
-                    if let Some((ds, nh, hd)) = layer.q_norm_ds {
-                        let pc = [nh, hd, eps_u, 0, 0, 0, 0, 0, 0, 0];
-                        self.dispatch(self.pipe_rmsnorm, ds, &pc, nh);
-                        qkn_any = true;
-                    }
-                    if let Some((ds, nh, hd)) = layer.k_norm_ds {
-                        let pc = [nh, hd, eps_u, 0, 0, 0, 0, 0, 0, 0];
-                        self.dispatch(self.pipe_rmsnorm, ds, &pc, nh);
-                        qkn_any = true;
-                    }
-                    if qkn_any {
-                        self.barrier();
-                    }
+                let mut qkn_any = false;
+                if let Some((ds, nh, hd)) = layer.q_norm_ds {
+                    self.dispatch_rmsnorm(ds, nh * b_u, hd, eps_u);
+                    qkn_any = true;
+                }
+                if let Some((ds, nh, hd)) = layer.k_norm_ds {
+                    self.dispatch_rmsnorm(ds, nh * b_u, hd, eps_u);
+                    qkn_any = true;
+                }
+                if qkn_any {
+                    self.barrier();
+                }
 
-                    if !layer.skip_rope {
-                        let pc_q = [cfg.n_heads as u32, head_dim as u32, half, pos as u32, neox_u, 0, 0, 0, 0, 0];
-                        let pc_k = [cfg.n_kv_heads as u32, head_dim as u32, half, pos as u32, neox_u, 0, 0, 0, 0, 0];
+                if !layer.skip_rope {
+                    for t in 0..batch {
+                        let pos = (base_pos + t) as u32;
+                        let pc_q = [cfg.n_heads as u32, head_dim as u32, half, pos, neox_u, (t * q_dim) as u32, 0, 0, 0, 0];
+                        let pc_k = [cfg.n_kv_heads as u32, head_dim as u32, half, pos, neox_u, (t * kv_dim) as u32, 0, 0, 0, 0];
                         self.dispatch(self.pipe_rope, layer.rope_q_ds, &pc_q, (cfg.n_heads as u32) * half);
                         self.dispatch(self.pipe_rope, layer.rope_k_ds, &pc_k, (cfg.n_kv_heads as u32) * half);
-                        self.barrier();
                     }
-
-                    // Write K & V into GPU KV cache at `pos`
-                    let pc_kv = [kv_dim as u32, (pos * kv_dim) as u32, 0, 0, 0, 0, 0, 0, 0, 0];
-                    self.dispatch(self.pipe_kv_write, layer.kv_write_ds, &pc_kv, kv_dim as u32);
                     self.barrier();
+                }
 
-                    // Online FlashAttention Causal GQA
+                // Write K & V into GPU KV cache at `base_pos..base_pos+batch`
+                for t in 0..batch {
+                    let pos = base_pos + t;
+                    let pc_kv = [kv_dim as u32, (pos * kv_dim) as u32, (t * kv_dim) as u32, 0, 0, 0, 0, 0, 0, 0];
+                    self.dispatch(self.pipe_kv_write, layer.kv_write_ds, &pc_kv, kv_dim as u32);
+                }
+                self.barrier();
+
+                // Online FlashAttention Causal GQA (concurrent across all `batch` tokens & all heads!)
+                for t in 0..batch {
+                    let seq_len = base_pos + t + 1;
                     let t_start = if layer.is_local_swa && cfg.sliding_window > 0 {
                         seq_len.saturating_sub(cfg.sliding_window)
                     } else {
@@ -3604,125 +4629,200 @@ mod native_vk {
                         seq_len as u32,
                         attn_scale_u,
                         attn_cap_u,
+                        (t * q_dim) as u32,
+                        0,
+                    ];
+                    self.dispatch_groups(self.pipe_gqa_attn, layer.gqa_ds, &pc_attn, cfg.n_heads as u32);
+                }
+                self.barrier();
+
+                if let Some(ds) = layer.attn_sub_norm_ds {
+                    self.dispatch_rmsnorm(ds, b_u, q_dim as u32, eps_u);
+                    self.barrier();
+                }
+                self.dispatch_mat_b(&layer.wo, batch);
+                self.barrier();
+
+                if let Some(ds) = layer.res_ffn_norm_ds {
+                    // Fused Residual-Add + FFN RMSNorm (saves 1 dispatch + 1 full barrier per layer!)
+                    self.dispatch_res_add_rmsnorm(ds, b_u, d as u32, eps_u, rs_u);
+                    self.barrier();
+                } else {
+                    if let Some(ds) = layer.post_attn_norm_ds {
+                        self.dispatch_rmsnorm(ds, b_u, d as u32, eps_u);
+                        self.barrier();
+                        let pc_add = [bd_u, rs_u, 0, 0, 0, 0, 0, 0, 0, 0];
+                        self.dispatch(self.pipe_vec_add, self.ds_res_xn, &pc_add, bd_u);
+                        self.barrier();
+                    } else {
+                        let pc_add = [bd_u, rs_u, 0, 0, 0, 0, 0, 0, 0, 0];
+                        self.dispatch(self.pipe_vec_add, self.ds_res_proj, &pc_add, bd_u);
+                        self.barrier();
+                    }
+                    if let Some(ds) = layer.ffn_norm_ds {
+                        self.dispatch_rmsnorm(ds, b_u, d as u32, eps_u);
+                        self.barrier();
+                    }
+                }
+
+                // Gate + Up concurrent projections
+                self.dispatch_mat_b(&layer.w_gate, batch);
+                self.dispatch_mat_b(&layer.w_up, batch);
+                self.barrier();
+
+                let pc_act = [bdff_u, act_mode, 0, 0, 0, 0, 0, 0, 0, 0];
+                self.dispatch(self.pipe_ffn_act, self.ds_ffn_act, &pc_act, bdff_u);
+                self.barrier();
+
+                if let Some(ds) = layer.ffn_sub_norm_ds {
+                    self.dispatch_rmsnorm(ds, b_u, cfg.d_ff as u32, eps_u);
+                    self.barrier();
+                }
+                self.dispatch_mat_b(&layer.w_down, batch);
+                self.barrier();
+
+                if li + 1 < n_layers {
+                    if let Some(ds) = layer.res_next_attn_norm_ds {
+                        // Fused Residual-Add + Next-Layer Attn RMSNorm (saves ANOTHER dispatch + barrier!)
+                        self.dispatch_res_add_rmsnorm(ds, b_u, d as u32, eps_u, rs_u);
+                        self.barrier();
+                        xn_preloaded = true;
+                    } else {
+                        if let Some(ds) = layer.post_ffn_norm_ds {
+                            self.dispatch_rmsnorm(ds, b_u, d as u32, eps_u);
+                            self.barrier();
+                            let pc_add = [bd_u, rs_u, 0, 0, 0, 0, 0, 0, 0, 0];
+                            self.dispatch(self.pipe_vec_add, self.ds_res_xn, &pc_add, bd_u);
+                            self.barrier();
+                        } else {
+                            let pc_add = [bd_u, rs_u, 0, 0, 0, 0, 0, 0, 0, 0];
+                            self.dispatch(self.pipe_vec_add, self.ds_res_proj, &pc_add, bd_u);
+                            self.barrier();
+                        }
+                        xn_preloaded = false;
+                    }
+                } else if compute_logits && batch == 1 && layer.post_ffn_norm_ds.is_none() {
+                    // Fused Final Residual-Add + Output RMSNorm!
+                    self.dispatch_res_add_rmsnorm(self.ds_res_out_norm, 1, d as u32, eps_u, rs_u);
+                    self.barrier();
+                    xn_preloaded = true;
+                } else {
+                    if let Some(ds) = layer.post_ffn_norm_ds {
+                        self.dispatch_rmsnorm(ds, b_u, d as u32, eps_u);
+                        self.barrier();
+                        let pc_add = [bd_u, rs_u, 0, 0, 0, 0, 0, 0, 0, 0];
+                        self.dispatch(self.pipe_vec_add, self.ds_res_xn, &pc_add, bd_u);
+                        self.barrier();
+                    } else {
+                        let pc_add = [bd_u, rs_u, 0, 0, 0, 0, 0, 0, 0, 0];
+                        self.dispatch(self.pipe_vec_add, self.ds_res_proj, &pc_add, bd_u);
+                        self.barrier();
+                    }
+                    xn_preloaded = false;
+                }
+            }
+
+            if compute_logits {
+                if !xn_preloaded {
+                    self.dispatch_rmsnorm(self.ds_out_norm, 1, d as u32, eps_u);
+                    self.barrier();
+                }
+
+                for chunk in &self.lm_head_chunks {
+                    self.dispatch_mat_b(chunk, 1);
+                }
+                let inv_ls = if cfg.logit_scale > 0.0 && cfg.logit_scale != 1.0 {
+                    1.0 / cfg.logit_scale
+                } else {
+                    1.0
+                };
+                if inv_ls != 1.0 || cfg.final_logit_softcap > 0.0 {
+                    self.barrier();
+                    let pc_lp = [
+                        cfg.vocab_size as u32,
+                        inv_ls.to_bits(),
+                        cfg.final_logit_softcap.to_bits(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
                         0,
                         0,
                     ];
-                    self.dispatch(self.pipe_gqa_attn, layer.gqa_ds, &pc_attn, cfg.n_heads as u32);
-                    self.barrier();
-
-                    if let Some(ds) = layer.attn_sub_norm_ds {
-                        let pc = [1u32, q_dim as u32, eps_u, 0, 0, 0, 0, 0, 0, 0];
-                        self.dispatch(self.pipe_rmsnorm, ds, &pc, 1);
-                        self.barrier();
-                    }
-                    self.dispatch_mat(&layer.wo);
-                    self.barrier();
-
-                    if let Some(ds) = layer.post_attn_norm_ds {
-                        let pc = [1u32, d as u32, eps_u, 0, 0, 0, 0, 0, 0, 0];
-                        self.dispatch(self.pipe_rmsnorm, ds, &pc, 1);
-                        self.barrier();
-                        let pc_add = [d as u32, rs_u, 0, 0, 0, 0, 0, 0, 0, 0];
-                        self.dispatch(self.pipe_vec_add, self.ds_res_xn, &pc_add, d as u32);
-                        self.barrier();
-                    } else {
-                        let pc_add = [d as u32, rs_u, 0, 0, 0, 0, 0, 0, 0, 0];
-                        self.dispatch(self.pipe_vec_add, self.ds_res_proj, &pc_add, d as u32);
-                        self.barrier();
-                    }
-
-                    if let Some(ds) = layer.ffn_norm_ds {
-                        let pc = [1u32, d as u32, eps_u, 0, 0, 0, 0, 0, 0, 0];
-                        self.dispatch(self.pipe_rmsnorm, ds, &pc, 1);
-                        self.barrier();
-                    }
-
-                    // Gate + Up concurrent projections
-                    self.dispatch_mat(&layer.w_gate);
-                    self.dispatch_mat(&layer.w_up);
-                    self.barrier();
-
-                    let pc_act = [cfg.d_ff as u32, act_mode, 0, 0, 0, 0, 0, 0, 0, 0];
-                    self.dispatch(self.pipe_ffn_act, self.ds_ffn_act, &pc_act, cfg.d_ff as u32);
-                    self.barrier();
-
-                    if let Some(ds) = layer.ffn_sub_norm_ds {
-                        let pc = [1u32, cfg.d_ff as u32, eps_u, 0, 0, 0, 0, 0, 0, 0];
-                        self.dispatch(self.pipe_rmsnorm, ds, &pc, 1);
-                        self.barrier();
-                    }
-                    self.dispatch_mat(&layer.w_down);
-                    self.barrier();
-
-                    if let Some(ds) = layer.post_ffn_norm_ds {
-                        let pc = [1u32, d as u32, eps_u, 0, 0, 0, 0, 0, 0, 0];
-                        self.dispatch(self.pipe_rmsnorm, ds, &pc, 1);
-                        self.barrier();
-                        let pc_add = [d as u32, rs_u, 0, 0, 0, 0, 0, 0, 0, 0];
-                        self.dispatch(self.pipe_vec_add, self.ds_res_xn, &pc_add, d as u32);
-                        self.barrier();
-                    } else {
-                        let pc_add = [d as u32, rs_u, 0, 0, 0, 0, 0, 0, 0, 0];
-                        self.dispatch(self.pipe_vec_add, self.ds_res_proj, &pc_add, d as u32);
-                        self.barrier();
-                    }
+                    self.dispatch(self.pipe_logit_post, self.ds_logit_post, &pc_lp, cfg.vocab_size as u32);
                 }
+            }
+        }
 
-                if compute_logits {
-                    let pc_on = [1u32, d as u32, eps_u, 0, 0, 0, 0, 0, 0, 0];
-                    self.dispatch(self.pipe_rmsnorm, self.ds_out_norm, &pc_on, 1);
-                    self.barrier();
+        unsafe fn submit_and_wait(&self) -> Result<(), String> {
+            let rc = (self.fns.end_cmd_buf)(self.cmd_buf);
+            if rc != VK_SUCCESS {
+                return Err(format!("vkEndCommandBuffer failed ({rc})"));
+            }
+            let si = VkSubmitInfo {
+                s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                p_next: ptr::null(),
+                wait_semaphore_count: 0,
+                p_wait_semaphores: ptr::null(),
+                p_wait_dst_stage_mask: ptr::null(),
+                command_buffer_count: 1,
+                p_command_buffers: &self.cmd_buf,
+                signal_semaphore_count: 0,
+                p_signal_semaphores: ptr::null(),
+            };
+            let rc = (self.fns.queue_submit)(self.queue, 1, &si, 0);
+            if rc != VK_SUCCESS {
+                return Err(format!("vkQueueSubmit failed ({rc})"));
+            }
+            let rc = (self.fns.queue_wait_idle)(self.queue);
+            if rc != VK_SUCCESS {
+                return Err(format!("vkQueueWaitIdle failed ({rc})"));
+            }
+            Ok(())
+        }
 
-                    for chunk in &self.lm_head_chunks {
-                        self.dispatch_mat(chunk);
-                    }
-                    let inv_ls = if cfg.logit_scale > 0.0 && cfg.logit_scale != 1.0 {
-                        1.0 / cfg.logit_scale
-                    } else {
-                        1.0
-                    };
-                    if inv_ls != 1.0 || cfg.final_logit_softcap > 0.0 {
-                        self.barrier();
-                        let pc_lp = [
-                            cfg.vocab_size as u32,
-                            inv_ls.to_bits(),
-                            cfg.final_logit_softcap.to_bits(),
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                        ];
-                        self.dispatch(self.pipe_logit_post, self.ds_logit_post, &pc_lp, cfg.vocab_size as u32);
-                    }
-                }
-
-                let rc = (self.fns.end_cmd_buf)(self.cmd_buf);
-                if rc != VK_SUCCESS {
-                    return Err(format!("vkEndCommandBuffer failed ({rc})"));
-                }
-                let si = VkSubmitInfo {
-                    s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        /// Execute a full Transformer forward pass for `token_id` at `pos` inside GPU VRAM
+        /// using **ONE single `vkQueueSubmit`**!
+        pub fn forward_token(
+            &mut self,
+            model: &crate::gguf_model::GgufBitnetModel,
+            token_id: u32,
+            pos: usize,
+            compute_logits: bool,
+            logits_out: &mut [f32],
+        ) -> Result<(), String> {
+            if pos >= self.max_seq {
+                return Err(format!(
+                    "Vulkan KV cache capacity exceeded (pos={pos}, max_seq={})",
+                    self.max_seq
+                ));
+            }
+            let cfg = &model.cfg;
+            let d = cfg.d_model;
+            unsafe {
+                let x_dst = std::slice::from_raw_parts_mut(self.buf_x.mapped as *mut f32, d);
+                Self::write_embed_to_slice(model, token_id, x_dst);
+            }
+            if pos < self.tokens.len() {
+                self.tokens[pos] = token_id;
+                self.tokens.truncate(pos + 1);
+            } else {
+                self.tokens.push(token_id);
+            }
+            unsafe {
+                let bi = VkCommandBufferBeginInfo {
+                    s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                     p_next: ptr::null(),
-                    wait_semaphore_count: 0,
-                    p_wait_semaphores: ptr::null(),
-                    p_wait_dst_stage_mask: ptr::null(),
-                    command_buffer_count: 1,
-                    p_command_buffers: &self.cmd_buf,
-                    signal_semaphore_count: 0,
-                    p_signal_semaphores: ptr::null(),
+                    flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                    p_inheritance_info: ptr::null(),
                 };
-                let rc = (self.fns.queue_submit)(self.queue, 1, &si, 0);
+                let rc = (self.fns.begin_cmd_buf)(self.cmd_buf, &bi);
                 if rc != VK_SUCCESS {
-                    return Err(format!("vkQueueSubmit failed ({rc})"));
+                    return Err(format!("vkBeginCommandBuffer failed ({rc})"));
                 }
-                let rc = (self.fns.queue_wait_idle)(self.queue);
-                if rc != VK_SUCCESS {
-                    return Err(format!("vkQueueWaitIdle failed ({rc})"));
-                }
-
+                self.record_passes(model, pos, 1, compute_logits);
+                self.submit_and_wait()?;
                 if compute_logits {
                     let n = logits_out.len().min(cfg.vocab_size);
                     ptr::copy_nonoverlapping(self.buf_logits.mapped, logits_out.as_mut_ptr() as *mut u8, n * 4);
@@ -3732,6 +4832,8 @@ mod native_vk {
         }
 
         /// Incrementally prefill `prompt_ids` on GPU reusing any matching cached prefix in VRAM!
+        /// Batches up to `64` consecutive prompt tokens into **ONE single `vkQueueSubmit`** to eliminate
+        /// per-token CPU↔GPU driver round-trips!
         pub fn prefill_incremental(
             &mut self,
             model: &crate::gguf_model::GgufBitnetModel,
@@ -3741,14 +4843,104 @@ mod native_vk {
             if prompt_ids.is_empty() {
                 return Ok((0, 0));
             }
+            if prompt_ids.len() > self.max_seq {
+                return Err(format!(
+                    "Vulkan KV cache capacity exceeded (prompt={}, max_seq={})",
+                    prompt_ids.len(),
+                    self.max_seq
+                ));
+            }
             let max_reuse = prompt_ids.len().saturating_sub(1);
             let reuse = self.common_prefix_len(prompt_ids).min(max_reuse);
             self.truncate_kv(reuse);
             let new_slice = &prompt_ids[reuse..];
-            for (off, &tid) in new_slice.iter().enumerate() {
-                let pos = reuse + off;
-                let is_last = pos + 1 == prompt_ids.len();
-                self.forward_token(model, tid, pos, is_last, logits_out)?;
+            if new_slice.len() == 1 {
+                self.forward_token(model, new_slice[0], reuse, true, logits_out)?;
+                return Ok((reuse, 1));
+            }
+            let cfg = &model.cfg;
+            let d = cfg.d_model;
+            const PREFILL_CHUNK: usize = 64;
+            let mut off = 0usize;
+            while off < new_slice.len() {
+                let end = (off + PREFILL_CHUNK).min(new_slice.len());
+                let chunk = &new_slice[off..end];
+                let is_final_chunk = end == new_slice.len();
+                unsafe {
+                    let batch_dst = std::slice::from_raw_parts_mut(self.buf_x_batch.mapped as *mut f32, chunk.len() * d);
+                    for (bi_idx, &tid) in chunk.iter().enumerate() {
+                        Self::write_embed_to_slice(model, tid, &mut batch_dst[bi_idx * d..(bi_idx + 1) * d]);
+                        self.tokens.push(tid);
+                    }
+                    let bi = VkCommandBufferBeginInfo {
+                        s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                        p_next: ptr::null(),
+                        flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                        p_inheritance_info: ptr::null(),
+                    };
+                    let rc = (self.fns.begin_cmd_buf)(self.cmd_buf, &bi);
+                    if rc != VK_SUCCESS {
+                        return Err(format!("vkBeginCommandBuffer failed ({rc})"));
+                    }
+                    let can_batch4 = (d % 32 == 0) && (cfg.q_dim % 32 == 0) && (cfg.d_ff % 32 == 0);
+                    let mut bi_idx = 0usize;
+                    while bi_idx < chunk.len() {
+                        let rem = chunk.len() - bi_idx;
+                        if can_batch4 && rem >= 4 {
+                            let pos = reuse + off + bi_idx;
+                            let n_elems = (4 * d) as u32;
+                            let pc_cp = [n_elems, (bi_idx * d) as u32, 0, 0, 0, 0, 0, 0, 0, 0];
+                            self.dispatch(self.pipe_copy_slice, self.ds_copy_x, &pc_cp, n_elems);
+                            self.barrier();
+                            self.record_passes(model, pos, 4, false);
+                            self.barrier();
+                            bi_idx += 4;
+                            if is_final_chunk && bi_idx == chunk.len() {
+                                // Copy final token slot 3 -> slot 0 and run output_norm + LM-head!
+                                let pc_s3 = [d as u32, (3 * d) as u32, 0, 0, 0, 0, 0, 0, 0, 0];
+                                self.dispatch(self.pipe_copy_slice, self.ds_copy_x_self, &pc_s3, d as u32);
+                                self.barrier();
+                                self.dispatch_rmsnorm(self.ds_out_norm, 1, d as u32, cfg.rms_eps.to_bits());
+                                self.barrier();
+                                for lmc in &self.lm_head_chunks {
+                                    self.dispatch_mat_b(lmc, 1);
+                                }
+                                let inv_ls = if cfg.logit_scale > 0.0 && cfg.logit_scale != 1.0 {
+                                    1.0 / cfg.logit_scale
+                                } else {
+                                    1.0
+                                };
+                                if inv_ls != 1.0 || cfg.final_logit_softcap > 0.0 {
+                                    self.barrier();
+                                    let pc_lp = [
+                                        cfg.vocab_size as u32,
+                                        inv_ls.to_bits(),
+                                        cfg.final_logit_softcap.to_bits(),
+                                        0, 0, 0, 0, 0, 0, 0,
+                                    ];
+                                    self.dispatch(self.pipe_logit_post, self.ds_logit_post, &pc_lp, cfg.vocab_size as u32);
+                                }
+                            }
+                        } else {
+                            let pos = reuse + off + bi_idx;
+                            let is_last_tok = is_final_chunk && (bi_idx + 1 == chunk.len());
+                            let pc_cp = [d as u32, (bi_idx * d) as u32, 0, 0, 0, 0, 0, 0, 0, 0];
+                            self.dispatch(self.pipe_copy_slice, self.ds_copy_x, &pc_cp, d as u32);
+                            self.barrier();
+                            self.record_passes(model, pos, 1, is_last_tok);
+                            if !is_last_tok {
+                                self.barrier();
+                            }
+                            bi_idx += 1;
+                        }
+                    }
+                    self.submit_and_wait()?;
+                    if is_final_chunk {
+                        let n = logits_out.len().min(cfg.vocab_size);
+                        ptr::copy_nonoverlapping(self.buf_logits.mapped, logits_out.as_mut_ptr() as *mut u8, n * 4);
+                    }
+                }
+                off = end;
             }
             Ok((reuse, new_slice.len()))
         }
@@ -3791,6 +4983,7 @@ mod native_vk {
                 }
                 for hb in [
                     &self.buf_x,
+                    &self.buf_x_batch,
                     &self.buf_xn,
                     &self.buf_q,
                     &self.buf_k,
@@ -3809,13 +5002,19 @@ mod native_vk {
                 (self.fns.destroy_desc_pool)(self.device, self.desc_pool, ptr::null());
                 for pipe in [
                     self.pipe_matvec,
+                    self.pipe_matvec_wide,
+                    self.pipe_matvec_i2,
+                    self.pipe_matvec_batch4,
+                    self.pipe_matvec_i2_batch4,
                     self.pipe_rmsnorm,
+                    self.pipe_res_add_rmsnorm,
                     self.pipe_vec_add,
                     self.pipe_rope,
                     self.pipe_kv_write,
                     self.pipe_gqa_attn,
                     self.pipe_ffn_act,
                     self.pipe_logit_post,
+                    self.pipe_copy_slice,
                 ] {
                     (self.fns.destroy_pipe)(self.device, pipe, ptr::null());
                 }
@@ -3859,6 +5058,7 @@ mod tests {
     fn spirv_emit_all_9_transformer_shaders_valid_streams() {
         verify_spirv_stream("matvec_q4", &emit_matvec_spirv(true));
         verify_spirv_stream("matvec_q8", &emit_matvec_spirv(false));
+        verify_spirv_stream("matvec_i2", &emit_matvec_spirv_kind(2));
         verify_spirv_stream("rmsnorm", &emit_rmsnorm_spirv());
         verify_spirv_stream("vec_add", &emit_vec_add_spirv());
         verify_spirv_stream("rope", &emit_rope_spirv());
@@ -3866,6 +5066,7 @@ mod tests {
         verify_spirv_stream("gqa_attn", &emit_gqa_attn_spirv());
         verify_spirv_stream("ffn_act_mul", &emit_ffn_act_mul_spirv());
         verify_spirv_stream("logit_post", &emit_logit_post_spirv());
+        verify_spirv_stream("copy_slice", &emit_copy_slice_spirv());
     }
 
     #[cfg(not(target_arch = "wasm32"))]

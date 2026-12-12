@@ -47,9 +47,9 @@ struct MatCfg {
   _p1: u32,
   _p2: u32,
 };
-@group(0) @binding(0) var<storage, read> qs: array<u32>;
+@group(0) @binding(0) var<storage, read> qs: array<vec4<u32>>;
 @group(0) @binding(1) var<storage, read> scales: array<f32>;
-@group(0) @binding(2) var<storage, read> x_in: array<f32>;
+@group(0) @binding(2) var<storage, read> x_in: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read> bias: array<f32>;
 @group(0) @binding(4) var<storage, read_write> out_y: array<f32>;
 @group(0) @binding(5) var<uniform> cfg: MatCfg;
@@ -61,52 +61,49 @@ fn main(
   @builtin(workgroup_id) wid: vec3<u32>,
   @builtin(local_invocation_id) lid_v: vec3<u32>
 ) {
-  let r = wid.x;
   let lid = lid_v.x;
+  let row_local = lid >> 4u;
+  let lane = lid & 15u;
+  let r = (wid.x << 2u) + row_local;
   var acc: f32 = 0.0;
   if (r < cfg.rows) {
-    let words_per_row = cfg.bpr * 4u;
-    let row_blk_base = r * cfg.bpr;
-    let row_word_base = row_blk_base * 4u;
+    let bpr = cfg.bpr;
+    let row_blk_base = r * bpr;
     let c8 = vec4<f32>(8.0);
-    var w = lid;
-    while (w < words_per_row) {
-      let blk = w >> 2u;
-      let sc = scales[row_blk_base + blk];
-      let word = qs[row_word_base + w];
-      let q0 = vec4<f32>(
-        f32(word & 15u),
-        f32((word >> 4u) & 15u),
-        f32((word >> 8u) & 15u),
-        f32((word >> 12u) & 15u)
-      ) - c8;
-      let q1 = vec4<f32>(
-        f32((word >> 16u) & 15u),
-        f32((word >> 20u) & 15u),
-        f32((word >> 24u) & 15u),
-        f32((word >> 28u) & 15u)
-      ) - c8;
-      let c0 = w << 3u;
-      let x0 = vec4<f32>(x_in[c0], x_in[c0 + 1u], x_in[c0 + 2u], x_in[c0 + 3u]);
-      let x1 = vec4<f32>(x_in[c0 + 4u], x_in[c0 + 5u], x_in[c0 + 6u], x_in[c0 + 7u]);
-      acc += (dot(q0, x0) + dot(q1, x1)) * sc;
-      w += 64u;
+    var blk = lane;
+    while (blk < bpr) {
+      let bi = row_blk_base + blk;
+      let sc = scales[bi];
+      let qv = qs[bi];
+      let xb = blk << 3u;
+
+      let w0 = qv.x;
+      let w1 = qv.y;
+      let w2 = qv.z;
+      let w3 = qv.w;
+
+      let d0 = dot(vec4<f32>(f32(w0 & 15u), f32((w0 >> 4u) & 15u), f32((w0 >> 8u) & 15u), f32((w0 >> 12u) & 15u)) - c8, x_in[xb])
+             + dot(vec4<f32>(f32((w0 >> 16u) & 15u), f32((w0 >> 20u) & 15u), f32((w0 >> 24u) & 15u), f32((w0 >> 28u) & 15u)) - c8, x_in[xb + 1u]);
+      let d1 = dot(vec4<f32>(f32(w1 & 15u), f32((w1 >> 4u) & 15u), f32((w1 >> 8u) & 15u), f32((w1 >> 12u) & 15u)) - c8, x_in[xb + 2u])
+             + dot(vec4<f32>(f32((w1 >> 16u) & 15u), f32((w1 >> 20u) & 15u), f32((w1 >> 24u) & 15u), f32((w1 >> 28u) & 15u)) - c8, x_in[xb + 3u]);
+      let d2 = dot(vec4<f32>(f32(w2 & 15u), f32((w2 >> 4u) & 15u), f32((w2 >> 8u) & 15u), f32((w2 >> 12u) & 15u)) - c8, x_in[xb + 4u])
+             + dot(vec4<f32>(f32((w2 >> 16u) & 15u), f32((w2 >> 20u) & 15u), f32((w2 >> 24u) & 15u), f32((w2 >> 28u) & 15u)) - c8, x_in[xb + 5u]);
+      let d3 = dot(vec4<f32>(f32(w3 & 15u), f32((w3 >> 4u) & 15u), f32((w3 >> 8u) & 15u), f32((w3 >> 12u) & 15u)) - c8, x_in[xb + 6u])
+             + dot(vec4<f32>(f32((w3 >> 16u) & 15u), f32((w3 >> 20u) & 15u), f32((w3 >> 24u) & 15u), f32((w3 >> 28u) & 15u)) - c8, x_in[xb + 7u]);
+
+      acc += ((d0 + d1) + (d2 + d3)) * sc;
+      blk += 16u;
     }
   }
   sdata[lid] = acc;
   workgroupBarrier();
 
-  var stride = 32u;
-  while (stride > 0u) {
-    if (lid < stride) {
-      sdata[lid] += sdata[lid + stride];
-    }
-    workgroupBarrier();
-    stride = stride >> 1u;
-  }
-
-  if (lid == 0u && r < cfg.rows) {
-    var total = sdata[0];
+  if (lane == 0u && r < cfg.rows) {
+    let base = row_local << 4u;
+    var total = sdata[base] + sdata[base + 1u] + sdata[base + 2u] + sdata[base + 3u]
+              + sdata[base + 4u] + sdata[base + 5u] + sdata[base + 6u] + sdata[base + 7u]
+              + sdata[base + 8u] + sdata[base + 9u] + sdata[base + 10u] + sdata[base + 11u]
+              + sdata[base + 12u] + sdata[base + 13u] + sdata[base + 14u] + sdata[base + 15u];
     if (cfg.has_bias != 0u) {
       total += bias[r];
     }
@@ -253,9 +250,9 @@ struct MatCfg {
   _p1: u32,
   _p2: u32,
 };
-@group(0) @binding(0) var<storage, read> qs: array<u32>;
+@group(0) @binding(0) var<storage, read> qs: array<vec4<u32>>;
 @group(0) @binding(1) var<storage, read> scales: array<f32>;
-@group(0) @binding(2) var<storage, read> x_in: array<f32>;
+@group(0) @binding(2) var<storage, read> x_in: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read> bias: array<f32>;
 @group(0) @binding(4) var<storage, read_write> out_y: array<f32>;
 @group(0) @binding(5) var<uniform> cfg: MatCfg;
@@ -267,42 +264,53 @@ fn main(
   @builtin(workgroup_id) wid: vec3<u32>,
   @builtin(local_invocation_id) lid_v: vec3<u32>
 ) {
-  let r = wid.x;
   let lid = lid_v.x;
+  let row_local = lid >> 4u;
+  let lane = lid & 15u;
+  let r = (wid.x << 2u) + row_local;
   var acc: f32 = 0.0;
   if (r < cfg.rows) {
-    let words_per_row = cfg.bpr * 8u;
-    let row_blk_base = r * cfg.bpr;
-    let row_word_base = row_blk_base * 8u;
-    var w = lid;
-    while (w < words_per_row) {
-      let blk = w >> 3u;
-      let sc = scales[row_blk_base + blk];
-      let word = bitcast<i32>(qs[row_word_base + w]);
-      let q0 = f32((word << 24u) >> 24u);
-      let q1 = f32((word << 16u) >> 24u);
-      let q2 = f32((word << 8u) >> 24u);
-      let q3 = f32(word >> 24u);
-      let c0 = w << 2u;
-      let xv = vec4<f32>(x_in[c0], x_in[c0 + 1u], x_in[c0 + 2u], x_in[c0 + 3u]);
-      acc += dot(vec4<f32>(q0, q1, q2, q3), xv) * sc;
-      w += 64u;
+    let bpr = cfg.bpr;
+    let row_blk_base = r * bpr;
+    var blk = lane;
+    while (blk < bpr) {
+      let bi = row_blk_base + blk;
+      let sc = scales[bi];
+      let qa = qs[bi << 1u];
+      let qb = qs[(bi << 1u) + 1u];
+      let xb = blk << 3u;
+
+      let i0 = bitcast<i32>(qa.x);
+      let i1 = bitcast<i32>(qa.y);
+      let i2 = bitcast<i32>(qa.z);
+      let i3 = bitcast<i32>(qa.w);
+      let i4 = bitcast<i32>(qb.x);
+      let i5 = bitcast<i32>(qb.y);
+      let i6 = bitcast<i32>(qb.z);
+      let i7 = bitcast<i32>(qb.w);
+
+      let d0 = dot(vec4<f32>(f32((i0 << 24u) >> 24u), f32((i0 << 16u) >> 24u), f32((i0 << 8u) >> 24u), f32(i0 >> 24u)), x_in[xb])
+             + dot(vec4<f32>(f32((i1 << 24u) >> 24u), f32((i1 << 16u) >> 24u), f32((i1 << 8u) >> 24u), f32(i1 >> 24u)), x_in[xb + 1u]);
+      let d1 = dot(vec4<f32>(f32((i2 << 24u) >> 24u), f32((i2 << 16u) >> 24u), f32((i2 << 8u) >> 24u), f32(i2 >> 24u)), x_in[xb + 2u])
+             + dot(vec4<f32>(f32((i3 << 24u) >> 24u), f32((i3 << 16u) >> 24u), f32((i3 << 8u) >> 24u), f32(i3 >> 24u)), x_in[xb + 3u]);
+      let d2 = dot(vec4<f32>(f32((i4 << 24u) >> 24u), f32((i4 << 16u) >> 24u), f32((i4 << 8u) >> 24u), f32(i4 >> 24u)), x_in[xb + 4u])
+             + dot(vec4<f32>(f32((i5 << 24u) >> 24u), f32((i5 << 16u) >> 24u), f32((i5 << 8u) >> 24u), f32(i5 >> 24u)), x_in[xb + 5u]);
+      let d3 = dot(vec4<f32>(f32((i6 << 24u) >> 24u), f32((i6 << 16u) >> 24u), f32((i6 << 8u) >> 24u), f32(i6 >> 24u)), x_in[xb + 6u])
+             + dot(vec4<f32>(f32((i7 << 24u) >> 24u), f32((i7 << 16u) >> 24u), f32((i7 << 8u) >> 24u), f32(i7 >> 24u)), x_in[xb + 7u]);
+
+      acc += ((d0 + d1) + (d2 + d3)) * sc;
+      blk += 16u;
     }
   }
   sdata[lid] = acc;
   workgroupBarrier();
 
-  var stride = 32u;
-  while (stride > 0u) {
-    if (lid < stride) {
-      sdata[lid] += sdata[lid + stride];
-    }
-    workgroupBarrier();
-    stride = stride >> 1u;
-  }
-
-  if (lid == 0u && r < cfg.rows) {
-    var total = sdata[0];
+  if (lane == 0u && r < cfg.rows) {
+    let base = row_local << 4u;
+    var total = sdata[base] + sdata[base + 1u] + sdata[base + 2u] + sdata[base + 3u]
+              + sdata[base + 4u] + sdata[base + 5u] + sdata[base + 6u] + sdata[base + 7u]
+              + sdata[base + 8u] + sdata[base + 9u] + sdata[base + 10u] + sdata[base + 11u]
+              + sdata[base + 12u] + sdata[base + 13u] + sdata[base + 14u] + sdata[base + 15u];
     if (cfg.has_bias != 0u) {
       total += bias[r];
     }
@@ -1645,7 +1653,7 @@ fn main(
           { binding: 5, resource: { buffer: cfgBuf } },
         ],
       });
-      return { bg, rows: mat.rows, isQ4 };
+      return { bg, rows: mat.rows, wg: Math.ceil(mat.rows / 4), isQ4 };
     }
 
     _buildRmsNormBindGroup(xInBuf, wBuf, xOutBuf, n, eps) {
@@ -2575,11 +2583,11 @@ fn main(
 
         pass.setPipeline(matvecPipe);
         pass.setBindGroup(0, L.qOp.bg);
-        pass.dispatchWorkgroups(L.qOp.rows);
+        pass.dispatchWorkgroups(L.qOp.wg);
         pass.setBindGroup(0, L.kOp.bg);
-        pass.dispatchWorkgroups(L.kOp.rows);
+        pass.dispatchWorkgroups(L.kOp.wg);
         pass.setBindGroup(0, L.vOp.bg);
-        pass.dispatchWorkgroups(L.vOp.rows);
+        pass.dispatchWorkgroups(L.vOp.wg);
 
         if (L.qNormBg || L.kNormBg) {
           pass.setPipeline(p.headRmsnorm);
@@ -2619,7 +2627,7 @@ fn main(
 
         pass.setPipeline(matvecPipe);
         pass.setBindGroup(0, L.oOp.bg);
-        pass.dispatchWorkgroups(L.oOp.rows);
+        pass.dispatchWorkgroups(L.oOp.wg);
 
         if (L.postAttnNormBg) {
           pass.setPipeline(p.rmsnorm);
@@ -2665,15 +2673,15 @@ fn main(
             const sh = L.moe.sharedOps;
             pass.setPipeline(matvecPipe);
             pass.setBindGroup(0, sh.gateOp.bg);
-            pass.dispatchWorkgroups(sh.gateOp.rows);
+            pass.dispatchWorkgroups(sh.gateOp.wg);
             pass.setBindGroup(0, sh.upOp.bg);
-            pass.dispatchWorkgroups(sh.upOp.rows);
+            pass.dispatchWorkgroups(sh.upOp.wg);
             pass.setPipeline(p.ffnAct);
             pass.setBindGroup(0, sh.actBg);
             pass.dispatchWorkgroups(sh.wgAct);
             pass.setPipeline(matvecPipe);
             pass.setBindGroup(0, sh.downOp.bg);
-            pass.dispatchWorkgroups(sh.downOp.rows);
+            pass.dispatchWorkgroups(sh.downOp.wg);
             pass.setPipeline(p.vecAdd);
             pass.setBindGroup(0, sh.addToProjBg);
             pass.dispatchWorkgroups(wgAdd);
@@ -2681,9 +2689,9 @@ fn main(
         } else {
           pass.setPipeline(matvecPipe);
           pass.setBindGroup(0, L.gateOp.bg);
-          pass.dispatchWorkgroups(L.gateOp.rows);
+          pass.dispatchWorkgroups(L.gateOp.wg);
           pass.setBindGroup(0, L.upOp.bg);
-          pass.dispatchWorkgroups(L.upOp.rows);
+          pass.dispatchWorkgroups(L.upOp.wg);
 
           pass.setPipeline(p.ffnAct);
           pass.setBindGroup(0, this.ffnActBg);
@@ -2697,7 +2705,7 @@ fn main(
 
           pass.setPipeline(matvecPipe);
           pass.setBindGroup(0, L.downOp.bg);
-          pass.dispatchWorkgroups(L.downOp.rows);
+          pass.dispatchWorkgroups(L.downOp.wg);
         }
 
         if (L.postFfnNormBg) {
@@ -2735,7 +2743,7 @@ fn main(
         for (let ci = 0; ci < this.lmHeadOps.length; ci++) {
           const op = this.lmHeadOps[ci];
           pass.setBindGroup(0, op.bg);
-          pass.dispatchWorkgroups(op.rows);
+          pass.dispatchWorkgroups(op.wg);
         }
       }
 
@@ -3046,7 +3054,7 @@ fn main(
         for (let ci = 0; ci < this.lmHeadOps.length; ci++) {
           const op = this.lmHeadOps[ci];
           fp.setBindGroup(0, op.bg);
-          fp.dispatchWorkgroups(op.rows);
+          fp.dispatchWorkgroups(op.wg);
         }
         fp.end();
         enc.copyBufferToBuffer(this.logitsBuf, 0, this.logitsReadBuf, 0, m.vocab_size * 4);

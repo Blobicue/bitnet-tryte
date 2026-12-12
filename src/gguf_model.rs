@@ -799,14 +799,30 @@ pub fn sample_token(
     if cfg.temperature <= 1e-6 {
         let mut best_i = 0usize;
         let mut best_v = f32::NEG_INFINITY;
-        for (i, &raw) in logits.iter().enumerate() {
-            let mut v = raw;
-            if cfg.repeat_penalty > 1.0001 && recent_ids.contains(&(i as u32)) {
-                v = if v > 0.0 { v / cfg.repeat_penalty } else { v * cfg.repeat_penalty };
+        let apply_rep = cfg.repeat_penalty > 1.0001 && !recent_ids.is_empty();
+        if !apply_rep {
+            for (i, &raw) in logits.iter().enumerate() {
+                if raw > best_v {
+                    best_v = raw;
+                    best_i = i;
+                }
             }
-            if v > best_v {
-                best_v = v;
-                best_i = i;
+        } else {
+            // For repeat_penalty > 1.0, penalized(raw) <= raw ALWAYS (raw/p < raw if >0, raw*p <= raw if <=0),
+            // so any token with raw <= best_v can never beat best_v — eliminating 99.99% of `recent_ids` scans!
+            let p = cfg.repeat_penalty;
+            for (i, &raw) in logits.iter().enumerate() {
+                if raw > best_v {
+                    let v = if recent_ids.contains(&(i as u32)) {
+                        if raw > 0.0 { raw / p } else { raw * p }
+                    } else {
+                        raw
+                    };
+                    if v > best_v {
+                        best_v = v;
+                        best_i = i;
+                    }
+                }
             }
         }
         return best_i as u32;
@@ -817,17 +833,22 @@ pub fn sample_token(
     // Maintain top-k candidates cleanly without sorting all 128k vocab entries!
     let mut top: Vec<(usize, f32)> = Vec::with_capacity(k + 1);
     let mut min_top = f32::NEG_INFINITY;
+    let apply_rep = cfg.repeat_penalty > 1.0001 && !recent_ids.is_empty();
+    let p = cfg.repeat_penalty;
     for (i, &raw) in logits.iter().enumerate() {
-        let mut v = raw;
-        if cfg.repeat_penalty > 1.0001 && recent_ids.contains(&(i as u32)) {
-            v = if v > 0.0 { v / cfg.repeat_penalty } else { v * cfg.repeat_penalty };
-        }
-        if top.len() < k || v > min_top {
-            top.push((i, v));
-            if top.len() > k {
-                top.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-                top.truncate(k);
-                min_top = top[k - 1].1;
+        if top.len() < k || raw > min_top {
+            let v = if apply_rep && recent_ids.contains(&(i as u32)) {
+                if raw > 0.0 { raw / p } else { raw * p }
+            } else {
+                raw
+            };
+            if top.len() < k || v > min_top {
+                top.push((i, v));
+                if top.len() > k {
+                    top.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+                    top.truncate(k);
+                    min_top = top[k - 1].1;
+                }
             }
         }
     }
@@ -1104,22 +1125,64 @@ fn eval_moe_ffn_token(
     }
 
     out.fill(0.0);
-    for (e, w_e) in pairs {
-        pool.linear_gemv_pair(&moe.gate_exps[e], &moe.up_exps[e], x_in, exp_gate, exp_up);
-        for i in 0..moe.d_ff_exp {
-            let act = match ffn_act {
-                FfnActivation::ReLU2 => {
-                    let r = exp_gate[i].max(0.0);
-                    r * r
-                }
-                FfnActivation::GeGLU => gelu_tanh(exp_gate[i]),
-                FfnActivation::SiLU => exp_gate[i] / (1.0 + (-exp_gate[i]).exp()),
+    let k_active = pairs.len();
+    if pool.num_threads() > 1 && k_active >= 2 {
+        // Dispatch all top-k experts in parallel (1 barrier per MoE layer instead of 2*top_k)!
+        let d_ff_e = moe.d_ff_exp;
+        let mut all_projs = vec![0.0f32; k_active * d];
+        let projs_addr = all_projs.as_mut_ptr() as usize;
+        let pairs_ref = &pairs;
+        pool.parallel_for(k_active, |ki| {
+            let (e, _) = pairs_ref[ki];
+            let mut g_buf = vec![0.0f32; d_ff_e];
+            let mut u_buf = vec![0.0f32; d_ff_e];
+            TmacPool::eval_linear_pair_single_thread(
+                &moe.gate_exps[e],
+                &moe.up_exps[e],
+                x_in,
+                &mut g_buf,
+                &mut u_buf,
+            );
+            for i in 0..d_ff_e {
+                let act = match ffn_act {
+                    FfnActivation::ReLU2 => {
+                        let r = g_buf[i].max(0.0);
+                        r * r
+                    }
+                    FfnActivation::GeGLU => gelu_tanh(g_buf[i]),
+                    FfnActivation::SiLU => g_buf[i] / (1.0 + (-g_buf[i]).exp()),
+                };
+                g_buf[i] = act * u_buf[i];
+            }
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut((projs_addr as *mut f32).add(ki * d), d)
             };
-            exp_gate[i] = act * exp_up[i];
+            TmacPool::eval_linear_single_thread(&moe.down_exps[e], &g_buf, dst);
+        });
+        for (ki, &(_, w_e)) in pairs.iter().enumerate() {
+            let src = &all_projs[ki * d..(ki + 1) * d];
+            for i in 0..d {
+                out[i] += w_e * src[i];
+            }
         }
-        pool.linear_gemv(&moe.down_exps[e], exp_gate, exp_proj);
-        for i in 0..d {
-            out[i] += w_e * exp_proj[i];
+    } else {
+        for (e, w_e) in pairs {
+            pool.linear_gemv_pair(&moe.gate_exps[e], &moe.up_exps[e], x_in, exp_gate, exp_up);
+            for i in 0..moe.d_ff_exp {
+                let act = match ffn_act {
+                    FfnActivation::ReLU2 => {
+                        let r = exp_gate[i].max(0.0);
+                        r * r
+                    }
+                    FfnActivation::GeGLU => gelu_tanh(exp_gate[i]),
+                    FfnActivation::SiLU => exp_gate[i] / (1.0 + (-exp_gate[i]).exp()),
+                };
+                exp_gate[i] = act * exp_up[i];
+            }
+            pool.linear_gemv(&moe.down_exps[e], exp_gate, exp_proj);
+            for i in 0..d {
+                out[i] += w_e * exp_proj[i];
+            }
         }
     }
     if let Some(sh) = &moe.shared {
